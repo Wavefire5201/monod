@@ -70,6 +70,34 @@ What the glass does instead (tested in a nested Hyprland over a scrolling page):
 
 Without the rule the body shows the unblurred desktop through the smoke. It's still readable, just not frosted.
 
+### In the compositor (`plugin/`)
+
+The capture path compromises because a client can't see under itself. The compositor can, so the
+`hermes-glass` Hyprland plugin runs the original full shader (refraction through the whole card, frost from
+a blurred copy) on the live screen. `plugin/glass.frag` is the pre-live `shaders/glass.frag` with the backdrop
+lookups pointed at the plugin's copies.
+
+- It hooks `IHyprRenderer::renderLayer`. When the layer is `hermes-wake-glass`, it adds a custom pass element
+  just before the layer's own surface, so the glass lands over everything beneath and under the text.
+- At draw time the framebuffer holds the finished scene below the overlay. The element blits the glass
+  box (plus 16 px for the ripple) into its own texture and blurs it with dual Kawase: down to 1/8, back up
+  to 1/2. Then it draws the shader over the box, scissored to the frame's damage. Hyprland draws its
+  framebuffers top-down: `glScissor` takes logical y unchanged, so the copy needs no flip. Getting that
+  wrong mirrors the copy about the screen's middle; the first test showed it as a navy drop over a cyan bar.
+- Damage: each update from the overlay damages the old and new capture areas, so the area is fully redrawn
+  before it's copied. If other damage covers only part of it, the element asks for a full-monitor redraw
+  that frame rather than refract last frame's glass.
+- The overlay sends one line per frame: `G` and 54 floats (box, four cards, their properties, drops,
+  goo, refraction, glow phase, flash, ripple, shadow, opacity), or `OFF`. Nothing arriving for 1.5 s,
+  or the socket closing, turns the glass off.
+- Memory: the four textures cover only the glass area, grow in 64 px steps, and are freed 3 s after the
+  glass goes away. A three-card stack holds about 6 MiB of VRAM. Measured in a nested 1920×1080 Hyprland
+  during the demo, the overlay used 88 MiB of VRAM with the plugin against 152 MiB with the capture path,
+  and Hyprland 173 against 201 MiB. Process RAM was the same either way (Pss 124 MB).
+
+The layer namespace can't change while it's mapped, so the overlay picks the plugin or the capture path on
+each wake, by whether the socket is connected.
+
 ### One shader (`shaders/glass.frag`)
 
 Everything glass is a single fragment shader over a box that tightly bounds the shapes, compiled with

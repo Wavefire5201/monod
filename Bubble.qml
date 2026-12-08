@@ -22,6 +22,8 @@ Item {
     readonly property bool rippling: rippleT >= 0
     property bool hideBackdrop: false
     property bool manual: false
+    property bool compositorGlass: false // the hermes-glass Hyprland plugin draws the glass from glassLine()
+    signal frame()                       // after each tick
     property real level: 0           // raw mic RMS from the engine
     property real holdDone: 5.0      // transcript-only mode: how long the final text stays
     property real holdCancel: 1.9
@@ -469,6 +471,19 @@ Item {
             s.step(dt);
         motion = m;
         updateBox();
+        frame();
+    }
+
+    // The glass parameters for the plugin, one line in the order plugin/main.cpp's PARAM expects.
+    function glassLine() {
+        const g = glass;
+        const v = q => [q.x, q.y, q.z, q.w];
+        const n = [g.x, g.y, g.width, g.height,
+                   ...v(g.card0), ...v(g.card1), ...v(g.card2), ...v(g.card3),
+                   ...v(g.prop0), ...v(g.prop1), ...v(g.prop2), ...v(g.prop3),
+                   ...v(g.drop1), ...v(g.drop2),
+                   g.goo, g.refraction, g.glowPhase, g.flash, ...v(g.ripple), g.shadow, g.opacity];
+        return "G " + n.map(x => Number.isFinite(x) ? x.toFixed(3) : "0").join(" ") + "\n";
     }
 
     function layout() {
@@ -626,7 +641,7 @@ Item {
         y: root.box.y
         width: root.box.width
         height: root.box.height
-        visible: root.shown
+        visible: root.shown && !root.compositorGlass
         opacity: root.phase === "closing" && root.closeStage >= 2
             ? Math.min(1, Math.max(d1r.value, ...root.cards.map(c => c.hw.value)) / 10) : 1
 

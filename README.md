@@ -34,6 +34,28 @@ hl.layer_rule({ match = { namespace = "hermes-wake" }, no_anim = true, blur = tr
 
 After editing a shader run `./build-shaders.sh`; the compiled `.qsb` is committed.
 
+### Compositor glass (optional Hyprland plugin)
+
+`plugin/` is a Hyprland plugin, `hermes-glass`, that draws the glass inside the compositor. There, the clean
+screen under the overlay is available every frame, so the cards get the full look live: real refraction
+and a heavy frost of whatever is behind them, with no screen capture. The overlay sends the shapes over a
+unix socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hermes-glass.sock`) and only draws text.
+
+```sh
+make -C plugin                                             # rebuilds by itself after a Hyprland update
+hyprctl plugin load ~/development/hermes-wake/plugin/hermes-glass.so
+hyprctl hermes-glass                                       # on, client, texture memory
+```
+
+It needs its own layer rule, since the overlay's namespace is `hermes-wake-glass` while the plugin draws:
+
+```lua
+hl.layer_rule({ match = { namespace = "hermes-wake-glass" }, no_anim = true })
+```
+
+The overlay checks for the plugin on each wake and falls back to the capture path above when it isn't
+loaded. A plugin built for another Hyprland version refuses to load, so a stale build just means the fallback.
+
 ## Run
 
 ```sh

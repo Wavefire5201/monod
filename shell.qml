@@ -18,14 +18,40 @@ ShellRoot {
     property bool arming: false
     property string pendingKw: ""
 
-    // The glass refracts a snapshot of the screen, so capture it before drawing anything.
-    // Re-wakes while the bubble is up keep the old snapshot (a new one would contain the bubble).
+    // With the hermes-glass Hyprland plugin (plugin/), the compositor draws the glass over the live screen and
+    // this overlay only sends it the shapes. Without it, the glass refracts a screen capture, so capture it
+    // before drawing anything. Chosen per wake: the layer's namespace can't change while it's mapped.
+    property bool pluginGlass: false
+
+    Socket {
+        id: glassLink
+        path: `${Quickshell.env("XDG_RUNTIME_DIR")}/hypr/${Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE")}/hermes-glass.sock`
+        connected: true
+    }
+    Timer {
+        interval: 5000
+        running: !glassLink.connected && !bubble.shown
+        repeat: true
+        onTriggered: glassLink.connected = true
+    }
+    function sendGlass(line) {
+        if (!glassLink.connected)
+            return;
+        glassLink.write(line);
+        glassLink.flush();
+    }
+
     function wake(kw) {
         if (bubble.shown) {
             bubble.wake(kw);
             return;
         }
         pickScreen();
+        pluginGlass = glassLink.connected;
+        if (pluginGlass) {
+            bubble.wake(kw);
+            return;
+        }
         pendingKw = kw;
         arming = true;
         capture.active = false;
@@ -198,7 +224,7 @@ ShellRoot {
         visible: bubble.shown || shell.arming
         color: "transparent"
         anchors { top: true; bottom: true; left: true; right: true }
-        WlrLayershell.namespace: "hermes-wake"
+        WlrLayershell.namespace: shell.pluginGlass ? "hermes-wake-glass" : "hermes-wake"
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
         WlrLayershell.exclusionMode: ExclusionMode.Ignore
@@ -224,7 +250,13 @@ ShellRoot {
             backdropReady: capture.item?.hasContent ?? false
             liveBackdrop: capture.item?.live ?? false
             hideBackdrop: true
-            onClosed: capture.active = false
+            compositorGlass: shell.pluginGlass
+            onFrame: if (shell.pluginGlass) shell.sendGlass(glassLine())
+            onClosed: {
+                capture.active = false;
+                if (shell.pluginGlass)
+                    shell.sendGlass("OFF\n");
+            }
         }
     }
 }

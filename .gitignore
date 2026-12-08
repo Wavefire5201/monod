@@ -2,3 +2,5 @@
 models/
 __pycache__/
 tests/wavs/
+plugin/hermes-glass.so
+plugin/shaders.inc
