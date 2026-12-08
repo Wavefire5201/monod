@@ -9,7 +9,7 @@ import Quickshell.Hyprland
 // IPC: qs -p ~/development/hermes-wake ipc call hermes trigger|cancel|dismiss|demo
 //      qs -p ~/development/hermes-wake ipc call hermes ask "what's a good name for a cat"
 // Env: HERMES_BRAIN (auto: Hermes on davinci when ~/.config/hermes-wake/hermes.env exists, else opencode),
-//      HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable),
+//      HERMES_FAST_LANE=0 (send desktop requests to Hermes too), HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable),
 //      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always)
 ShellRoot {
     id: shell
@@ -118,6 +118,8 @@ ShellRoot {
             const brain = Quickshell.env("HERMES_BRAIN");      // auto (default) | hermes | opencode
             if (brain)
                 c.push("--brain", brain);
+            if (Quickshell.env("HERMES_FAST_LANE") === "0")
+                c.push("--no-fast-lane");
             const model = Quickshell.env("HERMES_CHAT_MODEL");
             const mirror = Quickshell.env("HERMES_MIRROR") ?? "http://127.0.0.1:8790/api/hermes";
             if (model)

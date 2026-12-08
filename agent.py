@@ -3,7 +3,9 @@
 Each conversation is one Hermes session (session_id "hermes-wake-<uuid>"), so Hermes keeps the history.
 A turn is a run: POST /v1/runs, then the run's SSE events stream text deltas, tool starts and ends,
 approval requests and the terminal event. Config comes from ~/.config/hermes-wake/hermes.env
-(HERMES_API_URL, HERMES_API_KEY) or the same names in the environment.
+(HERMES_API_URL, HERMES_API_KEY, optional HERMES_MODEL/HERMES_PROVIDER) or the same names in the environment.
+Voice turns default to glm-5.3-flash on opencode-go: with Hermes's ~13k-token prompt it starts answering in
+~0.7-1.2 s, against 1-2.7 s for deepseek-v4.1-flash. HERMES_MODEL= (empty) keeps Hermes's own default.
 """
 
 import json
@@ -53,8 +55,11 @@ def load_config():
                 cfg[k.strip()] = v.strip()
     except OSError:
         pass
-    for k in ("HERMES_API_URL", "HERMES_API_KEY"):
-        cfg[k] = os.environ.get(k) or cfg.get(k)
+    for k in ("HERMES_API_URL", "HERMES_API_KEY", "HERMES_MODEL", "HERMES_PROVIDER"):
+        if k in os.environ:
+            cfg[k] = os.environ[k]
+    cfg.setdefault("HERMES_MODEL", "glm-5.3-flash")
+    cfg.setdefault("HERMES_PROVIDER", "opencode-go")
     return cfg if cfg.get("HERMES_API_URL") and cfg.get("HERMES_API_KEY") else None
 
 
@@ -69,6 +74,7 @@ class HermesAgent:
             raise RuntimeError(f"no Hermes API config: put HERMES_API_URL and HERMES_API_KEY in {CONFIG}")
         self.base = cfg["HERMES_API_URL"].rstrip("/")
         self.key = cfg["HERMES_API_KEY"]
+        self.model = {"model": cfg["HERMES_MODEL"], "provider": cfg["HERMES_PROVIDER"]} if cfg.get("HERMES_MODEL") else {}
         self.history = []  # only for the engine's "has this conversation started" check; Hermes holds the real one
         self.session = None
         self.run_id = None
@@ -90,11 +96,13 @@ class HermesAgent:
         self.history = []
         self.session = f"hermes-wake-{uuid.uuid4()}"
 
-    def stop(self):
+    def stop(self, wait=False):
         self.cancel.set()
         self.pending = None
         rid, self.run_id = self.run_id, None
-        if rid:
+        if rid and wait:
+            self._stop_run(rid)
+        elif rid:
             threading.Thread(target=self._stop_run, args=(rid,), daemon=True).start()
 
     def _stop_run(self, rid):
@@ -103,10 +111,15 @@ class HermesAgent:
         except (urllib.error.URLError, OSError):
             pass
 
-    def ask(self, text, on_delta, on_done, on_error):
+    def ask(self, text, on_delta, on_done, on_error, context=""):
+        """context: turns of this conversation Hermes didn't handle (the fast lane's), as plain lines."""
         self.cancel = threading.Event()
         self.history.append({"role": "user", "content": text})
-        threading.Thread(target=self._run, args=(text, self.cancel, on_delta, on_done, on_error), daemon=True).start()
+        instructions = INSTRUCTIONS
+        if context:
+            instructions += "\n\nEarlier in this conversation, answered on the desktop without you:\n" + context
+        threading.Thread(target=self._run, args=(text, instructions, self.cancel, on_delta, on_done, on_error),
+                         daemon=True).start()
 
     def answer(self, choice):
         """Resolve the pending approval with "once" or "deny"; the run's event stream carries on."""
@@ -132,9 +145,10 @@ class HermesAgent:
         except (urllib.error.URLError, OSError):
             return False
 
-    def _run(self, text, cancel, on_delta, on_done, on_error):
+    def _run(self, text, instructions, cancel, on_delta, on_done, on_error):
         try:
-            run = json.load(self._req("/runs", {"input": text, "session_id": self.session, "instructions": INSTRUCTIONS}))
+            run = json.load(self._req("/runs", {"input": text, "session_id": self.session,
+                                                "instructions": instructions, **self.model}))
             self.run_id = run["run_id"]
             raw = ""
             # keepalive comments arrive every 10 s, so a long tool call never trips this timeout

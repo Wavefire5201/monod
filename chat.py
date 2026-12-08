@@ -66,7 +66,7 @@ class Chat:
         self.history = self.history[-self.max_turns * 2:]
         threading.Thread(target=self._run, args=(on_delta, on_done, on_error), daemon=True).start()
 
-    def stop(self):
+    def stop(self, wait=False):
         self.cancel.set()
 
     def _run(self, on_delta, on_done, on_error):

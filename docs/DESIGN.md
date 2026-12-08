@@ -166,6 +166,29 @@ What that loop caught, in order:
 | Reply re-wrapping as it streamed | Full width while streaming |
 | Empty "You" card and a caret racing ahead | A stagger delay that never reset; replaced with a per-card word queue (`tests/edge.sh`) |
 
+## Latency
+
+Time from the end of speech to the first word on screen. Each number below was measured (2026-12-08), not
+estimated:
+
+| Stage | Before | After |
+|---|---|---|
+| Waiting for silence | 1.2 s | ~0.45 s when the transcript is a finished sentence |
+| Transcription (`hex`, warm) | ~0.05 s | same |
+| Hermes, first words | 1-2.7 s with `deepseek-v4.1-flash` (5 s right after a restart) | 0.7-1.8 s with `glm-5.3-flash` |
+| Desktop request | 5-6 s through Hermes (and its answer was about davinci) | 1.2-1.6 s in the fast lane |
+
+What the numbers showed:
+
+- Hermes itself costs little, a few tenths of a second. The model was the main cost: `deepseek-v4.1-flash` slows
+  down with Hermes's ~13k-token prompt, and `glm-5.3-flash` barely does.
+- For the fast lane's tool calls `claude-haiku-5-5` was the steadiest, at 0.65-0.7 s per call. The other flash
+  models on Go ranged from 0.5 to 2.3 s.
+- Replaying earlier turns as chat messages without their tool calls made Haiku decide those answers had been
+  made up: it apologised for them or returned nothing. The fast lane gives it the conversation as a transcript in
+  the system prompt instead.
+- A local model on the GPU would answer in about 0.2 s, but it would hold most of the 16 GB of VRAM all the time.
+
 ## The TV version
 
 The Android TV runs the same conversation in a WebView. Its GPU animates blur and filters at a few frames a

@@ -28,6 +28,7 @@ import sentencepiece as spm
 import sherpa_onnx
 
 from agent import HermesAgent, load_config as hermes_config, yes_or_no
+from fastlane import Router
 from chat import Chat
 
 ROOT = Path(__file__).resolve().parent
@@ -155,6 +156,20 @@ def make_vad():
 WAKE_PREFIX = re.compile(r"^\s*((hey|ok|okay|hi)[\s,]+)?hermes\b[\s,.!?]*", re.I)
 
 
+TRAILING = set("""a an the and or but so to of for with in on at from by about like um uh my your our their
+this that these those if because then than is are was were be am i we you he she they it's what's when where which
+who how and,""".split())
+
+
+def sounds_finished(text):
+    """The transcript ends a sentence: final punctuation, not an ellipsis, not a dangling function word."""
+    t = text.strip()
+    if not t or t.endswith("...") or t.endswith("…") or t[-1] not in ".?!":
+        return False
+    last = t.rstrip(".?!").split()[-1].lower().strip(",") if t.rstrip(".?!").split() else ""
+    return last not in TRAILING
+
+
 class Transcriber:
     """Runs `hex transcribe` on a snapshot of the utterance, one job at a time."""
 
@@ -201,6 +216,14 @@ class Transcriber:
         with self.busy:
             return self.run(samples, retries=20)
 
+    def check_async(self, samples, cb):
+        """Like partial_async, but waits its turn instead of skipping when hex is busy."""
+        def job():
+            with self.busy:
+                cb(self.run(samples, retries=5))
+
+        threading.Thread(target=job, daemon=True).start()
+
     def partial_async(self, samples, cb):
         if not self.busy.acquire(blocking=False):
             return
@@ -239,7 +262,7 @@ class Engine:
         if brain == "auto":
             brain = "hermes" if hermes_config() else "opencode"
         if brain == "hermes":
-            agent = HermesAgent()
+            agent = Router(HermesAgent(), args.fast_model) if args.fast_lane else HermesAgent()
             agent.on_tool = lambda label, detail: emit("tool", label=label, detail=detail[:200])
             agent.on_approval = lambda question, _ev: self.cmds.put("_approval " + question)
             return agent, agent.label
@@ -254,6 +277,7 @@ class Engine:
         self.elapsed = 0.0
         self.since_partial = 0.0
         self.last_partial = ""
+        self.early = None  # (text) from the transcript taken at the first short pause, or "" while it runs
 
     def set_mode(self, mode, **extra):
         self.mode = mode
@@ -277,10 +301,11 @@ class Engine:
         self.kws_stream = self.kws.create_stream()
         self.set_mode("idle")
 
-    def finish(self, cancelled=False):
+    def finish(self, cancelled=False, text=None):
         self.set_mode("finishing")
         audio = np.concatenate(self.utt) if self.utt else np.zeros(0, np.float32)
-        text = "" if cancelled or not self.heard_speech else self.tx.final(audio)
+        if text is None:
+            text = "" if cancelled or not self.heard_speech else self.tx.final(audio)
         emit("final", text=text, cancelled=cancelled or not text)
         if text and self.approving:
             self.answer_approval(text)
@@ -339,6 +364,11 @@ class Engine:
             emit("partial", text=text)
 
     def command(self, c):
+        if isinstance(c, tuple):  # ("_early", utterance length when transcribed, text)
+            _, n, text = c
+            if self.mode == "listening" and self.early == "" and n <= len(self.utt):
+                self.early = text or None
+            return
         verb, _, arg = c.partition(" ")
         if verb == "trigger" and self.mode == "idle":
             self.wake("manual")
@@ -415,8 +445,20 @@ class Engine:
         if speaking:
             self.heard_speech = True
             self.silence = 0.0
+            self.early = None  # they kept talking: whatever the pause looked like, it wasn't the end
         else:
             self.silence += dt
+
+        # Early end: at a short pause, transcribe; if that reads as a finished sentence, stop waiting
+        # for the full end-silence. A pause mid-thought ("set a timer for...") still waits it out.
+        if self.heard_speech and self.args.early_silence and self.silence >= self.args.early_silence:
+            if self.early is None:
+                self.early = ""
+                snapshot = len(self.utt)
+                self.tx.check_async(np.concatenate(self.utt), lambda t, n=snapshot: self.cmds.put(("_early", n, t)))
+            elif self.early and sounds_finished(self.early):
+                self.finish(text=self.early)
+                return
 
         if self.heard_speech and self.since_partial >= self.args.partial_every:
             self.since_partial = 0.0
@@ -432,8 +474,10 @@ class Engine:
     def read_stdin(self):
         for line in sys.stdin:
             self.cmds.put(line.strip())
-        # EOF: the overlay (our parent) is gone, so stop holding the mic.
+        # EOF: the overlay (our parent) is gone, so stop holding the mic, and stop any Hermes run still going.
         if not self.args.keep_alive:
+            if self.chat:
+                self.chat.stop(wait=True)
             os._exit(0)
 
     def run_mic(self):
@@ -478,6 +522,8 @@ def parse_args(argv=None):
     ap.add_argument("--device", default=None, help="input device name or index")
     ap.add_argument("--model", default=None, help="hex model id (default: hex's selected model)")
     ap.add_argument("--end-silence", type=float, default=1.2)
+    ap.add_argument("--early-silence", type=float, default=0.45,
+                    help="end the turn after this much silence when the transcript reads as a finished sentence; 0 disables")
     ap.add_argument("--no-speech-timeout", type=float, default=5.0)
     ap.add_argument("--max-seconds", type=float, default=30.0)
     ap.add_argument("--partial-every", type=float, default=0.45)
@@ -486,7 +532,11 @@ def parse_args(argv=None):
                     help="hermes: the Hermes Agent API (tools, memory) from ~/.config/hermes-wake/hermes.env; "
                          "opencode: plain chat with --chat-model; auto: hermes when configured")
     ap.add_argument("--chat-model", default="glm-5.3-flash",
-                    help="OpenCode Go model for --brain opencode (free option: subq-savant-1.4-free)")
+                    help="OpenCode Go model for --brain opencode and the fast lane (free option: subq-savant-1.4-free)")
+    ap.add_argument("--fast-model", default="claude-haiku-5-5",
+                    help="OpenCode Go model for the fast lane (fastest and steadiest tool calls in our tests)")
+    ap.add_argument("--no-fast-lane", dest="fast_lane", action="store_false",
+                    help="send desktop requests (volume, media, RAM, timers) to Hermes too")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
     ap.add_argument("--mirror", help="also POST every event to this URL (e.g. http://127.0.0.1:8790/api/hermes)")
     ap.add_argument("--mirror-when", choices=["always", "screen-off"], default="screen-off",

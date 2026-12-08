@@ -26,8 +26,11 @@ if "--clip" in argv:
     del argv[i:i + 2]
 buf = io.StringIO()
 eng = engine.Engine(engine.parse_args(argv))
-hermes = isinstance(eng.chat, engine.HermesAgent)
+hermes = not isinstance(eng.chat, engine.Chat)
+# Only small talk against an agent with real tools: "pos" asks for a reminder, and Hermes will set one.
 clip_name = clip_name or ("neg_chat" if hermes else "pos")
+if hermes and clip_name.startswith("pos"):
+    sys.exit(f"refusing to play {clip_name!r} to Hermes: it would act on it for real")
 print(f"brain: {eng.brain_label}, follow-up clip: {clip_name}")
 with wave.open(str(ROOT / f"tests/wavs/{clip_name}.wav")) as w:
     rate = w.getframerate()
@@ -53,6 +56,8 @@ with redirect_stdout(buf):
         if '"type": "end"' in buf.getvalue():
             break
 
+if eng.chat:
+    eng.chat.stop(wait=True)  # never leave a Hermes run going after the test
 events = [json.loads(l) for l in buf.getvalue().splitlines()]
 kinds = [e["type"] if e["type"] != "state" else "state:" + e["state"] for e in events if e["type"] not in ("level", "reply", "partial")]
 print(" → ".join(kinds))
