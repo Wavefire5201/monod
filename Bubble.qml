@@ -127,7 +127,9 @@ Item {
         property real glow: 0
         property real glowTarget: 0
         property real sweep: -9
-        property real lastBorn: 0
+        property var pending: []          // words waiting to appear
+        property real nextAt: 0
+        property bool paced: false
         property real tw: 340
         property real th: 96
         property ListModel words: ListModel {}
@@ -236,6 +238,7 @@ Item {
         }
         live = null;
         c.role = "you";
+        c.glowTarget = 0;                // the listening glow belonged to the live card
         c.roleAt = clock;
         c.tag = "";
         setLabel(c, "You");
@@ -268,13 +271,17 @@ Item {
         if (!bot)
             thinking();
         if (bot.thinking)
-            bot.lastBorn = clock + 0.2;   // let the card open to width before words land
+            bot.nextAt = clock + 0.2;     // let the card open to width before words land
         bot.thinking = false;
         bot.glowTarget = 0.32;
         bot.text = t;
         setWords(bot, t, true);
     }
     function replyEnd(t) {
+        if (!t.trim()) {
+            replyError("No reply.");
+            return;
+        }
         if (!bot)
             thinking();
         const c = bot;
@@ -334,6 +341,7 @@ Item {
         c.glow = c.glowTarget = 0;
         c.sweep = -9;
         c.words.clear();
+        c.pending = [];
         for (const s of c.springs)
             s.snap(0);
     }
@@ -352,7 +360,7 @@ Item {
         clearCard(c);
         c.role = role;
         c.seq = ++seq;
-        c.riseAt = c.roleAt = c.labelAt = c.lastBorn = clock;
+        c.riseAt = c.roleAt = c.labelAt = c.nextAt = clock;
         return c;
     }
     function stack() {
@@ -420,6 +428,7 @@ Item {
                 if (c.sweep > 2.2)
                     c.sweep = -9;
             }
+            drainWords(c);
             if (c.retiring && c.hw.value < 0.5 && c.hw.target === 0)
                 clearCard(c);
         }
@@ -502,26 +511,34 @@ Item {
         }
     }
 
-    // Words diff: changed or new words blur in. While streaming, the trailing word is held back
-    // until it is complete, and new words are paced so a burst still reads as a cadence.
+    // Words diff. A word that changed in place re-blurs at once; new words queue and are drained by
+    // drainWords() at a reading cadence, so layout, card size and the caret only ever include words
+    // that are actually showing. While streaming, the trailing half-typed word is held back.
     function setWords(c, t, streaming) {
         let ws = t.split(/\s+/).filter(w => w.length);
         if (streaming && ws.length && !/\s$/.test(t))
             ws = ws.slice(0, -1);
         const m = c.words;
-        let next = Math.max(clock, c.lastBorn);
-        const born = () => {
-            next = Math.max(clock, next + (streaming ? 0.045 : 0.03));
-            c.lastBorn = next;
-            return next;
-        };
         for (let i = 0; i < Math.min(ws.length, m.count); i++)
             if (m.get(i).w !== ws[i])
-                m.set(i, { w: ws[i], born: born() });
-        for (let i = m.count; i < ws.length; i++)
-            m.append({ w: ws[i], born: born() });
+                m.set(i, { w: ws[i], born: clock });
         if (m.count > ws.length)
             m.remove(ws.length, m.count - ws.length);
+        c.pending = ws.slice(m.count);
+        c.paced = streaming;
+    }
+    // ~20 words/s while streaming, quicker when behind: a backlog of q words drains at q/0.25 s, so
+    // the visible text trails even a very fast stream by about a quarter second.
+    function drainWords(c) {
+        if (!c.pending.length)
+            return;
+        const q = c.pending.slice();
+        c.nextAt = Math.max(c.nextAt, clock - 1 / 30);
+        while (q.length && c.nextAt <= clock) {
+            c.words.append({ w: q.shift(), born: clock });
+            c.nextAt += Math.min(c.paced ? 0.05 : 0.03, 0.25 / Math.max(1, q.length));
+        }
+        c.pending = q;
     }
 
     function lerp(a, b, t) { return a + (b - a) * t; }
@@ -713,7 +730,8 @@ Item {
             readonly property string body: card.text || card.placeholder
             readonly property real flowW: Math.max(0, card.tw - root.padX * 2)
             readonly property real pitch: root.lineH + root.wordGap
-            readonly property real maxBodyH: root.maxLines * pitch - root.wordGap
+            // your words keep their last few lines (a long ramble or music caught by the mic)
+            readonly property real maxBodyH: (hermes ? root.maxLines : 4) * pitch - root.wordGap
             readonly property real bodyH: Math.min(maxBodyH, Math.max(root.lineH, flow.implicitHeight))
             // A streaming reply opens to full width at once so words never reflow mid-sentence.
             readonly property real wantW: view.hermes && card.streaming && !card.thinking ? root.maxW
@@ -858,6 +876,8 @@ Item {
                                     readonly property real p: Math.max(0, Math.min(1, (root.clock - born) / 0.5))
                                     readonly property real e: root.ease(p)
                                     text: w
+                                    width: Math.min(implicitWidth, view.flowW)
+                                    elide: Text.ElideRight
                                     height: root.lineH
                                     verticalAlignment: Text.AlignVCenter
                                     font: probe.font
