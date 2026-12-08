@@ -11,6 +11,8 @@ Prototype: always-on wake word → liquid-glass overlay → live transcript → 
 
 ## Design
 
+The full story (research, every parameter, the render-and-critique loop) is in [docs/DESIGN.md](docs/DESIGN.md).
+
 Liquid glass, rendered by one fragment shader (`shaders/glass.frag`):
 
 - On wake the overlay grabs one frame of the screen (wlr-screencopy, ~20 ms) before drawing anything. The glass refracts that snapshot: a circular-arc bezel bends the rim inward with slight chromatic fringing, and the body is a blurred, saturated, smoked version that darkens more over bright content so white text stays readable.
@@ -71,6 +73,7 @@ Any English phrase works: it is tokenized with the model's own BPE. Longer, dist
 tests/engine_test.sh                    # synthetic clips through the engine (needs hex running)
 .venv/bin/python tests/chat_test.py     # live: typed question, streamed reply, spoken follow-up, end (needs hex + key)
 tests/place.sh                          # bubble lands centred even if the overlay is 0×0 at wake
+tests/edge.sh [frames-dir]              # hostile timelines: 30 s ramble, 220-word flood, rapid turns, empty/error replies, unicode, end mid-stream
 .venv/bin/python tests/make_wavs.py     # regenerate clips (./fetch-models.sh --test first)
 tests/render.sh ~/.cache/hw-render     # headless 60 fps frames + out.mp4 + sheet.jpg (offscreen OpenGL; keep off /tmp)
 ```
