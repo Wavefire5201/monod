@@ -11,6 +11,38 @@ ShellRoot {
     id: shell
 
     property var targetScreen: Quickshell.screens[0]
+    property bool arming: false
+    property string pendingKw: ""
+
+    // The glass refracts a snapshot of the screen, so capture it before drawing anything.
+    // Re-wakes while the bubble is up keep the old snapshot (a new one would contain the bubble).
+    function wake(kw) {
+        if (bubble.shown) {
+            bubble.wake(kw);
+            return;
+        }
+        pickScreen();
+        pendingKw = kw;
+        arming = true;
+        capture.active = false;
+        capture.active = true;
+        armTimeout.restart();
+    }
+    function armed() {
+        if (!arming)
+            return;
+        arming = false;
+        armTimeout.stop();
+        bubble.wake(pendingKw);
+    }
+    Timer {
+        id: armTimeout
+        interval: 250
+        onTriggered: {
+            console.warn("hermes-wake: screen capture timed out, showing without refraction");
+            shell.armed();
+        }
+    }
 
     function pickScreen() {
         const name = Hyprland.focusedMonitor?.name;
@@ -20,8 +52,7 @@ ShellRoot {
     function handle(ev) {
         switch (ev.type) {
         case "wake":
-            pickScreen();
-            bubble.wake(ev.keyword);
+            shell.wake(ev.keyword);
             break;
         case "partial":
             bubble.partial(ev.text);
@@ -76,7 +107,7 @@ ShellRoot {
         id: demo
         property int step: 0
         readonly property var script: [
-            [0, () => { shell.pickScreen(); bubble.wake("hey_hermes"); }],
+            [0, () => shell.wake("hey_hermes")],
             [1300, () => bubble.partial("Remind me")],
             [1750, () => bubble.partial("Remind me to call mom")],
             [2250, () => bubble.partial("Remind me to call mom tomorrow at 5")],
@@ -110,7 +141,7 @@ ShellRoot {
     PanelWindow {
         id: win
         screen: shell.targetScreen
-        visible: bubble.shown
+        visible: bubble.shown || shell.arming
         color: "transparent"
         anchors { top: true; bottom: true; left: true; right: true }
         WlrLayershell.namespace: "hermes-wake"
@@ -119,9 +150,24 @@ ShellRoot {
         WlrLayershell.exclusionMode: ExclusionMode.Ignore
         mask: Region {} // click-through
 
+        Loader {
+            id: capture
+            anchors.fill: parent
+            active: false
+            sourceComponent: ScreencopyView {
+                captureSource: win.screen
+                live: false
+                onHasContentChanged: if (hasContent) shell.armed()
+            }
+        }
+
         Bubble {
             id: bubble
             anchors.fill: parent
+            backdrop: capture.item
+            backdropReady: capture.item?.hasContent ?? false
+            hideBackdrop: true
+            onClosed: capture.active = false
         }
     }
 }

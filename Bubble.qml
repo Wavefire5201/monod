@@ -1,436 +1,552 @@
 import QtQuick
-import QtQuick.Shapes
 import QtQuick.Effects
 
-// Wake → orb with ripples → morphs into a speech bubble with live words → collapses.
-// Pure QtQuick so the headless test harness can render it in a plain window.
+// Liquid-glass voice bubble. A glass droplet lands where the wake word was heard, the bubble
+// rises out of it (gooey neck, then the droplet stays behind as a tail), words blur in as they
+// are transcribed, and on close the bubble sinks back into the droplet and evaporates.
+//
+// All motion is springs and clock-driven curves advanced by tick(), so the headless harness can
+// step it frame by frame. `backdrop` is the screen behind the overlay (a ScreencopyView live,
+// the fake desktop in tests); the glass shader refracts it.
 Item {
     id: root
+
+    property Item backdrop: null
+    property bool backdropReady: backdrop !== null
+    property bool hideBackdrop: false
+    property bool manual: false
+    property real level: 0           // raw mic RMS from the engine
+    property real holdDone: 5.0
+    property real holdCancel: 1.9
 
     // hidden | wake | listening | finishing | done | cancel | closing
     property string phase: "hidden"
     property string keyword: ""
     property string transcript: ""
-    property real level: 0
-    property real holdDone: 5000
-    property real holdCancel: 1700
-
     readonly property bool shown: phase !== "hidden"
-    readonly property real orbSize: 64
-    readonly property real ringW: 2
-    readonly property real pad: 26
-    readonly property real anchorX: width / 2
-    readonly property real anchorY: height * 0.78
-    readonly property real maxW: Math.min(880, width * 0.62)
-
-    readonly property color gold: "#f6c872"
-    readonly property color cyan: "#78e3ff"
-    readonly property color violet: "#b48bff"
-    readonly property color glass: Qt.rgba(0.045, 0.05, 0.075, 0.9)
-    readonly property color ink: "#f3f5fa"
-    readonly property color muted: "#8d96a8"
-    readonly property string sans: "Adwaita Sans"
-    readonly property string mono: "GeistMono NF"
 
     signal closed()
 
+    // ── layout ────────────────────────────────────────────────
+    readonly property real anchorX: width / 2
+    readonly property real anchorY: height * 0.8
+    readonly property real bottomY: anchorY - 31     // bubble's bottom edge rests here
+    readonly property real maxW: Math.min(720, width * 0.5)
+    readonly property real minW: 360
+    readonly property real padX: 24
+    readonly property real padTop: 17
+    readonly property real padBottom: 21
+    readonly property real headerH: 18
+    readonly property real gap: 9
+    readonly property real lineH: 30
+    readonly property real cornerR: 28
+    readonly property string display: "SF Pro Display"
+    readonly property string textFace: "SF Pro Text"
+    readonly property color ink: Qt.rgba(1, 1, 1, 0.96)
+
+    readonly property real targetW: Math.max(minW, Math.min(maxW, metrics.advanceWidth + padX * 2 + 6))
+    readonly property real targetH: padTop + headerH + gap + Math.max(lineH, flow.implicitHeight) + padBottom
+
+    // ── clock-driven state ────────────────────────────────────
+    property real clock: 0
+    property real phaseTime: 0
+    property int closeStage: 0
+    property real lvl: 0
+    property real glowAmt: 0
+    property real glowPhase: 0
+    property real flash: 0
+    property real sweepPos: -9
+    property real rippleT: -1
+    property real labelAt: 0
+
+    // Damped spring, SwiftUI-style: response = period (s), damping = fraction of critical.
+    component Spring: QtObject {
+        property real value: 0
+        property real target: 0
+        property real velocity: 0
+        property real response: 0.5
+        property real damping: 0.82
+        property real epsilon: 0.01
+
+        readonly property bool settled: Math.abs(target - value) < epsilon && Math.abs(velocity) < epsilon * 10
+
+        function step(dt) {
+            if (settled) {
+                value = target;
+                velocity = 0;
+                return;
+            }
+            const k = Math.pow(2 * Math.PI / response, 2);
+            const c = 4 * Math.PI * damping / response;
+            const n = Math.max(1, Math.ceil(dt / (1 / 480)));
+            const h = dt / n;
+            let x = value, v = velocity;
+            for (let i = 0; i < n; i++) {
+                v += (k * (target - x) - c * v) * h;
+                x += v * h;
+            }
+            velocity = v;
+            value = x;
+        }
+        function snap(v) {
+            value = v;
+            target = v;
+            velocity = 0;
+        }
+        function to(t, r, d) {
+            target = t;
+            if (r !== undefined) response = r;
+            if (d !== undefined) damping = d;
+        }
+    }
+
+    Spring { id: cx }
+    Spring { id: by }               // bottom edge of the bubble
+    Spring { id: hw }
+    Spring { id: hh }
+    Spring { id: rr }
+    Spring { id: d1r }
+    Spring { id: d2r }
+    Spring { id: morph; epsilon: 0.001 }
+    Spring { id: content; epsilon: 0.001 }
+    Spring { id: shake; epsilon: 0.05 }
+    readonly property var springs: [cx, by, hw, hh, rr, d1r, d2r, morph, content, shake]
+
+    readonly property real cy: by.value - hh.value
+    readonly property real sx: cx.value + shake.value
+
+    FrameAnimation {
+        running: root.shown && !root.manual
+        onTriggered: root.tick(frameTime)
+    }
+
     // ── public API ────────────────────────────────────────────
     function wake(kw) {
-        closeAnim.stop();
-        morphIn.stop();
-        holdTimer.stop();
         keyword = (kw || "hey_hermes").replace(/_/g, " ");
         transcript = "";
         setWords("");
-        morph = 0;
-        orbScale = 0;
-        phase = "wake";
-        wakeAnim.restart();
-        for (let i = 0; i < ripples.count; i++)
-            ripples.itemAt(i).fire();
+        const fresh = phase === "hidden" || phase === "closing" && closeStage > 1;
+        if (fresh) {
+            for (const s of springs)
+                s.snap(0);
+            cx.snap(anchorX);
+            by.snap(anchorY);
+            rippleT = 0;
+        }
+        setPhase("wake");
+        closeStage = 0;
+        cx.to(anchorX, 0.4, 0.8);
+        hw.to(30, 0.36, 0.52);
+        hh.to(30, 0.36, 0.52);
+        rr.to(30, 0.36, 0.52);
+        by.to(anchorY + 30, 0.36, 0.52);
+        d1r.to(0, 0.3, 1);
+        d2r.to(0, 0.3, 1);
+        morph.to(0, 0.4, 1);
+        content.to(0, 0.2, 1);
+        flash = 1;
     }
     function partial(t) {
-        if (phase === "wake" || phase === "listening") {
+        if (phase === "wake")
+            rise();
+        if (phase === "listening") {
             transcript = t;
             setWords(t);
         }
     }
     function finishing() {
-        if (phase === "listening" || phase === "wake")
-            phase = "finishing";
+        if (phase === "wake")
+            rise();
+        if (phase === "listening")
+            setPhase("finishing");
     }
     function finalText(t, cancelled) {
         if (!shown || phase === "closing")
             return;
+        if (phase === "wake")
+            rise();
         if (cancelled) {
-            phase = "cancel";
+            setPhase("cancel");
             if (!transcript)
                 setWords("");
+            shake.velocity = 720;
         } else {
             transcript = t;
             setWords(t);
-            phase = "done";
-            sweep.run();
+            setPhase("done");
+            sweepPos = -1.7;
+            flash = Math.max(flash, 0.3);
         }
-        if (morph < 1)
-            morphIn.restart();
-        holdTimer.interval = cancelled ? holdCancel : holdDone;
-        holdTimer.restart();
     }
     function dismiss() {
         if (shown && phase !== "closing") {
-            holdTimer.stop();
-            phase = "closing";
-            wakeAnim.stop();
-            morphIn.stop();
-            closeAnim.restart();
+            setPhase("closing");
+            closeStage = 0;
+            content.to(0, 0.24, 1);
         }
     }
 
-    // ── animated state ────────────────────────────────────────
-    property real morph: 0       // 0 = orb, 1 = bubble
-    property real orbScale: 0
-    property real spin: 0
-    property real spinSpeed: phase === "finishing" ? 260 : 70
-    Behavior on spinSpeed { NumberAnimation { duration: 500 } }
-    property real lvl: 0
-    property real clock: 0
-
-    FrameAnimation {
-        running: root.shown
-        onTriggered: {
-            root.spin = (root.spin + frameTime * root.spinSpeed) % 360;
-            root.clock += frameTime;
-            const db = 20 * Math.log10(Math.max(root.level, 1e-5));
-            const target = root.phase === "listening" ? Math.max(0, Math.min(1, (db + 58) / 36)) : 0.08;
-            root.lvl += (target - root.lvl) * Math.min(1, frameTime * 14);
-        }
+    // ── internals ─────────────────────────────────────────────
+    function setPhase(p) {
+        if (p !== phase)
+            labelAt = clock;
+        phase = p;
+        phaseTime = 0;
     }
 
-    SequentialAnimation {
-        id: wakeAnim
-        NumberAnimation { target: root; property: "orbScale"; from: 0; to: 1; duration: 420; easing.type: Easing.OutBack; easing.overshoot: 2.2 }
-        PauseAnimation { duration: 140 }
-        ScriptAction {
-            script: {
-                if (root.phase === "wake")
-                    root.phase = "listening";
-                morphIn.restart();
+    // Orb → bubble. The orb's body becomes the tail droplet; the bubble lifts off it.
+    function rise() {
+        setPhase("listening");
+        d1r.snap(Math.max(hw.value, 1));
+        d1r.to(12.5, 0.62, 0.6);
+        by.to(bottomY, 0.6, 0.76);
+        hw.to(targetW / 2, 0.58, 0.72);
+        hh.to(targetH / 2, 0.52, 0.8);
+        rr.to(Math.min(cornerR, targetH / 2), 0.5, 0.85);
+        morph.to(1, 0.55, 1);
+    }
+
+    function tick(dt) {
+        dt = Math.min(dt, 1 / 30);
+        clock += dt;
+        phaseTime += dt;
+
+        const db = 20 * Math.log10(Math.max(level, 1e-5));
+        const lt = phase === "listening" ? Math.max(0, Math.min(1, (db + 58) / 34)) : 0;
+        lvl += (lt - lvl) * (1 - Math.exp(-dt * (lt > lvl ? 20 : 7)));
+
+        const gt = phase === "listening" ? 0.2 + 0.8 * lvl
+                 : phase === "finishing" ? 0.5
+                 : phase === "wake" ? 0.45 : 0;
+        glowAmt += (gt - glowAmt) * (1 - Math.exp(-dt * (gt > glowAmt ? 8 : 2.6)));
+        glowPhase += dt * (phase === "finishing" ? 0.5 : 0.05 + 0.12 * lvl);
+        flash *= Math.exp(-dt * 4.5);
+        if (sweepPos > -5) {
+            sweepPos += dt * 2.4;
+            if (sweepPos > 2.2)
+                sweepPos = -9;
+        }
+        if (rippleT >= 0) {
+            rippleT += dt;
+            if (rippleT > 1.4)
+                rippleT = -1;
+        }
+
+        switch (phase) {
+        case "wake":
+            if (phaseTime > 0.3)
+                rise();
+            break;
+        case "listening":
+        case "finishing":
+        case "done":
+        case "cancel":
+            if (phaseTime > 0.16 && content.target < 1)
+                content.to(1, 0.42, 1);
+            if (d2r.target < 6 && (phase !== "listening" || phaseTime > 0.2))
+                d2r.to(6.5, 0.7, 0.55);
+            if (phase !== "listening" || phaseTime > 0.6) {
+                // settled: follow text size with a calmer spring
+                hw.to(targetW / 2, 0.42, 0.86);
+                hh.to(targetH / 2, 0.42, 0.86);
+                rr.to(Math.min(cornerR, targetH / 2), 0.42, 0.86);
             }
+            if (phase === "done" && phaseTime > holdDone || phase === "cancel" && phaseTime > holdCancel)
+                dismiss();
+            break;
+        case "closing":
+            if (closeStage === 0 && phaseTime > 0.09) {
+                closeStage = 1;
+                by.to(anchorY + 20, 0.44, 0.84);
+                hw.to(20, 0.44, 0.84);
+                hh.to(20, 0.44, 0.84);
+                rr.to(20, 0.44, 0.84);
+                d1r.to(16, 0.4, 0.8);
+                d2r.to(0, 0.3, 1);
+                morph.to(0, 0.4, 1);
+            } else if (closeStage === 1 && phaseTime > 0.42) {
+                closeStage = 2;
+                for (const s of [hw, hh, rr, d1r])
+                    s.to(0, 0.3, 1);
+            } else if (closeStage === 2 && hw.value < 0.4 && d1r.value < 0.4) {
+                closeStage = 3;
+                phase = "hidden";
+                closed();
+            }
+            break;
         }
-    }
-    NumberAnimation { id: morphIn; target: root; property: "morph"; to: 1; duration: 620; easing.type: Easing.OutBack; easing.overshoot: 0.9 }
 
-    SequentialAnimation {
-        id: closeAnim
-        NumberAnimation { target: root; property: "morph"; to: 0; duration: 360; easing.type: Easing.InCubic }
-        NumberAnimation { target: root; property: "orbScale"; to: 0; duration: 260; easing.type: Easing.InBack }
-        ScriptAction { script: { root.phase = "hidden"; root.closed(); } }
+        for (const s of springs)
+            s.step(dt);
     }
 
-    Timer { id: holdTimer; onTriggered: root.dismiss() }
-
-    // ── words (diffed so only new words animate in) ───────────
+    // ── words (diffed; changed or new words blur in, staggered) ──
     ListModel { id: words }
     function setWords(t) {
         const ws = t.split(/\s+/).filter(w => w.length);
+        let k = 0;
         for (let i = 0; i < Math.min(ws.length, words.count); i++)
             if (words.get(i).w !== ws[i])
-                words.setProperty(i, "w", ws[i]);
+                words.set(i, { w: ws[i], born: clock + 0.03 * k++ });
         for (let i = words.count; i < ws.length; i++)
-            words.append({ w: ws[i] });
+            words.append({ w: ws[i], born: clock + 0.035 * k++ });
         if (words.count > ws.length)
             words.remove(ws.length, words.count - ws.length);
     }
 
-    // ── sizing ────────────────────────────────────────────────
-    TextMetrics { id: metrics; font: probe.font; text: root.transcript || "Go ahead, I'm listening…" }
-    Text { id: probe; visible: false; font.family: root.sans; font.pixelSize: 26; font.weight: Font.Medium }
+    Text { id: probe; visible: false; font.family: root.display; font.pixelSize: 24; font.weight: Font.Medium }
+    TextMetrics { id: metrics; font: probe.font; text: root.transcript || placeholder.text }
+    TextMetrics { id: spaceMetrics; font: probe.font; text: "a a" }
+    TextMetrics { id: aMetrics; font: probe.font; text: "aa" }
 
-    readonly property real targetW: Math.max(440, Math.min(maxW, metrics.advanceWidth + pad * 2 + 8))
-    readonly property real targetH: pad * 2 + 22 + 14 + Math.max(34, flow.implicitHeight)
-    property real animW: targetW
-    property real animH: targetH
-    Behavior on animW { SpringAnimation { spring: 3.2; damping: 0.32; epsilon: 0.3 } }
-    Behavior on animH { SpringAnimation { spring: 3.2; damping: 0.32; epsilon: 0.3 } }
+    // ── backdrop textures ─────────────────────────────────────
+    ShaderEffectSource {
+        id: sharpSrc
+        anchors.fill: parent
+        sourceItem: root.backdrop
+        hideSource: root.hideBackdrop
+        visible: false
+    }
+    ShaderEffectSource {
+        id: smallSrc
+        anchors.fill: parent
+        sourceItem: root.backdrop
+        hideSource: root.hideBackdrop
+        textureSize: Qt.size(Math.max(1, root.width / 2), Math.max(1, root.height / 2))
+        visible: false
+    }
+    MultiEffect {
+        id: blurFx
+        anchors.fill: parent
+        source: smallSrc
+        blurEnabled: true
+        blur: 1
+        blurMax: 32
+        autoPaddingEnabled: false
+    }
+    ShaderEffectSource {
+        id: blurSrc
+        anchors.fill: parent
+        sourceItem: blurFx
+        hideSource: true
+        visible: false
+    }
+
+    // ── the glass ─────────────────────────────────────────────
+    readonly property real rippleR: 24 + 460 * (1 - Math.pow(1 - Math.min(1, Math.max(0, rippleT) / 1.4), 3))
+    readonly property real rippleAmt: rippleT < 0 ? 0 : Math.pow(1 - rippleT / 1.4, 2) * Math.min(1, rippleT * 8)
+    readonly property real breath: 3 * lvl
+
+    ShaderEffect {
+        id: glass
+        readonly property real m: 84
+        readonly property real x0: Math.max(0, Math.min(root.sx - hw.value - 4, root.anchorX - 40, root.rippleAmt > 0 ? root.anchorX - root.rippleR - 60 : 1e9) - m)
+        readonly property real y0: Math.max(0, Math.min(root.cy - hh.value - 4, root.rippleAmt > 0 ? root.anchorY - root.rippleR - 60 : 1e9) - m)
+        readonly property real x1: Math.min(root.width, Math.max(root.sx + hw.value + 4, root.anchorX + 40, root.rippleAmt > 0 ? root.anchorX + root.rippleR + 60 : -1e9) + m)
+        readonly property real y1: Math.min(root.height, Math.max(root.anchorY + 40, root.rippleAmt > 0 ? root.anchorY + root.rippleR + 60 : -1e9) + m)
+        x: x0
+        y: y0
+        width: Math.max(1, x1 - x0)
+        height: Math.max(1, y1 - y0)
+        visible: root.shown && (hw.value > 0.05 || d1r.value > 0.05 || root.rippleAmt > 0)
+        // evaporate: fade the last few pixels instead of leaving a speck
+        opacity: root.phase === "closing" && root.closeStage >= 2 ? Math.min(1, Math.max(hw.value, d1r.value) / 10) : 1
+
+        property point itemSize: Qt.point(width, height)
+        property point origin: Qt.point(x, y)
+        property point screenSize: Qt.point(root.width, root.height)
+        property vector4d rect: Qt.vector4d(root.sx, root.cy, Math.max(0, hw.value + root.breath), Math.max(0, hh.value + root.breath * 0.6))
+        property real radius: Math.max(0, rr.value + root.breath * 0.6)
+        property real cornerN: 2 + 0.7 * Math.max(0, Math.min(1, morph.value))
+        property vector4d drop1: Qt.vector4d(root.anchorX, root.anchorY, Math.max(0, d1r.value), 0)
+        property vector4d drop2: Qt.vector4d(root.anchorX - 19, root.anchorY + 27, Math.max(0, d2r.value), 0)
+        property real goo: 30
+        property real bezel: root.lerp(30, 15, Math.max(0, Math.min(1, morph.value)))
+        property real refraction: 0.75
+        property real darken: Math.max(0, Math.min(1, morph.value))
+        property real glow: root.glowAmt
+        property real glowPhase: root.glowPhase
+        property real sweep: root.sweepPos
+        property real flash: root.flash
+        property vector4d ripple: Qt.vector4d(root.anchorX, root.anchorY, root.rippleR, root.rippleAmt)
+        property real shadow: Math.min(1, Math.max(hw.value, d1r.value) / 24) * (0.55 + 0.45 * Math.max(0, Math.min(1, morph.value)))
+        property real hasBackdrop: root.backdropReady ? 1 : 0
+        property real core: Math.max(0, 1 - Math.max(0, Math.min(1, morph.value)) * 1.6)
+        property var sharpTex: sharpSrc
+        property var blurTex: blurSrc
+
+        fragmentShader: Qt.resolvedUrl("shaders/glass.frag.qsb")
+    }
 
     function lerp(a, b, t) { return a + (b - a) * t; }
+    function ease(p) { return 1 - Math.pow(1 - Math.max(0, Math.min(1, p)), 3); }
 
-    // ── backdrop ──────────────────────────────────────────────
-    Rectangle {
-        anchors.fill: parent
-        opacity: root.shown && root.phase !== "closing" ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
-        gradient: Gradient {
-            GradientStop { position: 0.0; color: "transparent" }
-            GradientStop { position: 0.5; color: "transparent" }
-            GradientStop { position: 1.0; color: Qt.rgba(0.01, 0.01, 0.03, 0.62) }
-        }
-    }
-
-    // Aura under the bubble
-    Rectangle {
-        id: aura
-        width: card.width + 120
-        height: card.height + 90
-        x: root.anchorX - width / 2
-        y: card.y + card.height / 2 - height / 2
-        radius: height / 2
-        opacity: root.orbScale * (0.30 + 0.25 * root.lvl)
-        layer.enabled: true
-        layer.effect: MultiEffect { blurEnabled: true; blur: 1.0; blurMax: 64 }
-        gradient: Gradient {
-            orientation: Gradient.Horizontal
-            GradientStop { position: 0.0; color: root.violet }
-            GradientStop { position: 0.5; color: root.cyan }
-            GradientStop { position: 1.0; color: root.gold }
-        }
-    }
-
-    // Ripples on wake
-    Repeater {
-        id: ripples
-        model: 3
-        Rectangle {
-            id: ring
-            required property int index
-            function fire() { rip.restart(); }
-            width: root.orbSize
-            height: width
-            radius: width / 2
-            x: root.anchorX - width / 2
-            y: root.anchorY - height / 2
-            color: "transparent"
-            border.width: 2
-            border.color: [root.gold, root.cyan, root.violet][index]
-            opacity: 0
-            SequentialAnimation {
-                id: rip
-                PauseAnimation { duration: 90 + index * 150 }
-                ParallelAnimation {
-                    NumberAnimation { target: ring; property: "scale"; from: 0.6; to: 6.5; duration: 1100; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: ring; property: "opacity"; from: 0.75; to: 0; duration: 1100; easing.type: Easing.OutQuad }
-                }
-            }
-        }
-    }
-
-    // Thought-trail dots below the bubble
-    Repeater {
-        model: 2
-        Rectangle {
-            required property int index
-            readonly property real s: index === 0 ? 16 : 9
-            width: s
-            height: s
-            radius: s / 2
-            x: card.x + 38 - index * 16 - s / 2
-            y: card.y + card.height + 8 + index * 16
-            color: root.glass
-            border.width: 1.5
-            border.color: Qt.alpha(root.cyan, 0.8)
-            opacity: Math.max(0, Math.min(1, (root.morph - 0.75 - index * 0.1) * 6))
-            scale: 0.6 + 0.4 * opacity
-        }
-    }
-
-    // ── the bubble ────────────────────────────────────────────
+    // ── content, clipped to the glass ─────────────────────────
     Item {
-        id: card
-        width: root.lerp(root.orbSize, root.animW, root.morph)
-        height: root.lerp(root.orbSize, root.animH, root.morph)
-        x: root.anchorX - width / 2
-        y: root.anchorY - root.orbSize / 2 - (height - root.orbSize)
-        scale: root.orbScale
-        transformOrigin: Item.Bottom
-        readonly property real r: Math.min(height / 2, root.lerp(root.orbSize / 2, 30, root.morph))
+        id: clipBox
+        x: root.sx - hw.value
+        y: by.value - 2 * hh.value
+        width: Math.max(0, 2 * hw.value)
+        height: Math.max(0, 2 * hh.value)
+        clip: true
+        visible: content.value > 0.002
 
-        // Gradient ring: outer minus inner rounded rect, conic fill that spins.
-        Shape {
-            anchors.fill: parent
-            preferredRendererType: Shape.CurveRenderer
-            layer.enabled: true
-            layer.samples: 4
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: root.cyan
-                shadowBlur: 0.7
-                shadowOpacity: 0.55 + 0.4 * root.lvl
-                shadowHorizontalOffset: 0
-                shadowVerticalOffset: 0
-                blurMax: 32
-            }
-            ShapePath {
-                strokeWidth: -1
-                fillRule: ShapePath.OddEvenFill
-                fillGradient: ConicalGradient {
-                    centerX: card.width / 2
-                    centerY: card.height / 2
-                    angle: root.spin
-                    GradientStop { position: 0.0; color: root.gold }
-                    GradientStop { position: 0.33; color: root.cyan }
-                    GradientStop { position: 0.66; color: root.violet }
-                    GradientStop { position: 1.0; color: root.gold }
-                }
-                PathRectangle { x: 0; y: 0; width: card.width; height: card.height; radius: card.r }
-                PathRectangle {
-                    x: root.ringW; y: root.ringW
-                    width: card.width - root.ringW * 2; height: card.height - root.ringW * 2
-                    radius: Math.max(0, card.r - root.ringW)
-                }
-            }
-        }
+        Item {
+            id: inner
+            x: hw.value - root.targetW / 2
+            y: 2 * hh.value - root.targetH
+            width: root.targetW
+            height: root.targetH
+            opacity: Math.min(1, content.value * 1.25)
+            scale: 0.965 + 0.035 * content.value
+            transformOrigin: Item.Bottom
+            layer.enabled: content.value < 0.995
+            layer.effect: MultiEffect { blurEnabled: true; blurMax: 24; blur: Math.max(0, 1 - content.value) }
 
-        Rectangle {
-            id: glassFill
-            anchors.fill: parent
-            anchors.margins: root.ringW
-            radius: Math.max(0, card.r - root.ringW)
-            color: root.glass
-            clip: true
-            gradient: Gradient {
-                GradientStop { position: 0.0; color: Qt.rgba(0.09, 0.10, 0.14, 0.92) }
-                GradientStop { position: 1.0; color: root.glass }
-            }
-
-            // Light sweep when the final text lands
-            Rectangle {
-                id: sweep
-                function run() { sweepAnim.restart(); }
-                width: 160
-                height: parent.height * 3
-                rotation: 22
-                y: -parent.height
-                x: -width * 2
-                opacity: 0.0
-                gradient: Gradient {
-                    orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: "transparent" }
-                    GradientStop { position: 0.5; color: Qt.rgba(1, 1, 1, 0.16) }
-                    GradientStop { position: 1.0; color: "transparent" }
-                }
-                ParallelAnimation {
-                    id: sweepAnim
-                    NumberAnimation { target: sweep; property: "x"; from: -sweep.width * 2; to: glassFill.width + sweep.width; duration: 900; easing.type: Easing.InOutCubic }
-                    SequentialAnimation {
-                        NumberAnimation { target: sweep; property: "opacity"; from: 0; to: 1; duration: 350 }
-                        NumberAnimation { target: sweep; property: "opacity"; to: 0; duration: 550 }
+            // header: live waveform glyph, state label, wake phrase
+            Row {
+                id: wave
+                x: root.padX
+                y: root.padTop
+                height: root.headerH
+                spacing: 2.5
+                Repeater {
+                    model: 5
+                    Rectangle {
+                        required property int index
+                        readonly property real env: [0.5, 0.82, 1, 0.78, 0.46][index]
+                        readonly property real amp: root.phase === "listening"
+                            ? root.lvl * env * (0.62 + 0.38 * Math.sin(root.clock * 8.5 + index * 1.4))
+                            : root.phase === "finishing"
+                                ? 0.32 * (0.5 + 0.5 * Math.sin(root.clock * 7 - index * 0.95))
+                                : 0
+                        width: 3
+                        height: 3 + 14 * Math.max(0, amp)
+                        radius: 1.5
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Qt.rgba(1, 1, 1, 0.9)
                     }
                 }
             }
-        }
 
-        // Orb core (visible while it's still a circle)
-        Rectangle {
-            id: core
-            width: 16 + 10 * root.lvl
-            height: width
-            radius: width / 2
-            anchors.centerIn: parent
-            opacity: Math.max(0, 1 - root.morph * 2.5)
-            scale: 1 + 0.12 * Math.sin(root.clock * 5)
-            gradient: Gradient {
-                GradientStop { position: 0.0; color: "#ffffff" }
-                GradientStop { position: 1.0; color: root.cyan }
-            }
-            layer.enabled: true
-            layer.effect: MultiEffect { shadowEnabled: true; shadowColor: root.cyan; shadowBlur: 1.0; shadowOpacity: 1; blurMax: 24 }
-        }
+            Item {
+                id: labelBox
+                x: wave.x + wave.width + 9
+                y: root.padTop
+                height: root.headerH
+                width: label.implicitWidth
+                readonly property real p: root.ease((root.clock - root.labelAt) / 0.35)
+                opacity: p
+                transform: Translate { y: 4 * (1 - labelBox.p) }
 
-        // Content
-        Item {
-            anchors.fill: parent
-            anchors.margins: root.pad
-            opacity: Math.max(0, Math.min(1, (root.morph - 0.72) / 0.28))
-            clip: true
-
-            Row {
-                id: header
-                spacing: 10
-                height: 22
-
-                // Level bars
-                Row {
+                Text {
+                    id: label
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 3
-                    Repeater {
-                        model: 5
-                        Rectangle {
-                            required property int index
-                            width: 3
-                            radius: 1.5
-                            anchors.verticalCenter: parent.verticalCenter
-                            height: root.phase === "finishing"
-                                ? 4 + 10 * Math.max(0, Math.sin(root.clock * 9 - index * 0.9))
-                                : root.phase === "done" || root.phase === "cancel"
-                                    ? 4
-                                    : 4 + 16 * root.lvl * (0.55 + 0.45 * Math.abs(Math.sin(root.clock * 7 + index * 1.7)))
-                            color: [root.gold, root.gold, root.cyan, root.violet, root.violet][index]
+                    text: ({ wake: "Listening", listening: "Listening", finishing: "Transcribing",
+                             done: "Got it", cancel: "No speech", closing: "", hidden: "" })[root.phase] ?? ""
+                    font.family: root.textFace
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: -0.08
+                    color: Qt.rgba(1, 1, 1, 0.5)
+                }
+                // shimmer while transcribing
+                Text {
+                    id: labelHi
+                    anchors.fill: label
+                    text: label.text
+                    font: label.font
+                    color: "white"
+                    visible: false
+                }
+                Item {
+                    id: shimmerMask
+                    anchors.fill: label
+                    visible: false
+                    layer.enabled: true
+                    Rectangle {
+                        width: 46
+                        height: parent.height
+                        x: -width + ((root.clock * 95) % (shimmerMask.width + width * 2))
+                        gradient: Gradient {
+                            orientation: Gradient.Horizontal
+                            GradientStop { position: 0; color: "transparent" }
+                            GradientStop { position: 0.5; color: "white" }
+                            GradientStop { position: 1; color: "transparent" }
                         }
                     }
                 }
-
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: ({ wake: "LISTENING", listening: "LISTENING", finishing: "TRANSCRIBING",
-                             done: "HEARD", cancel: "NO SPEECH", closing: "", hidden: "" })[root.phase]
-                    font.family: root.mono
-                    font.pixelSize: 11
-                    font.letterSpacing: 3
-                    color: root.muted
+                MultiEffect {
+                    anchors.fill: label
+                    source: labelHi
+                    maskEnabled: true
+                    maskSource: shimmerMask
+                    visible: root.phase === "finishing"
                 }
             }
 
             Text {
                 anchors.right: parent.right
-                anchors.verticalCenter: header.verticalCenter
-                text: root.keyword.toUpperCase()
-                font.family: root.mono
-                font.pixelSize: 11
-                font.letterSpacing: 3
-                color: Qt.alpha(root.gold, 0.85)
+                anchors.rightMargin: root.padX
+                y: root.padTop
+                height: root.headerH
+                verticalAlignment: Text.AlignVCenter
+                text: root.keyword
+                font.family: root.textFace
+                font.pixelSize: 13
+                font.weight: Font.Medium
+                color: Qt.rgba(1, 1, 1, 0.3)
             }
 
             Flow {
                 id: flow
-                y: header.height + 14
-                width: root.targetW - root.pad * 2
-                spacing: 7
+                x: root.padX
+                y: root.padTop + root.headerH + root.gap
+                width: root.targetW - root.padX * 2
+                spacing: spaceMetrics.advanceWidth - aMetrics.advanceWidth
 
                 Repeater {
                     model: words
                     Text {
                         id: word
                         required property string w
+                        required property real born
+                        readonly property real p: Math.max(0, Math.min(1, (root.clock - born) / 0.5))
+                        readonly property real e: root.ease(p)
                         text: w
+                        height: root.lineH
+                        verticalAlignment: Text.AlignVCenter
                         font: probe.font
-                        color: root.phase === "cancel" ? root.muted : root.ink
-                        opacity: 0
-                        transform: Translate { id: tr; y: 10 }
-                        Component.onCompleted: appear.start()
-                        ParallelAnimation {
-                            id: appear
-                            NumberAnimation { target: word; property: "opacity"; to: 1; duration: 260; easing.type: Easing.OutCubic }
-                            NumberAnimation { target: tr; property: "y"; to: 0; duration: 380; easing.type: Easing.OutBack }
-                        }
+                        color: root.phase === "cancel" ? Qt.rgba(1, 1, 1, 0.5) : root.ink
+                        opacity: Math.min(1, p * 2.4)
+                        transform: Translate { y: 7 * (1 - word.e) }
+                        layer.enabled: word.p < 1
+                        layer.effect: MultiEffect { blurEnabled: true; blurMax: 14; blur: 1 - word.e }
                     }
                 }
 
                 Text {
+                    id: placeholder
                     visible: words.count === 0
-                    text: root.phase === "cancel" ? "Didn't catch anything." : "Go ahead, I'm listening…"
+                    height: root.lineH
+                    verticalAlignment: Text.AlignVCenter
+                    text: root.phase === "cancel" ? "Didn't catch that." : "Go ahead, I'm listening"
                     font: probe.font
-                    color: root.muted
-                    opacity: root.phase === "cancel" ? 1 : 0.55 + 0.3 * Math.sin(root.clock * 3)
+                    color: Qt.rgba(1, 1, 1, root.phase === "cancel" ? 0.55 : 0.34 + 0.08 * Math.sin(root.clock * 2.6))
                 }
 
-                Rectangle {
+                Item {
+                    width: 2
+                    height: root.lineH
                     visible: root.phase === "listening" && words.count > 0
-                    width: 3
-                    height: 28
-                    radius: 1.5
-                    color: root.cyan
-                    opacity: Math.sin(root.clock * 8) > 0 ? 1 : 0.15
+                    Rectangle {
+                        width: 2
+                        height: 24
+                        radius: 1
+                        anchors.centerIn: parent
+                        color: "white"
+                        opacity: 0.25 + 0.75 * Math.pow(0.5 + 0.5 * Math.cos(root.clock * Math.PI * 2 / 1.05), 2)
+                    }
                 }
             }
         }

@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# Render the overlay headlessly (GPU via offscreen OpenGL) and build contact sheets.
-# Usage: tests/render.sh <out-dir>
+# Render the overlay headlessly (GPU via offscreen OpenGL), frame-exact at 60 fps.
+# Usage: tests/render.sh <out-dir> [every-nth-frame]
+# Writes frames, a contact sheet of key moments, and out.mp4. Keep <out-dir> off /tmp (tmpfs).
 set -euo pipefail
-out=${1:?usage: tests/render.sh <out-dir>}
+out=${1:?usage: tests/render.sh <out-dir> [every]}
+every=${2:-1}
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$out"
-rm -f "${out:?}"/*.png
-QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl HW_FRAMES="$out" \
-  timeout 30 qs -p "$root/tests/ui" 2>&1 | grep -E 'ERROR|WARN.*(qml|scene|QML)' || true
+rm -f "${out:?}"/*.jpg "${out:?}"/*.png "${out:?}"/out.mp4
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl HW_FRAMES="$out" HW_EVERY="$every" \
+  timeout 600 qs -p "$root/tests/ui" 2>&1 | grep -Ev 'Qt version|crash|^\s*$|INFO|Shell ID|Saving logs' || true
 cd "$out"
-magick montage $(ls [0-9]*.png | head -6) -tile 2x3 -geometry 960x540+4+4 -background '#111' sheetA.png
-magick montage $(ls [0-9]*.png | tail -n +7) -tile 2x3 -geometry 960x540+4+4 -background '#111' sheetB.png
-ls "$out"
+n=$(ls [0-9]*.jpg | wc -l)
+echo "frames: $n"
+ffmpeg -loglevel error -y -framerate $((60 / every)) -pattern_type glob -i '[0-9]*.jpg' \
+  -c:v libx264 -pix_fmt yuv420p -crf 18 out.mp4
+# key moments, cropped around the bubble: pop, ripple, neck, landed, words, transcribing, sweep, sink, evaporate, shake
+magick montage $(for f in 18 24 36 44 66 250 285 306 458 470 478 632; do printf '%04d.jpg ' $f; done) \
+  -crop 860x300+370+530 -tile 3x -geometry +3+3 -background '#111' sheet.jpg
+echo "$out/out.mp4  $out/sheet.jpg"
