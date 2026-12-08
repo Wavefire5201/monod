@@ -1,0 +1,192 @@
+# How the look was made
+
+This is the honest account of how hermes-wake's liquid-glass UI came together: what was researched, what was
+decided by eye, every number that matters, and the loop that produced it. It's written so you can reproduce the
+process, not just the result.
+
+## The brief
+
+The direction came in a handful of sentences:
+
+- "a really cool transition into a speech bubble"
+- "completely refine the design to make it liquid-glass like, apple level quality. the smoothness, the details, the
+  animations. transitions etc. no slop. you can use references from online"
+- "make sure the back and forth design is crisp and beautiful just like it so far"
+
+"No slop" was the useful constraint. It ruled out the defaults a generated UI reaches for: monospace labels,
+neon rings, gradient borders, glows for their own sake. Every element had to be something Apple's own
+material would plausibly do.
+
+## Research
+
+Before the redesign, three sources were read for technique. Their code was re-implemented, not copied.
+
+| Source | What it gave |
+|---|---|
+| [ybouane/liquidglass](https://www.npmjs.com/package/@ybouane/liquidglass) `src/shaders.ts` | Rounded-rect SDF, a circular-arc bevel height `h = sqrt(d(2R − d))`, normals by finite differences of the SDF, refraction offset from IOR 1.5, R/G/B sampled along the normal for chromatic aberration, Blinn-Phong lobes plus fresnel, a saturation boost |
+| [Prismal](https://github.com/styropyr0/Prismal) `TECHNICAL.md` | The same pipeline from another angle, and one warning that mattered: keep the bevel under about 35% of the shape's half-size or small shapes break |
+| Haze's liquid-glass notes | A catalogue of bezel profiles (circle, squircle, lip, concave). The circular arc won: it reads as a thick lens without looking inflated |
+| Apple's Liquid Glass announcement (June 2025) | The behavioural spec: refracts and reflects what's behind it, specular highlights that react, tint taken from surrounding content, adapts to light and dark |
+
+These weren't researched; they came from prior knowledge or were picked by eye, and they're labelled that way below:
+
+- the Apple-Intelligence-like hue palette;
+- the spring model (SwiftUI's response/damping parameterisation);
+- SF Pro (already installed on the machine).
+
+The Quickshell and Qt APIs weren't looked up online either. They were read from the machine:
+
+- `quickshell-wayland-screencopy.qmltypes` for `ScreencopyView`;
+- `qsb` in `/usr/lib/qt6/bin`;
+- an existing Quickshell shell (noctalia) for layer-shell, input masks and `MultiEffect` usage;
+- a throwaway 1×1 overlay that timed a one-shot screen capture at about 18 ms.
+
+## Architecture of the look
+
+### A frozen backdrop
+
+Real refraction needs the pixels behind the glass, and a Wayland overlay can't read them. So on wake, the
+overlay maps transparent, takes one wlr-screencopy frame (`ScreencopyView { live: false }`, recreated per wake),
+and only then starts drawing. A 250 ms timeout shows the glass without refraction if the capture never arrives.
+
+Why one shot and not live: a live capture would contain the bubble itself. The cost is that video behind the
+glass looks paused inside it, which in practice nobody notices for the few seconds it's up.
+
+A second copy at half resolution is blurred once with `MultiEffect` (`blur: 1`, `blurMax: 32`). That gives the
+frosted body; the sharp copy gives the rim.
+
+### One shader (`shaders/glass.frag`)
+
+Everything glass is a single fragment shader over a box that tightly bounds the shapes, compiled with
+`qsb --glsl "300es,330" --hlsl 50 --msl 12`.
+
+**Shape.**
+- Up to four cards and two droplets.
+- Cards are rounded rects with superellipse corners: exponent `n = 2 + 0.7·morph`. They're circles while they are
+  the orb and become continuous Apple-style corners as they turn into a card.
+- Everything is joined with a polynomial smooth-min, `min(a,b) − h²·k/4`. That join is the "goo": the neck between
+  a card and the droplet, a reply budding out of your card, cards parting.
+- Goo radius is 30 between drops and 24 between cards. Cards sit 16 px apart: at 14 px the union left a bright seam.
+
+**Lens.**
+- A circular-arc bezel: `t = clamp(−d/bz)`, height `h = sqrt(1 − (1−t)²)`, `bend = 1 − h`.
+- The slope is capped at 4, and the normal is `normalize(n·slope·0.55, 1)`.
+- Bezel width is `lerp(30, 15, morph)`, clamped to the shape's own half-thickness, so a 6 px droplet is a full dome
+  instead of a clipped lens with a dark speck in the middle.
+- Refraction: `disp = −n·bend·0.75·bz`.
+- Chromatic aberration: `bend·0.75·3.2` px along the normal, twice that on the blurred sample.
+- Sharp and blurred backdrops are mixed by `(1−t)·0.55 + (1−darken)·0.45`, so the rim stays crisp and the body frosts.
+- Saturation ×1.35 (Rec.709 luma). Rim darkening `×(1 − 0.22·bend²)`.
+
+**Legibility.** White text has to read over a white document and a black terminal alike, so the card body
+smokes adaptively:
+
+    smoke = glass · mix(0.34, 0.15, smoothstep(0.25, 0.9, luma)) + (0.035, 0.037, 0.048)
+
+This is weighted toward the interior. It's excluded from the droplets, which would otherwise pick up the grey tint.
+
+**Light.**
+- Key light from the top left, `(−0.5, −0.8, 0.6)`, exponent 70 at 0.85.
+- Fill light from the bottom right, `(0.55, 0.75, 0.8)`, exponent 40 at 0.3.
+- Fresnel `(1 − N.z)^2.5 · 0.22`.
+- A hairline rim that brightens where it faces the key light.
+- A faint top sheen through the slab.
+
+**Colour.**
+- Five hues cycled around the rim with smoothstep, picked by eye to sit near Apple Intelligence's palette:
+  `#bd82f2 #f5baeb #8c9eff #ff6678 #ffba70`.
+- The same hues swirl inside the orb, so it stays visible on a white page, where a clear droplet looked like a
+  flat disc.
+- The glow pools inside the rim and bleeds onto the desktop as `0.32·exp(−d/22)`.
+- It follows your voice while listening and pulses faster while thinking.
+
+**Moments.**
+- A ripple through the desktop on wake: a 34 px band expanding over 1.4 s.
+- A light sweep across a card when its text lands.
+- A brief specular flash.
+- A shake when nothing was heard.
+- A shadow of `0.15·exp(−(d/24)²) + 0.09·exp(−d/2.5)`: the first version (0.26 / 0.10) was too heavy.
+
+### Motion
+
+Every animated value is a damped spring in SwiftUI's terms: `response` is the period in seconds and `damping`
+is the fraction of critical damping. In code, `k = (2π/response)²` and `c = 4π·damping/response`, integrated in
+substeps of 1/480 s.
+
+| Moment | response, damping |
+|---|---|
+| Orb pops in | 0.36, 0.52 (bouncy on purpose) |
+| Card rises out of the orb | position 0.6/0.76, width 0.58/0.72, height 0.52/0.8, corner 0.5/0.85, morph 0.55/1 |
+| Card follows its text afterwards | 0.42, 0.86 |
+| Tail droplet settles | 0.62, 0.6 |
+| Close: sink into the droplet | 0.44, 0.84, staggered 0.08 s per card |
+| Evaporate | 0.3, 1 |
+| No-speech shake | an impulse of 720 px/s on a 0.5/0.82 spring |
+
+Words don't type on. Each fades and rises 7 px out of a blur over 0.5 s. Each card keeps a queue of new words
+and releases them at about 20 a second, faster when it falls behind, so a burst from the model still reads as a
+cadence. Only released words are laid out, which keeps the caret and the card's height in step with what you
+can see. While a reply streams, the half-typed last word is held back, and the card opens to full width at once
+so lines never re-wrap mid-sentence.
+
+Type: SF Pro Display 24 Medium for the words, SF Pro Text 13 DemiBold for labels.
+
+Hyprland: a layer rule `no_anim` for namespace `hermes-wake` stops the compositor's own fade from fighting all
+of this.
+
+## The loop that made it good
+
+The quality came from iteration on rendered frames, not from getting it right the first time.
+
+1. **One clock.** All motion is stepped by `Bubble.tick(dt)`. Live, a `FrameAnimation` drives it. In tests, a
+   harness calls it exactly once per rendered frame. Stepping in a tight loop skips layout and leaves text sizes stale.
+2. **Headless, frame-exact renders.** Use `QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl`;
+   the software renderer silently drops Shapes and `MultiEffect`. `tests/ui/shell.qml` puts the bubble over a fake
+   desktop chosen to be hostile to glass: a white document, a dark terminal and saturated wallpaper blobs. It plays
+   a scripted conversation and saves every frame.
+3. **Look at it.** `ffmpeg` makes a 60 fps video. `magick montage` makes a contact sheet of the key moments, and
+   cropped strips of the details. Critique those the way a designer would, fix, and render again.
+4. **Check the real thing invisibly.** A 1×1 layer surface timed the capture. A second instance rendered the real
+   bubble over a real screen capture without showing anything on screen.
+
+What that loop caught, in order:
+
+| Problem | Fix |
+|---|---|
+| Shapes and effects missing in headless renders | Use the RHI OpenGL backend |
+| The whole overlay vanished after the first ripple | `target: parent` in a delegate animation hit the root; target the delegate |
+| Orb invisible on white | Coloured swirl inside it, plus rim darkening |
+| Dark speck in small droplets | Bezel clamped to the shape's thickness |
+| White text unreadable over white | Adaptive smoke |
+| Droplets tinted grey | Exclude them from the smoke |
+| Shadow too heavy | Lighter, tighter shadow |
+| A speck left after evaporating | Fade opacity in the last stage |
+| Bubble drawn at the left edge on the first live run | The layer surface is 0×0 when the wake lands; place it on the first tick with a real size (`tests/place.sh`) |
+| Bright seam between stacked cards | Wider gap, less goo between cards |
+| Reply re-wrapping as it streamed | Full width while streaming |
+| Empty "You" card and a caret racing ahead | A stagger delay that never reset; replaced with a per-card word queue (`tests/edge.sh`) |
+
+## The TV version
+
+The Android TV runs the same conversation in a WebView. Its GPU animates blur and filters at a few frames a
+second, so nothing there refracts. Instead it uses:
+
+- dark smoked cards with a hairline highlight;
+- glows as static box-shadows whose opacity pulses;
+- every motion done with opacity and transform only;
+- FLIP transforms to move cards when the stack changes.
+
+It was tested in headless Chromium at the TV's 1280×720, and then on the TV itself over adb.
+
+## Related work
+
+Similar projects, as of December 2026:
+
+- [hey-jarvis](https://github.com/Atzingen/hey-jarvis): wake word, follow-up listening, Hyprland.
+- [juno-assistant](https://github.com/sarthax10/juno-assistant): sherpa-onnx keyword spotting with a Quickshell orb.
+- [MacShell](https://github.com/0-ss/MacShell): Quickshell with a liquid-glass refraction shader, for a bar and dock.
+- [end-4/dots-hyprland](https://github.com/end-4/dots-hyprland): a Quickshell AI chat sidebar.
+- [kube.io's write-up](https://kube.io/blog/liquid-glass-css-svg/): a clear explanation of the refraction technique.
+
+What hermes-wake adds is the combination: screen-refracting gooey glass cards that a streamed reply fills in,
+inside a voice overlay.
