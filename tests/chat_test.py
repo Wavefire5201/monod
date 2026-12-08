@@ -1,6 +1,8 @@
-"""End to end against OpenCode Go: a typed question, a streamed reply, then a spoken follow-up
-(tests/wavs/pos.wav played into the follow-up window) and a second reply, then the window closing.
-Needs the hex service and network. Run: .venv/bin/python tests/chat_test.py"""
+"""End to end against the configured brain (Hermes on davinci, or --brain opencode): a typed question, a
+streamed reply, then a spoken follow-up clip played into the follow-up window and a second reply, then the
+window closing. Needs the hex service and network.
+Run: .venv/bin/python tests/chat_test.py [--brain hermes|opencode] [--clip pos|neg_chat|...]
+Against Hermes the clip defaults to small talk, so the test never schedules or runs anything real."""
 
 import io
 import json
@@ -16,9 +18,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import engine  # noqa: E402
 
+argv = sys.argv[1:]
+clip_name = None
+if "--clip" in argv:
+    i = argv.index("--clip")
+    clip_name = argv[i + 1]
+    del argv[i:i + 2]
 buf = io.StringIO()
-eng = engine.Engine(engine.parse_args([]))
-with wave.open(str(ROOT / "tests/wavs/pos.wav")) as w:
+eng = engine.Engine(engine.parse_args(argv))
+hermes = isinstance(eng.chat, engine.HermesAgent)
+clip_name = clip_name or ("neg_chat" if hermes else "pos")
+print(f"brain: {eng.brain_label}, follow-up clip: {clip_name}")
+with wave.open(str(ROOT / f"tests/wavs/{clip_name}.wav")) as w:
     rate = w.getframerate()
     clip = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
 clip = np.interp(np.arange(0, len(clip), rate / engine.SR), np.arange(len(clip)), clip).astype(np.float32)
@@ -29,7 +40,7 @@ played = False
 pos = 0
 t0 = time.time()
 with redirect_stdout(buf):
-    while time.time() - t0 < 60:
+    while time.time() - t0 < (150 if hermes else 60):
         block = silence
         if eng.mode == "followup" and not played:
             played = True
@@ -46,8 +57,8 @@ events = [json.loads(l) for l in buf.getvalue().splitlines()]
 kinds = [e["type"] if e["type"] != "state" else "state:" + e["state"] for e in events if e["type"] not in ("level", "reply", "partial")]
 print(" → ".join(kinds))
 for e in events:
-    if e["type"] in ("final", "reply_end", "reply_error"):
-        print(f'  {e["type"]}: {e.get("text") or e.get("message")!r}')
+    if e["type"] in ("final", "reply_end", "reply_error", "tool", "approval"):
+        print(f'  {e["type"]}: {e.get("text") or e.get("message") or e.get("label")!r}')
 replies = [e for e in events if e["type"] == "reply"]
 print(f"  streamed updates: {len(replies)}")
 ok = sum(e["type"] == "reply_end" for e in events) == 2 and events[-1]["type"] in ("end", "state")

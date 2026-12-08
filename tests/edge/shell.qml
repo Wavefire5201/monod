@@ -155,7 +155,33 @@ ShellRoot {
             [28.3, () => b.dismiss()],
             [28.45, () => b.wake("hey_hermes")],
             [29.2, () => check("wake during close starts clean", b.phase === "talk" && active().length === 1, `${b.phase}, ${active().length}`), "j-rewake"],
-            [29.3, () => {
+            // K. Hermes tools and approvals
+            [29.3, () => b.partial("What's the weather")],
+            [29.4, () => b.finalText("What's the weather in Austin?", false)],
+            [29.45, () => b.thinking()],
+            [29.8, () => b.tool("Searching the web")],
+            [30.4, () => {
+                const c = newest("hermes");
+                check("tool shows its label while working", c.placeholder === "Searching the web…" && c.thinking && c.words.count === 0, c.placeholder);
+            }, "k-tool"],
+            [30.5, () => b.reply("It's 48 degrees ")],
+            [30.9, () => check("words replace the tool status", !newest("hermes").thinking && newest("hermes").words.count > 0)],
+            [31.0, () => b.replyEnd("It's 48 degrees and cloudy.")],
+            [31.2, () => b.listen()],
+            [31.4, () => b.finalText("Delete my old screenshots", false)],
+            [31.45, () => b.thinking()],
+            [31.9, () => b.approval("May I delete 214 files in ~/Pictures/Screenshots? Say yes or no.")],
+            [32.0, () => b.followupStart(15)],
+            [32.8, () => {
+                const c = newest("hermes");
+                check("approval question shown, droplet listening", c.text.startsWith("May I") && !c.streaming && b.followup, c.text);
+            }, "l-approval"],
+            [33.0, () => b.listen()],
+            [33.2, () => b.finalText("Yes.", false)],
+            [33.25, () => b.thinking()],
+            [33.8, () => b.replyEnd("Done, 214 screenshots are gone.")],
+            [34.6, () => check("conversation carries on after the answer", newest("hermes").text.startsWith("Done") && b.stack().filter(c => c.hw.target > 0).length <= 3), "m-after"],
+            [34.7, () => {
                 console.log(fails ? `EDGE: ${fails} FAILED` : "EDGE: all passed");
                 Qt.quit();
             }]

@@ -277,6 +277,20 @@ Item {
         bot.text = t;
         setWords(bot, t, true);
     }
+    // Hermes started a tool: the card shimmers what it's doing until words arrive.
+    function tool(label) {
+        if (!bot)
+            thinking();
+        bot.thinking = true;
+        bot.glowTarget = 0.7;
+        bot.placeholder = label + "…";
+        bot.text = "";
+        setWords(bot, "", true);
+    }
+    // Hermes wants permission: its question lands like a reply; the droplet then listens for the answer.
+    function approval(question) {
+        replyEnd(question);
+    }
     function replyEnd(t) {
         if (!t.trim()) {
             replyError("No reply.");

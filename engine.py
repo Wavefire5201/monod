@@ -3,7 +3,8 @@
 Events: ready, wake {keyword}, listen (a follow-up turn started without the wake word),
 state {idle|listening|finishing|thinking|replying|followup, window?}, level {rms},
 partial {text}, final {text, cancelled}, reply {text} (streamed, full text so far),
-reply_end {text}, reply_error {message}, end (conversation over), error {message}.
+reply_end {text}, reply_error {message}, tool {label, detail} (Hermes started a tool),
+approval {text} (Hermes asks permission; the next utterance answers yes or no), end (conversation over), error {message}.
 Stdin commands: "trigger" (fake a wake), "cancel", "ask <text>" (type instead of speak).
 """
 
@@ -26,6 +27,7 @@ import numpy as np
 import sentencepiece as spm
 import sherpa_onnx
 
+from agent import HermesAgent, load_config as hermes_config, yes_or_no
 from chat import Chat
 
 ROOT = Path(__file__).resolve().parent
@@ -224,12 +226,26 @@ class Engine:
         self.kws_stream = self.kws.create_stream()
         self.vad = make_vad()
         self.tx = Transcriber(args.model)
-        self.chat = Chat(args.chat_model) if args.chat else None
+        self.chat, self.brain_label = self.make_brain(args)
+        self.approving = False  # Hermes asked for permission; the next utterance answers it
         self.cmds = queue.Queue()
         self.preroll = collections.deque(maxlen=int(self.PREROLL * SR / BLOCK))
         self.reset_listen()
         self.mode = "idle"
         self.followup_left = 0.0
+
+    def make_brain(self, args):
+        brain = args.brain if args.chat else "none"
+        if brain == "auto":
+            brain = "hermes" if hermes_config() else "opencode"
+        if brain == "hermes":
+            agent = HermesAgent()
+            agent.on_tool = lambda label, detail: emit("tool", label=label, detail=detail[:200])
+            agent.on_approval = lambda question, _ev: self.cmds.put("_approval " + question)
+            return agent, agent.label
+        if brain == "opencode":
+            return Chat(args.chat_model), args.chat_model
+        return None, ""
 
     def reset_listen(self):
         self.utt = []
@@ -245,6 +261,7 @@ class Engine:
 
     def wake(self, keyword):
         emit("wake", keyword=keyword)
+        self.approving = False
         if self.chat:
             self.chat.reset()
         self.reset_listen()
@@ -252,6 +269,7 @@ class Engine:
         self.set_mode("listening")
 
     def end_conversation(self):
+        self.approving = False
         if self.chat:
             self.chat.stop()
             self.chat.reset()
@@ -264,7 +282,9 @@ class Engine:
         audio = np.concatenate(self.utt) if self.utt else np.zeros(0, np.float32)
         text = "" if cancelled or not self.heard_speech else self.tx.final(audio)
         emit("final", text=text, cancelled=cancelled or not text)
-        if text and self.chat:
+        if text and self.approving:
+            self.answer_approval(text)
+        elif text and self.chat:
             self.ask(text)
         elif self.chat and self.chat.history:
             self.end_conversation()  # a follow-up that turned out to be nothing
@@ -294,9 +314,21 @@ class Engine:
         emit("reply_error", message=message)
         self.cmds.put("_followup 8")
 
-    def start_followup(self, words):
+    def answer_approval(self, text):
+        choice = yes_or_no(text)
+        if choice is None:
+            emit("approval", text="Sorry, was that a yes or a no?")
+            self.start_followup(0, window=10.0)
+            return
+        self.approving = False
+        self.set_mode("thinking")  # the run resumes (or wraps up after a no) on the same stream
+        if not self.chat.answer(choice):
+            emit("reply_error", message="Couldn't send your answer to Hermes.")
+            self.cmds.put("_followup 8")
+
+    def start_followup(self, words, window=None):
         # Long enough to read the reply, then reply without the wake word.
-        self.followup_left = min(16.0, 5.0 + 0.28 * words)
+        self.followup_left = window or min(16.0, 5.0 + 0.28 * words)
         self.preroll.clear()
         self.vad.reset()
         self.set_mode("followup", window=round(self.followup_left, 1))
@@ -321,12 +353,18 @@ class Engine:
             else:
                 emit("listen")
             emit("final", text=arg, cancelled=False)
-            if self.chat:
+            if self.approving:
+                self.answer_approval(arg)
+            elif self.chat:
                 self.ask(arg)
             else:
                 self.set_mode("idle")
         elif verb == "_followup" and self.mode in ("thinking", "replying"):
             self.start_followup(int(arg or 0))
+        elif verb == "_approval" and self.mode in ("thinking", "replying"):
+            emit("approval", text=arg)
+            self.approving = True
+            self.start_followup(0, window=15.0)
 
     def feed(self, block):
         dt = len(block) / SR
@@ -409,7 +447,7 @@ class Engine:
 
         with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=BLOCK,
                             device=self.args.device, callback=cb):
-            emit("ready", phrases=self.args.phrases, model=self.args.chat_model if self.args.chat else "")
+            emit("ready", phrases=self.args.phrases, model=self.brain_label)
             self.set_mode("idle")
             while True:
                 self.feed(q.get())
@@ -422,7 +460,7 @@ class Engine:
         if rate != SR:
             x = np.interp(np.arange(0, len(x), rate / SR), np.arange(len(x)), x).astype(np.float32)
         x = np.concatenate([np.zeros(SR // 2, np.float32), x, np.zeros(SR * 4, np.float32)])
-        emit("ready", phrases=self.args.phrases, model=self.args.chat_model if self.args.chat else "")
+        emit("ready", phrases=self.args.phrases, model=self.brain_label)
         self.set_mode("idle")
         for i in range(0, len(x), BLOCK):
             self.feed(x[i:i + BLOCK])
@@ -444,8 +482,11 @@ def parse_args(argv=None):
     ap.add_argument("--max-seconds", type=float, default=30.0)
     ap.add_argument("--partial-every", type=float, default=0.45)
     ap.add_argument("--keep-alive", action="store_true", help="keep listening after stdin closes")
+    ap.add_argument("--brain", choices=["auto", "hermes", "opencode"], default="auto",
+                    help="hermes: the Hermes Agent API (tools, memory) from ~/.config/hermes-wake/hermes.env; "
+                         "opencode: plain chat with --chat-model; auto: hermes when configured")
     ap.add_argument("--chat-model", default="glm-5.3-flash",
-                    help="OpenCode Go model (free option: subq-savant-1.4-free)")
+                    help="OpenCode Go model for --brain opencode (free option: subq-savant-1.4-free)")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
     ap.add_argument("--mirror", help="also POST every event to this URL (e.g. http://127.0.0.1:8790/api/hermes)")
     ap.add_argument("--mirror-when", choices=["always", "screen-off"], default="screen-off",

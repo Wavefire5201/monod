@@ -6,7 +6,8 @@ Prototype: always-on wake word → liquid-glass overlay → live transcript → 
 - **End of speech**: Silero VAD (1.2 s of silence ends the utterance; 5 s with no speech cancels).
 - **Transcription**: `hex transcribe`, re-run on the growing clip every ~0.45 s for live partials, once more for the final text. Needs the hex service running (`hex start`); it answers in ~0.1 s.
 - **Overlay**: Quickshell layer-shell window on the focused monitor, click-through, no keyboard focus.
-- **Chat** (`chat.py`): the final transcript goes to an OpenCode Go model (`glm-5.3-flash` by default) and the reply streams back. After the reply the engine keeps listening without the wake word for 5–16 s (longer for longer replies), so you can just answer; silence ends the conversation. Up to 12 turns of history, reset on each wake.
+- **Brain** (`agent.py`): the final transcript goes to [Hermes Agent](https://github.com/NousResearch/hermes-agent) through its API server, so the full agent answers: tools, memory, skills. Each conversation is one Hermes session. While Hermes runs a tool the card says what it's doing ("Searching the web…"). When it needs permission it asks in the card and you answer out loud ("yes" / "no"); anything unclear is asked again, and silence ends the conversation, which stops the run. Without a Hermes config, `chat.py` falls back to a plain OpenCode Go model (`glm-5.3-flash`), no tools.
+- **Follow-ups**: after the reply the engine keeps listening without the wake word for 5–16 s (longer for longer replies), so you can just answer; silence ends the conversation. Up to 12 turns of history, reset on each wake.
 - **TV mirror**: while every desktop monitor is asleep (DPMS off, checked with `hyprctl` at each turn), conversation events are also POSTed to tv-desk's `/api/hermes` (`--mirror`), which relays them over its WebSocket; `public/hermes.js` draws the same conversation over the Desk dashboard. If the screen wakes mid-conversation the TV is sent `end`.
 
 ## Design
@@ -33,8 +34,19 @@ uv sync                    # once
 qs -p ~/development/hermes-wake
 ```
 
-Say "hey hermes", "ok hermes" or "hermes", then talk. Chat needs an OpenCode Go key: `OPENCODE_API_KEY`, else
-`~/.local/share/opencode/auth.json` (what `opencode auth login` writes).
+Say "hey hermes", "ok hermes" or "hermes", then talk.
+
+To use Hermes, enable its API server on the machine it runs on (in `~/.hermes/.env`: `API_SERVER_ENABLED=true`,
+`API_SERVER_KEY=…`, and `API_SERVER_HOST` set to an address this machine can reach; keep it off the open internet:
+the API runs the agent with its full toolset) and restart `hermes gateway`. Then on this machine create
+`~/.config/hermes-wake/hermes.env` (mode 600) with:
+
+```sh
+HERMES_API_URL=http://<hermes-host>:8642/v1
+HERMES_API_KEY=<the same key>
+```
+
+The OpenCode Go fallback needs `OPENCODE_API_KEY`, else `~/.local/share/opencode/auth.json` (what `opencode auth login` writes).
 
 ```sh
 qs -p ~/development/hermes-wake ipc call hermes ask "what's a good name for a cat"   # type instead of speaking
@@ -48,7 +60,7 @@ Final transcripts are logged: `qs log -p ~/development/hermes-wake | grep heard`
 
 ## Tuning
 
-Environment for `qs`: `HERMES_CHAT_MODEL` picks the model, `HERMES_MIRROR` the mirror URL (default
+Environment for `qs`: `HERMES_BRAIN` (`auto`, `hermes`, `opencode`), `HERMES_CHAT_MODEL` picks the OpenCode model, `HERMES_MIRROR` the mirror URL (default
 `http://127.0.0.1:8790/api/hermes`; set it empty to turn the mirror off). Other flags: edit the `command` in `shell.qml`.
 
 | flag | default | |
@@ -58,7 +70,8 @@ Environment for `qs`: `HERMES_CHAT_MODEL` picks the model, `HERMES_MIRROR` the m
 | `--boost` | 2.0 | higher = easier to trigger |
 | `--device` | PipeWire default source | name or index |
 | `--end-silence` | 1.2 s | |
-| `--chat-model` | glm-5.3-flash | any OpenCode Go model; `subq-savant-1.4-free` costs nothing |
+| `--brain` | auto | `hermes` (needs `hermes.env`), `opencode`, or auto: Hermes when configured |
+| `--chat-model` | glm-5.3-flash | OpenCode Go model for `--brain opencode`; `subq-savant-1.4-free` costs nothing |
 | `--no-chat` | | transcript only, the old behaviour |
 | `--mirror URL` | | POST conversation events there |
 | `--mirror-when` | screen-off | `always` mirrors with the screen on too (`HERMES_MIRROR_WHEN` from the shell) |
@@ -73,7 +86,8 @@ Any English phrase works: it is tokenized with the model's own BPE. Longer, dist
 ```sh
 tests/engine_test.sh                    # synthetic clips through the engine (needs hex running)
 .venv/bin/python tests/mirror_test.py   # TV mirror only while the screen is off (no network)
-.venv/bin/python tests/chat_test.py     # live: typed question, streamed reply, spoken follow-up, end (needs hex + key)
+.venv/bin/python tests/agent_test.py    # Hermes client against a fake Runs API: text, tools, voice approval, failure, stop
+.venv/bin/python tests/chat_test.py     # live: typed question, streamed reply, spoken follow-up, end (needs hex + Hermes or a Go key)
 tests/place.sh                          # bubble lands centred even if the overlay is 0×0 at wake
 tests/edge.sh [frames-dir]              # hostile timelines: 30 s ramble, 220-word flood, rapid turns, empty/error replies, unicode, end mid-stream
 .venv/bin/python tests/make_wavs.py     # regenerate clips (./fetch-models.sh --test first)
