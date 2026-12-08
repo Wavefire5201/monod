@@ -1,11 +1,14 @@
-"""Always-on wake word listener. Emits JSON lines on stdout for the overlay.
+"""Always-on wake word listener and voice chat loop. Emits JSON lines on stdout for the overlay.
 
-Events: ready, state {idle|listening|finishing}, wake {keyword}, level {rms},
-partial {text}, final {text}, error {message}.
-Stdin commands: "trigger" (fake a wake), "cancel".
+Events: ready, wake {keyword}, listen (a follow-up turn started without the wake word),
+state {idle|listening|finishing|thinking|replying|followup, window?}, level {rms},
+partial {text}, final {text, cancelled}, reply {text} (streamed, full text so far),
+reply_end {text}, reply_error {message}, end (conversation over), error {message}.
+Stdin commands: "trigger" (fake a wake), "cancel", "ask <text>" (type instead of speak).
 """
 
 import argparse
+import collections
 import json
 import os
 import queue
@@ -15,12 +18,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import wave
 from pathlib import Path
 
 import numpy as np
 import sentencepiece as spm
 import sherpa_onnx
+
+from chat import Chat
 
 ROOT = Path(__file__).resolve().parent
 KWS_DIR = ROOT / "models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
@@ -32,9 +38,45 @@ BLOCK = 1600  # 100 ms
 DEFAULT_PHRASES = ["hey hermes", "ok hermes", "hermes#0.1"]
 
 
+_out = threading.Lock()
+_mirror = None  # queue of events for --mirror
+_mirror_level_at = 0.0
+
+
 def emit(kind, **data):
-    sys.stdout.write(json.dumps({"type": kind, **data}) + "\n")
-    sys.stdout.flush()
+    line = json.dumps({"type": kind, **data})
+    with _out:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    global _mirror_level_at
+    if _mirror is not None and _mirror.qsize() < 200:
+        if kind == "level":  # the TV only needs ~10 a second
+            now = time.monotonic()
+            if now - _mirror_level_at < 0.1:
+                return
+            _mirror_level_at = now
+        _mirror.put(line)
+
+
+def start_mirror(url):
+    """POST every event to url (e.g. tv-desk's /api/hermes) so another screen can follow along."""
+    global _mirror
+    _mirror = queue.Queue()
+
+    def pump():
+        warned = False
+        while True:
+            line = _mirror.get()
+            try:
+                req = urllib.request.Request(url, line.encode(), {"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=2).read()
+                warned = False
+            except OSError as e:
+                if not warned:
+                    sys.stderr.write(f"mirror: {e}\n")
+                    warned = True
+
+    threading.Thread(target=pump, daemon=True).start()
 
 
 def keywords_text(phrases, boost, threshold):
@@ -112,6 +154,8 @@ class Transcriber:
             if reply.get("status") == "transcript":
                 text = reply.get("text", "")
                 break
+            if reply.get("code") == "no-speech":  # nothing said yet, not a failure
+                break
             if reply.get("code") != "busy" or attempt == retries:
                 emit("error", message=reply.get("message") or out.stderr.strip() or "hex transcribe failed")
                 break
@@ -137,15 +181,23 @@ class Transcriber:
 
 
 class Engine:
+    """idle → (wake) listening → finishing → thinking → replying → followup → (speech) listening …
+    followup times out → end, idle. Without chat, finishing goes straight back to idle."""
+
+    PREROLL = 0.6  # s of audio kept before a follow-up turn's speech is detected
+
     def __init__(self, args):
         self.args = args
         self.kws = make_kws(args.phrases, args.boost, args.threshold)
         self.kws_stream = self.kws.create_stream()
         self.vad = make_vad()
         self.tx = Transcriber(args.model)
+        self.chat = Chat(args.chat_model) if args.chat else None
         self.cmds = queue.Queue()
+        self.preroll = collections.deque(maxlen=int(self.PREROLL * SR / BLOCK))
         self.reset_listen()
         self.mode = "idle"
+        self.followup_left = 0.0
 
     def reset_listen(self):
         self.utt = []
@@ -155,38 +207,100 @@ class Engine:
         self.since_partial = 0.0
         self.last_partial = ""
 
-    def set_mode(self, mode):
+    def set_mode(self, mode, **extra):
         self.mode = mode
-        emit("state", state=mode)
+        emit("state", state=mode, **extra)
 
     def wake(self, keyword):
         emit("wake", keyword=keyword)
+        if self.chat:
+            self.chat.reset()
         self.reset_listen()
         self.vad.reset()
         self.set_mode("listening")
+
+    def end_conversation(self):
+        if self.chat:
+            self.chat.stop()
+            self.chat.reset()
+        emit("end")
+        self.kws_stream = self.kws.create_stream()
+        self.set_mode("idle")
 
     def finish(self, cancelled=False):
         self.set_mode("finishing")
         audio = np.concatenate(self.utt) if self.utt else np.zeros(0, np.float32)
         text = "" if cancelled or not self.heard_speech else self.tx.final(audio)
         emit("final", text=text, cancelled=cancelled or not text)
-        self.kws_stream = self.kws.create_stream()
-        self.set_mode("idle")
+        if text and self.chat:
+            self.ask(text)
+        elif self.chat and self.chat.history:
+            self.end_conversation()  # a follow-up that turned out to be nothing
+        else:
+            self.kws_stream = self.kws.create_stream()
+            self.set_mode("idle")
+
+    def ask(self, text):
+        self.set_mode("thinking")
+        self.chat.ask(text, self.on_reply, self.on_reply_end, self.on_reply_error)
+
+    def on_reply(self, text):
+        if self.mode == "thinking":
+            self.set_mode("replying")
+        if self.mode == "replying":
+            emit("reply", text=text)
+
+    def on_reply_end(self, text):
+        if self.mode not in ("thinking", "replying"):
+            return
+        emit("reply_end", text=text)
+        self.cmds.put("_followup " + str(len(text.split())))
+
+    def on_reply_error(self, message):
+        if self.mode not in ("thinking", "replying"):
+            return
+        emit("reply_error", message=message)
+        self.cmds.put("_followup 8")
+
+    def start_followup(self, words):
+        # Long enough to read the reply, then reply without the wake word.
+        self.followup_left = min(16.0, 5.0 + 0.28 * words)
+        self.preroll.clear()
+        self.vad.reset()
+        self.set_mode("followup", window=round(self.followup_left, 1))
 
     def on_partial(self, text):
         if self.mode == "listening" and text and text != self.last_partial:
             self.last_partial = text
             emit("partial", text=text)
 
+    def command(self, c):
+        verb, _, arg = c.partition(" ")
+        if verb == "trigger" and self.mode == "idle":
+            self.wake("manual")
+        elif verb == "cancel":
+            if self.mode == "listening":
+                self.finish(cancelled=True)
+            elif self.mode in ("thinking", "replying", "followup"):
+                self.end_conversation()
+        elif verb == "ask" and arg and self.mode in ("idle", "followup"):
+            if self.mode == "idle":
+                self.wake("typed")
+            else:
+                emit("listen")
+            emit("final", text=arg, cancelled=False)
+            if self.chat:
+                self.ask(arg)
+            else:
+                self.set_mode("idle")
+        elif verb == "_followup" and self.mode in ("thinking", "replying"):
+            self.start_followup(int(arg or 0))
+
     def feed(self, block):
         dt = len(block) / SR
         rms = float(np.sqrt(np.mean(block**2))) if len(block) else 0.0
         while not self.cmds.empty():
-            c = self.cmds.get()
-            if c == "trigger" and self.mode == "idle":
-                self.wake("manual")
-            elif c == "cancel" and self.mode == "listening":
-                self.finish(cancelled=True)
+            self.command(self.cmds.get())
 
         if self.mode == "idle":
             self.kws_stream.accept_waveform(SR, block)
@@ -197,6 +311,25 @@ class Engine:
                     self.kws.reset_stream(self.kws_stream)
                     self.wake(kw)
                     break
+            return
+
+        if self.mode == "followup":
+            emit("level", rms=round(rms, 4))
+            self.preroll.append(block)
+            self.vad.accept_waveform(block)
+            speaking = self.vad.is_speech_detected()
+            while not self.vad.empty():
+                self.vad.pop()
+            if speaking:
+                emit("listen")
+                self.reset_listen()
+                self.utt = list(self.preroll)
+                self.heard_speech = True
+                self.set_mode("listening")
+                return
+            self.followup_left -= dt
+            if self.followup_left <= 0:
+                self.end_conversation()
             return
 
         if self.mode != "listening":
@@ -244,7 +377,7 @@ class Engine:
 
         with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=BLOCK,
                             device=self.args.device, callback=cb):
-            emit("ready", phrases=self.args.phrases)
+            emit("ready", phrases=self.args.phrases, model=self.args.chat_model if self.args.chat else "")
             self.set_mode("idle")
             while True:
                 self.feed(q.get())
@@ -257,7 +390,7 @@ class Engine:
         if rate != SR:
             x = np.interp(np.arange(0, len(x), rate / SR), np.arange(len(x)), x).astype(np.float32)
         x = np.concatenate([np.zeros(SR // 2, np.float32), x, np.zeros(SR * 4, np.float32)])
-        emit("ready", phrases=self.args.phrases)
+        emit("ready", phrases=self.args.phrases, model=self.args.chat_model if self.args.chat else "")
         self.set_mode("idle")
         for i in range(0, len(x), BLOCK):
             self.feed(x[i:i + BLOCK])
@@ -266,7 +399,7 @@ class Engine:
         time.sleep(0.5)
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--phrase", dest="phrases", action="append",
                     help="wake phrase (repeatable); default: hey hermes / ok hermes / hermes")
@@ -279,12 +412,25 @@ def main():
     ap.add_argument("--max-seconds", type=float, default=30.0)
     ap.add_argument("--partial-every", type=float, default=0.45)
     ap.add_argument("--keep-alive", action="store_true", help="keep listening after stdin closes")
+    ap.add_argument("--chat-model", default="glm-5.3-flash",
+                    help="OpenCode Go model (free option: subq-savant-1.4-free)")
+    ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
+    ap.add_argument("--mirror", help="also POST every event to this URL (e.g. http://127.0.0.1:8790/api/hermes)")
     ap.add_argument("--file", help="feed a WAV instead of the mic (testing)")
     ap.add_argument("--realtime", action="store_true", help="with --file, pace at real time")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     args.phrases = args.phrases or DEFAULT_PHRASES
     if args.device and args.device.isdigit():
         args.device = int(args.device)
+    if args.file:
+        args.chat = False
+    return args
+
+
+def main():
+    args = parse_args()
+    if args.mirror:
+        start_mirror(args.mirror)
 
     eng = Engine(args)
     try:

@@ -120,8 +120,7 @@ ShellRoot {
                 onLoaded: {
                     item.backdrop = desk;
                     item.manual = true;
-                    item.holdDone = 2.4;
-                    item.holdCancel = 1.6;
+                    item.model = "glm-5.3-flash";
                 }
             }
         }
@@ -131,24 +130,35 @@ ShellRoot {
         property int every: parseInt(Quickshell.env("HW_EVERY") || "1")
         property int frame: 0
         property int step: 0
-        readonly property string say: "Remind me to call mom tomorrow at five, and then play some lo-fi music while I cook dinner."
+        readonly property string a1: "Ash is lovely: short, soft, and it suits gray fur. Smokey or Pebble work too if you want something a little more playful."
+        readonly property string a2: "Ash. It's calm, easy to say, and it sounds like a gray cat."
+        // [start, end) seconds over which a reply streams in
+        function stream(text, t, t0, t1) { return text.slice(0, Math.round(text.length * Math.min(1, (t - t0) / (t1 - t0)))); }
         readonly property var script: [
             [0.25, () => b.wake("hey_hermes")],
-            [1.55, () => b.partial("Remind me")],
-            [1.95, () => b.partial("Remind me to call mom")],
-            [2.45, () => b.partial("Remind me to call mom tomorrow at five,")],
-            [2.95, () => b.partial("Remind me to call mom tomorrow at five, and then play some")],
-            [3.5, () => b.partial("Remind me to call mom tomorrow at five, and then play some lo-fi music while I cook")],
-            [4.0, () => b.partial(win.say)],
-            [4.5, () => b.finishing()],
-            [5.0, () => b.finalText(win.say, false)],
-            [8.6, () => b.wake("ok_hermes")],
-            [10.4, () => b.finalText("", true)],
-            [13.2, () => Qt.quit()]
+            [1.5, () => b.partial("What's")],
+            [1.9, () => b.partial("What's a good")],
+            [2.3, () => b.partial("What's a good name for")],
+            [2.8, () => b.partial("What's a good name for a gray cat?")],
+            [3.4, () => b.finishing()],
+            [3.8, () => b.finalText("What's a good name for a gray cat?", false)],
+            [3.85, () => b.thinking()],
+            [6.3, () => b.replyEnd(win.a1)],
+            [6.4, () => b.followupStart(7)],
+            [8.6, () => b.listen()],
+            [8.9, () => b.partial("Which one")],
+            [9.4, () => b.partial("Which one would you pick?")],
+            [10.0, () => b.finishing()],
+            [10.4, () => b.finalText("Which one would you pick?", false)],
+            [10.45, () => b.thinking()],
+            [11.9, () => b.replyEnd(win.a2)],
+            [12.0, () => b.followupStart(6)],
+            [14.5, () => b.end()],
+            [16.0, () => Qt.quit()]
         ]
 
         function speech(t) {
-            if (t < 1.2 || t > 4.3)
+            if (!(t > 1.2 && t < 3.3 || t > 8.6 && t < 9.9))
                 return 0.0012;
             const syll = Math.pow(Math.abs(Math.sin(t * 13.0)), 2.5) * (0.6 + 0.4 * Math.sin(t * 2.3));
             return 0.003 + 0.06 * syll;
@@ -159,6 +169,10 @@ ShellRoot {
             while (step < script.length && script[step][0] <= t)
                 script[step++][1]();
             b.level = speech(t);
+            if (t > 4.6 && t < 6.3)
+                b.reply(stream(a1, t, 4.6, 6.2));
+            if (t > 11.0 && t < 11.9)
+                b.reply(stream(a2, t, 11.0, 11.8));
             b.tick(1 / 60);
             const f = frame++;
             if (f % every === 0)

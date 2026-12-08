@@ -7,6 +7,8 @@ import Quickshell.Hyprland
 
 // Run: qs -p ~/development/hermes-wake
 // IPC: qs -p ~/development/hermes-wake ipc call hermes trigger|cancel|dismiss|demo
+//      qs -p ~/development/hermes-wake ipc call hermes ask "what's a good name for a cat"
+// Env: HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable)
 ShellRoot {
     id: shell
 
@@ -60,17 +62,38 @@ ShellRoot {
         case "level":
             bubble.level = ev.rms;
             break;
+        case "listen":
+            bubble.listen();
+            break;
         case "state":
             if (ev.state === "finishing")
                 bubble.finishing();
+            else if (ev.state === "thinking")
+                bubble.thinking();
+            else if (ev.state === "followup")
+                bubble.followupStart(ev.window);
             break;
         case "final":
             bubble.finalText(ev.text, ev.cancelled);
             if (!ev.cancelled)
                 console.info("hermes-wake heard:", ev.text);
             break;
+        case "reply":
+            bubble.reply(ev.text);
+            break;
+        case "reply_end":
+            bubble.replyEnd(ev.text);
+            break;
+        case "reply_error":
+            bubble.replyError(ev.message);
+            console.warn("hermes-wake chat:", ev.message);
+            break;
+        case "end":
+            bubble.end();
+            break;
         case "ready":
-            console.info("hermes-wake listening for:", ev.phrases.join(", "));
+            bubble.model = ev.model ?? "";
+            console.info("hermes-wake listening for:", ev.phrases.join(", "), ev.model ? "· chat: " + ev.model : "");
             break;
         case "error":
             console.warn("hermes-wake:", ev.message);
@@ -82,7 +105,16 @@ ShellRoot {
         id: engine
         running: true
         stdinEnabled: true
-        command: [Quickshell.shellDir + "/.venv/bin/python", "-u", Quickshell.shellDir + "/engine.py"]
+        command: {
+            const c = [Quickshell.shellDir + "/.venv/bin/python", "-u", Quickshell.shellDir + "/engine.py"];
+            const model = Quickshell.env("HERMES_CHAT_MODEL");
+            const mirror = Quickshell.env("HERMES_MIRROR") ?? "http://127.0.0.1:8790/api/hermes";
+            if (model)
+                c.push("--chat-model", model);
+            if (mirror)
+                c.push("--mirror", mirror);
+            return c;
+        }
         stdout: SplitParser {
             onRead: line => {
                 try {
@@ -106,15 +138,21 @@ ShellRoot {
     Timer {
         id: demo
         property int step: 0
+        readonly property string a1: "Ash is lovely: short, soft, and it suits gray fur. Smokey or Pebble work too if you want something a little more playful."
         readonly property var script: [
             [0, () => shell.wake("hey_hermes")],
-            [1300, () => bubble.partial("Remind me")],
-            [1750, () => bubble.partial("Remind me to call mom")],
-            [2250, () => bubble.partial("Remind me to call mom tomorrow at 5")],
-            [2800, () => bubble.partial("Remind me to call mom tomorrow at 5 and then play some")],
-            [3300, () => bubble.partial("Remind me to call mom tomorrow at 5 and then play some lo-fi music.")],
-            [4300, () => bubble.finishing()],
-            [4700, () => bubble.finalText("Remind me to call mom tomorrow at 5 and then play some lo-fi music.", false)]
+            [1300, () => bubble.partial("What's")],
+            [1750, () => bubble.partial("What's a good name")],
+            [2250, () => bubble.partial("What's a good name for a gray cat?")],
+            [3000, () => bubble.finishing()],
+            [3400, () => bubble.finalText("What's a good name for a gray cat?", false)],
+            [3450, () => bubble.thinking()],
+            [4400, () => bubble.reply(demo.a1.slice(0, 30))],
+            [4700, () => bubble.reply(demo.a1.slice(0, 70))],
+            [5000, () => bubble.reply(demo.a1.slice(0, 110))],
+            [5300, () => bubble.replyEnd(demo.a1)],
+            [5400, () => bubble.followupStart(6)],
+            [11400, () => bubble.end()]
         ]
         property real t0: 0
         interval: 16
@@ -123,7 +161,7 @@ ShellRoot {
             const t = Date.now() - t0;
             while (step < script.length && script[step][0] <= t)
                 script[step++][1]();
-            bubble.level = step > 1 && step < 7 ? 0.04 + 0.05 * Math.abs(Math.sin(t / 130)) : 0;
+            bubble.level = step > 1 && step < 5 || step > 11 ? 0.04 + 0.05 * Math.abs(Math.sin(t / 130)) : 0;
             if (step >= script.length)
                 stop();
         }
@@ -136,6 +174,7 @@ ShellRoot {
         function cancel(): void { engine.write("cancel\n"); }
         function dismiss(): void { bubble.dismiss(); }
         function demo(): void { demo.begin(); }
+        function ask(text: string): void { engine.write("ask " + text.replace(/\n/g, " ") + "\n"); }
     }
 
     PanelWindow {

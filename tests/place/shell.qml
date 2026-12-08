@@ -22,8 +22,9 @@ ShellRoot {
                 for (let i = 0; i < 120; i++) b.tick(1 / 60);
                 b.partial("hello there");
                 for (let i = 0; i < 120; i++) b.tick(1 / 60);
-                const off = Math.abs(b.sx - b.anchorX);
-                console.log(off < 1 ? "PASS" : "FAIL", "bubble x", b.sx.toFixed(1), "anchor", b.anchorX, "phase", b.phase);
+                const c = b.cards.find(c => c.active);
+                const x = c ? c.cx.value : NaN;
+                console.log(Math.abs(x - b.anchorX) < 1 ? "PASS" : "FAIL", "card x", x.toFixed(1), "anchor", b.anchorX, "phase", b.phase);
                 Qt.quit();
             }
         }
