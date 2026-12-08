@@ -7,7 +7,7 @@ Prototype: always-on wake word → liquid-glass overlay → live transcript → 
 - **Transcription**: `hex transcribe`, re-run on the growing clip every ~0.45 s for live partials, once more for the final text. Needs the hex service running (`hex start`); it answers in ~0.1 s.
 - **Overlay**: Quickshell layer-shell window on the focused monitor, click-through, no keyboard focus.
 - **Chat** (`chat.py`): the final transcript goes to an OpenCode Go model (`glm-5.3-flash` by default) and the reply streams back. After the reply the engine keeps listening without the wake word for 5–16 s (longer for longer replies), so you can just answer; silence ends the conversation. Up to 12 turns of history, reset on each wake.
-- **TV mirror**: every event is also POSTed to tv-desk's `/api/hermes` (`--mirror`), which relays it over its WebSocket; `public/hermes.js` draws the same conversation over the Desk dashboard.
+- **TV mirror**: while every desktop monitor is asleep (DPMS off, checked with `hyprctl` at each turn), conversation events are also POSTed to tv-desk's `/api/hermes` (`--mirror`), which relays them over its WebSocket; `public/hermes.js` draws the same conversation over the Desk dashboard. If the screen wakes mid-conversation the TV is sent `end`.
 
 ## Design
 
@@ -60,7 +60,8 @@ Environment for `qs`: `HERMES_CHAT_MODEL` picks the model, `HERMES_MIRROR` the m
 | `--end-silence` | 1.2 s | |
 | `--chat-model` | glm-5.3-flash | any OpenCode Go model; `subq-savant-1.4-free` costs nothing |
 | `--no-chat` | | transcript only, the old behaviour |
-| `--mirror URL` | | POST every event there |
+| `--mirror URL` | | POST conversation events there |
+| `--mirror-when` | screen-off | `always` mirrors with the screen on too (`HERMES_MIRROR_WHEN` from the shell) |
 
 The Go gateway (`https://opencode.ai/inference/go/openai/v1`, OpenAI-compatible) refuses requests without a client
 `User-Agent` (Cloudflare 1010) and without an `x-opencode-session` header (400); `chat.py` sends both.
@@ -71,6 +72,7 @@ Any English phrase works: it is tokenized with the model's own BPE. Longer, dist
 
 ```sh
 tests/engine_test.sh                    # synthetic clips through the engine (needs hex running)
+.venv/bin/python tests/mirror_test.py   # TV mirror only while the screen is off (no network)
 .venv/bin/python tests/chat_test.py     # live: typed question, streamed reply, spoken follow-up, end (needs hex + key)
 tests/place.sh                          # bubble lands centred even if the overlay is 0×0 at wake
 tests/edge.sh [frames-dir]              # hostile timelines: 30 s ramble, 220-word flood, rapid turns, empty/error replies, unicode, end mid-stream

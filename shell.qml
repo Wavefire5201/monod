@@ -8,7 +8,8 @@ import Quickshell.Hyprland
 // Run: qs -p ~/development/hermes-wake
 // IPC: qs -p ~/development/hermes-wake ipc call hermes trigger|cancel|dismiss|demo
 //      qs -p ~/development/hermes-wake ipc call hermes ask "what's a good name for a cat"
-// Env: HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable)
+// Env: HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable),
+//      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always)
 ShellRoot {
     id: shell
 
@@ -112,7 +113,7 @@ ShellRoot {
             if (model)
                 c.push("--chat-model", model);
             if (mirror)
-                c.push("--mirror", mirror);
+                c.push("--mirror", mirror, "--mirror-when", Quickshell.env("HERMES_MIRROR_WHEN") || "screen-off");
             return c;
         }
         stdout: SplitParser {

@@ -41,6 +41,22 @@ DEFAULT_PHRASES = ["hey hermes", "ok hermes", "hermes#0.1"]
 _out = threading.Lock()
 _mirror = None  # queue of events for --mirror
 _mirror_level_at = 0.0
+_mirror_when = "always"  # or "screen-off": only while every desktop monitor is asleep
+_mirror_live = False     # whether the current conversation is being mirrored
+
+
+def screens_off():
+    """True when every Hyprland monitor is DPMS-off (or none is active). False if it can't tell."""
+    try:
+        out = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=2).stdout
+        return all(not m.get("dpmsStatus", True) for m in json.loads(out))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _mirror_put(line):
+    if _mirror.qsize() < 200:
+        _mirror.put(line)
 
 
 def emit(kind, **data):
@@ -48,20 +64,36 @@ def emit(kind, **data):
     with _out:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
-    global _mirror_level_at
-    if _mirror is not None and _mirror.qsize() < 200:
-        if kind == "level":  # the TV only needs ~10 a second
-            now = time.monotonic()
-            if now - _mirror_level_at < 0.1:
-                return
-            _mirror_level_at = now
-        _mirror.put(line)
+    if _mirror is None:
+        return
+    global _mirror_level_at, _mirror_live
+    if kind in ("wake", "listen"):
+        # Decided per turn: a conversation shows on the TV only while the desk screen is off. If the
+        # screen wakes mid-conversation the TV is told it ended; if it sleeps, the TV joins at this turn.
+        live = _mirror_when == "always" or screens_off()
+        if _mirror_live and not live:
+            _mirror_put(json.dumps({"type": "end"}))
+        _mirror_live = live
+    if kind == "ready":
+        _mirror_put(line)
+        return
+    if not _mirror_live:
+        return
+    if kind == "level":  # the TV only needs ~10 a second
+        now = time.monotonic()
+        if now - _mirror_level_at < 0.1:
+            return
+        _mirror_level_at = now
+    _mirror_put(line)
+    if kind == "end":
+        _mirror_live = False
 
 
-def start_mirror(url):
-    """POST every event to url (e.g. tv-desk's /api/hermes) so another screen can follow along."""
-    global _mirror
+def start_mirror(url, when="always"):
+    """POST conversation events to url (e.g. tv-desk's /api/hermes) so another screen can follow along."""
+    global _mirror, _mirror_when
     _mirror = queue.Queue()
+    _mirror_when = when
 
     def pump():
         warned = False
@@ -416,6 +448,8 @@ def parse_args(argv=None):
                     help="OpenCode Go model (free option: subq-savant-1.4-free)")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
     ap.add_argument("--mirror", help="also POST every event to this URL (e.g. http://127.0.0.1:8790/api/hermes)")
+    ap.add_argument("--mirror-when", choices=["always", "screen-off"], default="screen-off",
+                    help="mirror a conversation only while every desktop monitor is asleep (default), or always")
     ap.add_argument("--file", help="feed a WAV instead of the mic (testing)")
     ap.add_argument("--realtime", action="store_true", help="with --file, pace at real time")
     args = ap.parse_args(argv)
@@ -430,7 +464,7 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     if args.mirror:
-        start_mirror(args.mirror)
+        start_mirror(args.mirror, args.mirror_when)
 
     eng = Engine(args)
     try:
