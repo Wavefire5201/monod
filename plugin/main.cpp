@@ -498,10 +498,12 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() {
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     PHANDLE = handle;
 
-    if (std::string(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash()) {
-        HyprlandAPI::addNotification(PHANDLE, "[hermes-glass] built against different Hyprland headers; rebuild it", CHyprColor{1.0, 0.3, 0.3, 1.0}, 8000);
-        throw std::runtime_error("[hermes-glass] version mismatch");
-    }
+    // The hash covers Hyprland's commit and its libraries' minor versions. A mismatch usually means either
+    // Hyprland was updated after this session started (log out and in) or the build is stale (make -C plugin).
+    if (std::string(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash())
+        throw std::runtime_error(std::format("[hermes-glass] version mismatch: running {}, built for {}. If Hyprland was updated since login, log out and back "
+                                             "in; otherwise rebuild with make -C plugin",
+                                             __hyprland_api_get_hash(), __hyprland_api_get_client_hash()));
 
     for (const auto& fn : HyprlandAPI::findFunctionsByName(PHANDLE, "renderLayer")) {
         if (fn.demangled.find("IHyprRenderer::renderLayer") == std::string::npos)
