@@ -129,17 +129,17 @@ Item {
         if (fresh) {
             for (const s of springs)
                 s.snap(0);
-            cx.snap(anchorX);
-            by.snap(anchorY);
+            placePending = true;     // snapped in tick() once the window has a size
             rippleT = 0;
         }
         setPhase("wake");
         closeStage = 0;
         cx.to(anchorX, 0.4, 0.8);
+        wakeBottom = 30;
         hw.to(30, 0.36, 0.52);
         hh.to(30, 0.36, 0.52);
         rr.to(30, 0.36, 0.52);
-        by.to(anchorY + 30, 0.36, 0.52);
+        by.to(anchorY + wakeBottom, 0.36, 0.52);
         d1r.to(0, 0.3, 1);
         d2r.to(0, 0.3, 1);
         morph.to(0, 0.4, 1);
@@ -206,7 +206,24 @@ Item {
         morph.to(1, 0.55, 1);
     }
 
+    // A freshly mapped layer surface can be 0×0 when the wake lands, so place the orb on the
+    // first tick with a real size, and keep following the anchor (monitor/resolution changes).
+    property bool placePending: false
+    property real wakeBottom: 30
+
     function tick(dt) {
+        if (width <= 0 || height <= 0)
+            return;
+        if (placePending) {
+            placePending = false;
+            cx.snap(anchorX);
+            by.snap(anchorY);
+        }
+        cx.target = anchorX;
+        if (phase === "wake")
+            by.target = anchorY + wakeBottom;
+        else if (phase !== "closing")
+            by.target = bottomY;
         dt = Math.min(dt, 1 / 30);
         clock += dt;
         phaseTime += dt;

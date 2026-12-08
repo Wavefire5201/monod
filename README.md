@@ -58,6 +58,7 @@ Any English phrase works: it is tokenized with the model's own BPE. Longer, dist
 
 ```sh
 tests/engine_test.sh                    # synthetic clips through the engine (needs hex running)
+tests/place.sh                          # bubble lands centred even if the overlay is 0×0 at wake
 .venv/bin/python tests/make_wavs.py     # regenerate clips (./fetch-models.sh --test first)
 tests/render.sh ~/.cache/hw-render     # headless 60 fps frames + out.mp4 + sheet.jpg (offscreen OpenGL; keep off /tmp)
 ```
