@@ -43,17 +43,32 @@ The Quickshell and Qt APIs weren't looked up online either. They were read from 
 
 ## Architecture of the look
 
-### A frozen backdrop
+### A live backdrop
 
 Real refraction needs the pixels behind the glass, and a Wayland overlay can't read them. So on wake, the
-overlay maps transparent, takes one wlr-screencopy frame (`ScreencopyView { live: false }`, recreated per wake),
-and only then starts drawing. A 250 ms timeout shows the glass without refraction if the capture never arrives.
+overlay maps transparent and takes one wlr-screencopy frame (`ScreencopyView`, recreated per wake) before it
+draws anything. A 250 ms timeout shows the glass without refraction if the capture never arrives. That first,
+clean frame serves the wake ripple; once the ripple is done the capture goes live.
 
-Why one shot and not live: a live capture would contain the bubble itself. The cost is that video behind the
-glass looks paused inside it, which in practice nobody notices for the few seconds it's up.
+A live capture contains the overlay itself. Neither of the obvious fixes works:
 
-A second copy at half resolution is blurred once with `MultiEffect` (`blur: 1`, `blurMax: 32`). That gives the
-frosted body; the sharp copy gives the rim.
+- Hyprland's `no_screen_share` layer rule doesn't leave the layer out of a capture. It paints the layer's
+  whole box black, so a full-screen overlay captures as a black screen.
+- Sampling the capture inside a card samples the card, and the glass refracts itself.
+
+What the glass does instead (tested in a nested Hyprland over a scrolling page):
+
+- The rim samples only outside the shapes. A lens edge pulls in what's just beyond it, so the bezel samples
+  outward. Each sample is checked against the current shapes, with a margin that grows with how fast the
+  springs moved last frame because the capture lags a frame or two. A sample that lands on any card fades
+  to nothing.
+- The body is a translucent smoke over the compositor's own live blur, from the layer rule
+  `hl.layer_rule({ match = { namespace = "hermes-wake" }, blur = true, ignore_alpha = 0.26 })`. Every glass
+  pixel keeps at least 0.3 alpha so the blur covers the whole shape. The drop shadows stay below 0.26 so
+  they aren't blurred. How dark the smoke gets depends on the brightness sampled beside the card, where the
+  stack never is.
+
+Without the rule the body shows the unblurred desktop through the smoke. It's still readable, just not frosted.
 
 ### One shader (`shaders/glass.frag`)
 
@@ -75,7 +90,7 @@ Everything glass is a single fragment shader over a box that tightly bounds the 
   instead of a clipped lens with a dark speck in the middle.
 - Refraction: `disp = −n·bend·0.75·bz`.
 - Chromatic aberration: `bend·0.75·3.2` px along the normal, twice that on the blurred sample.
-- Sharp and blurred backdrops are mixed by `(1−t)·0.55 + (1−darken)·0.45`, so the rim stays crisp and the body frosts.
+- The rim's outward sample fades out with depth, `(1−t)^1.4`, so the edge is crisp and the body is the compositor's frost.
 - Saturation ×1.35 (Rec.709 luma). Rim darkening `×(1 − 0.22·bend²)`.
 
 **Legibility.** White text has to read over a white document and a black terminal alike, so the card body

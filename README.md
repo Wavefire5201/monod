@@ -18,13 +18,19 @@ The full story (research, every parameter, the render-and-critique loop) is in [
 
 Liquid glass, rendered by one fragment shader (`shaders/glass.frag`):
 
-- On wake the overlay grabs one frame of the screen (wlr-screencopy, ~20 ms) before drawing anything. The glass refracts that snapshot: a circular-arc bezel bends the rim inward with slight chromatic fringing, and the body is a blurred, saturated, smoked version that darkens more over bright content so white text stays readable.
+- On wake the overlay grabs one clean frame of the screen (wlr-screencopy, ~20 ms) before drawing anything, then keeps capturing live. A live capture includes the glass itself, so the rim refracts only pixels outside every shape: a circular-arc bezel pulls in what lies just beyond the edge, with slight chromatic fringing. The body is a translucent smoke over the compositor's own live blur. The smoke darkens more over bright content so white text stays readable.
 - The scene is up to four continuous-corner rounded-rect cards smooth-unioned with two droplets. A colored glass orb lands with a ripple through the desktop. Your card lifts out of it, a gooey neck snaps, and the orb stays behind as the tail droplet. Hermes's reply buds out of the bottom of your card, glows while it thinks, and streams in word by word, holding back the half-typed last word. While it waits for a follow-up the droplet lights up and a hairline ring counts the window down. Speaking lifts a new card out of it and pushes the older ones up; at most three stay. On close every card sinks into the droplet, newest first, and it evaporates.
 - Key and fill specular, a hairline rim and fresnel. A rim glow follows your voice. A shimmer runs while transcribing, a light sweep plays when the text lands, and a shake signals no speech.
 - Every motion is a damped spring or clock curve stepped by `Bubble.tick()`, so `tests/render.sh` renders frame-exact video.
 - Text is SF Pro Display/Text. Words blur and rise in, staggered.
 
-The snapshot is static, so video playing behind the bubble looks frozen inside the glass. A Hyprland layer rule `no_anim` for namespace `hermes-wake` keeps the compositor's fade from fighting these transitions.
+Hyprland layer rule for namespace `hermes-wake`:
+
+```lua
+hl.layer_rule({ match = { namespace = "hermes-wake" }, no_anim = true, blur = true, ignore_alpha = 0.26 })
+```
+
+`blur` frosts the card bodies live. `ignore_alpha = 0.26` keeps the drop shadows unblurred. `no_anim` keeps the compositor's fade from fighting the overlay's own transitions. Without the rule the glass still works, but the body shows the desktop unblurred. The strength of the frost is Hyprland's global `decoration.blur` (size and passes).
 
 After editing a shader run `./build-shaders.sh`; the compiled `.qsb` is committed.
 

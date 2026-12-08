@@ -111,7 +111,7 @@ ShellRoot {
 
     Process {
         id: engine
-        running: true
+        running: Quickshell.env("HERMES_NO_ENGINE") !== "1"   // 1: overlay only (demo, visual tests)
         stdinEnabled: true
         command: {
             const c = [Quickshell.shellDir + "/.venv/bin/python", "-u", Quickshell.shellDir + "/engine.py"];
@@ -141,6 +141,8 @@ ShellRoot {
             onRead: line => console.warn("engine:", line)
         }
         onExited: (code, status) => {
+            if (Quickshell.env("HERMES_NO_ENGINE") === "1")
+                return;
             console.warn("hermes-wake: engine exited", code, "- restarting in 3 s");
             restart.start();
         }
@@ -178,7 +180,7 @@ ShellRoot {
             if (step >= script.length)
                 stop();
         }
-        function begin() { step = 0; t0 = Date.now(); restart(); }
+        function begin() { step = 0; t0 = Date.now(); demo.restart(); }
     }
 
     IpcHandler {
@@ -208,7 +210,9 @@ ShellRoot {
             active: false
             sourceComponent: ScreencopyView {
                 captureSource: win.screen
-                live: false
+                // One clean frame first (the wake ripple needs it), then live: the glass only samples
+                // pixels outside itself, and the compositor blurs what's under the cards.
+                live: bubble.shown && !bubble.rippling
                 onHasContentChanged: if (hasContent) shell.armed()
             }
         }
@@ -218,6 +222,7 @@ ShellRoot {
             anchors.fill: parent
             backdrop: capture.item
             backdropReady: capture.item?.hasContent ?? false
+            liveBackdrop: capture.item?.live ?? false
             hideBackdrop: true
             onClosed: capture.active = false
         }

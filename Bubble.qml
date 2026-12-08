@@ -17,6 +17,9 @@ Item {
 
     property Item backdrop: null
     property bool backdropReady: backdrop !== null
+    property bool liveBackdrop: false   // the capture updates live, so it shows this overlay too
+    property real motion: 0             // most any spring moved last frame, px
+    readonly property bool rippling: rippleT >= 0
     property bool hideBackdrop: false
     property bool manual: false
     property real level: 0           // raw mic RMS from the engine
@@ -455,12 +458,16 @@ Item {
             closing();
         }
 
+        let m = 0;
         for (const c of cards)
             if (c.active)
-                for (const s of c.springs)
+                for (const s of c.springs) {
                     s.step(dt);
+                    m = Math.max(m, Math.abs(s.velocity) * dt);
+                }
         for (const s of [d1r, d2r, dropCore])
             s.step(dt);
+        motion = m;
         updateBox();
     }
 
@@ -611,30 +618,6 @@ Item {
         hideSource: root.hideBackdrop
         visible: false
     }
-    ShaderEffectSource {
-        id: smallSrc
-        anchors.fill: parent
-        sourceItem: root.backdrop
-        hideSource: root.hideBackdrop
-        textureSize: Qt.size(Math.max(1, root.width / 2), Math.max(1, root.height / 2))
-        visible: false
-    }
-    MultiEffect {
-        id: blurFx
-        anchors.fill: parent
-        source: smallSrc
-        blurEnabled: true
-        blur: 1
-        blurMax: 32
-        autoPaddingEnabled: false
-    }
-    ShaderEffectSource {
-        id: blurSrc
-        anchors.fill: parent
-        sourceItem: blurFx
-        hideSource: true
-        visible: false
-    }
 
     // ── the glass ─────────────────────────────────────────────
     ShaderEffect {
@@ -668,8 +651,9 @@ Item {
         property vector4d ripple: Qt.vector4d(root.anchorX, root.anchorY, root.rippleR, root.rippleAmt)
         property real shadow: Math.min(1, Math.max(d1r.value, ...root.cards.map(c => c.hw.value)) / 24)
         property real hasBackdrop: root.backdropReady ? 1 : 0
+        property real live: root.liveBackdrop ? 1 : 0
+        property real motion: root.motion
         property var sharpTex: sharpSrc
-        property var blurTex: blurSrc
 
         fragmentShader: Qt.resolvedUrl("shaders/glass.frag.qsb")
     }

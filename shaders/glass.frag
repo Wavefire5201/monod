@@ -1,6 +1,9 @@
 #version 440
-// Liquid glass: up to four rounded-rect cards and two droplets, smooth-unioned, refracting a
-// snapshot of the screen behind them. Coordinates are screen pixels.
+// Liquid glass: up to four rounded-rect cards and two droplets, smooth-unioned. Coordinates are screen pixels.
+//
+// The screen capture is live, so it contains this overlay too. Only pixels outside every shape are clean:
+// the rim refracts those (a lens edge pulls in what's just beyond it), and the body is a translucent smoke
+// over the compositor's own live blur (Hyprland layer rule: blur = true, ignore_alpha = 0.26).
 
 layout(location = 0) in vec2 qt_TexCoord0;
 layout(location = 0) out vec4 fragColor;
@@ -28,9 +31,12 @@ layout(std140, binding = 0) uniform buf {
     vec4 ripple;      // cx, cy, radius, amount
     float shadow;
     float hasBackdrop;
+    float live;       // the capture now includes this overlay (else it's the clean frame from before it drew)
+    float motion;     // px the shapes moved per frame: the capture lags, so stay this much further away
 };
 layout(binding = 1) uniform sampler2D sharpTex;
-layout(binding = 2) uniform sampler2D blurTex;
+
+const float MIN_ALPHA = 0.3;  // above the layer rule's ignore_alpha, so every glass pixel gets blurred
 
 vec4 cardAt(int i) { return i == 0 ? card0 : i == 1 ? card1 : i == 2 ? card2 : card3; }
 vec4 propAt(int i) { return i == 0 ? prop0 : i == 1 ? prop1 : i == 2 ? prop2 : prop3; }
@@ -99,8 +105,9 @@ void main() {
     float d = scene(p);
     vec4 col = vec4(0.0);
 
-    // Water-drop ripple across the desktop on wake (outside the glass).
-    if (ripple.w > 0.001 && hasBackdrop > 0.5) {
+    // Water-drop ripple across the desktop on wake (outside the glass). It samples around itself, so only
+    // while the capture is the clean one from before the overlay drew.
+    if (ripple.w > 0.001 && hasBackdrop > 0.5 && live < 0.5) {
         vec2 rv = p - ripple.xy;
         float rl = max(length(rv), 1e-3);
         float x = (rl - ripple.z) / 34.0;
@@ -162,21 +169,43 @@ void main() {
         vec3 N = normalize(vec3(n * slope * 0.55, 1.0));
         float darken = morph * (1.0 - wDrop);
 
-        vec3 glass;
-        if (hasBackdrop > 0.5) {
-            vec2 disp = -n * bend * refraction * bz;
-            float ca = bend * refraction * 3.2;
-            vec2 q = p + disp;
-            vec3 sharp = vec3(backdrop(sharpTex, q + n * ca).r, backdrop(sharpTex, q).g, backdrop(sharpTex, q - n * ca).b);
-            vec3 soft = vec3(backdrop(blurTex, q + n * ca * 2.0).r, backdrop(blurTex, q).g, backdrop(blurTex, q - n * ca * 2.0).b);
-            glass = mix(soft, sharp, (1.0 - t) * 0.55 + (1.0 - darken) * 0.45);
-            float lum = dot(glass, vec3(0.2126, 0.7152, 0.0722));
-            glass = clamp(mix(vec3(lum), glass, 1.35), 0.0, 1.0);
-        } else {
-            glass = vec3(0.16, 0.17, 0.2);
-        }
+        // Premultiplied layers, bottom up: smoke over the compositor blur, then the refracted rim.
+        float margin = 6.0 + 2.5 * motion;
+        float body = darken * smoothstep(0.05, 0.9, t);
 
-        glass *= 1.0 - 0.22 * bend * bend;
+        // How bright is it around this card? Sampled left and right of it, where the stack never is.
+        float lum = 0.3;
+        if (hasBackdrop > 0.5) {
+            float wsum = 0.0, lsum = 0.0;
+            for (int j = 0; j < 4; j++) {
+                float sx = j < 2 ? -1.0 : 1.0;
+                vec2 a = C.xy + vec2(sx * (C.z + 34.0 + 30.0 * float(j % 2)), (float(j % 2) - 0.5) * C.w);
+                float w = smoothstep(margin, margin + 8.0, scene(a));
+                lsum += w * dot(backdrop(sharpTex, a), vec3(0.2126, 0.7152, 0.0722));
+                wsum += w;
+            }
+            if (wsum > 0.01)
+                lum = lsum / wsum;
+        }
+        float smokeA = mix(0.66, 0.86, smoothstep(0.25, 0.9, lum));
+        vec4 glass = vec4(vec3(0.035, 0.037, 0.048), 1.0) * max(body * smokeA, MIN_ALPHA * (1.0 - body));
+
+        if (hasBackdrop > 0.5) {
+            // A lens edge shows what's just past it: sample outward, beyond the edge.
+            float pull = 2.0 + bend * refraction * bz;
+            vec2 q = p + n * (-d + pull);
+            float clean = smoothstep(margin, margin + 6.0, scene(q));
+            if (live < 0.5)
+                clean = 1.0;  // the first frame was taken before anything drew: all of it is clean
+            float ca = bend * refraction * 3.2;
+            vec3 rim = vec3(backdrop(sharpTex, q + n * ca).r, backdrop(sharpTex, q).g, backdrop(sharpTex, q - n * ca).b);
+            float rl = dot(rim, vec3(0.2126, 0.7152, 0.0722));
+            rim = clamp(mix(vec3(rl), rim, 1.35), 0.0, 1.0) * (1.0 - 0.22 * bend * bend);
+            float a = clean * pow(1.0 - t, 1.4) * mix(1.0, 0.85, darken);
+            glass = over(vec4(rim * a, a), glass);
+        } else {
+            glass = vec4(0.16, 0.17, 0.2, 1.0);
+        }
 
         // A slow swirl of colored light inside the orb, and inside the drop while it listens.
         float core = max(0.0, 1.0 - morph * 1.6) * (1.0 - wDrop) + (onDrop1 ? drop1.w : 0.0) * wDrop;
@@ -186,23 +215,17 @@ void main() {
             vec2 rel = (p - cc) / cr;
             float rl = length(rel);
             vec3 sw = hue(atan(rel.y, rel.x) / 6.28318 + glowPhase * 2.0 + rl * 0.4);
-            glass = mix(glass, sw * (0.75 + 0.35 * (1.0 - rl)), core * smoothstep(1.1, 0.15, rl) * 0.7);
+            glass = mix(glass, vec4(sw * (0.75 + 0.35 * (1.0 - rl)), 1.0), core * smoothstep(1.1, 0.15, rl) * 0.7);
         }
-
-        // Legibility: the card body darkens toward smoked glass, more over bright content.
-        float body = darken * smoothstep(0.05, 0.9, t);
-        float bl = dot(glass, vec3(0.2126, 0.7152, 0.0722));
-        vec3 smoke = glass * mix(0.34, 0.15, smoothstep(0.25, 0.9, bl)) + vec3(0.035, 0.037, 0.048);
-        glass = mix(glass, smoke, body);
 
         // Faint top sheen through the slab.
         float yTop = (p.y - (C.y - C.w)) / max(C.w * 2.0, 1.0);
-        glass += vec3(1.0) * 0.045 * darken * (1.0 - smoothstep(0.0, 0.6, yTop)) * t;
+        glass.rgb += vec3(1.0) * 0.045 * darken * (1.0 - smoothstep(0.0, 0.6, yTop)) * t;
 
         // Glow pooled inside the rim.
         float band = exp(d / 16.0);
-        glass = mix(glass, gc, glow * band * 0.28);
-        glass += gc * glow * band * 0.3;
+        glass = mix(glass, vec4(gc, 1.0), glow * band * 0.28);
+        glass.rgb += gc * glow * band * 0.3;
 
         // Specular: key light top-left, weaker fill bottom-right.
         vec3 V = vec3(0.0, 0.0, 1.0);
@@ -211,22 +234,22 @@ void main() {
         float s1 = pow(max(dot(N, normalize(L1 + V)), 0.0), 70.0);
         float s2 = pow(max(dot(N, normalize(L2 + V)), 0.0), 40.0);
         float fres = pow(1.0 - N.z, 2.5);
-        glass += vec3(1.0) * (s1 * 0.85 + s2 * 0.3 + fres * 0.22) * (1.0 + flash * 1.5);
+        glass.rgb += vec3(1.0) * (s1 * 0.85 + s2 * 0.3 + fres * 0.22) * (1.0 + flash * 1.5);
 
         // Hairline rim, brighter where it faces the light.
         float facing = 0.5 + 0.5 * dot(n, normalize(vec2(-0.55, -0.85)));
         float hair = exp(-max(-d - 0.6, 0.0) / 0.9) * (0.10 + 0.42 * pow(facing, 3.0) + 0.16 * pow(1.0 - facing, 4.0));
-        glass += vec3(1.0) * hair;
+        glass.rgb += vec3(1.0) * hair;
 
         // Light sweep when a message lands.
         vec2 sv = (p - C.xy) / max(C.z, 1.0);
         float sp = dot(sv, normalize(vec2(1.0, 0.45)));
         float sw = exp(-pow((sp - P.w) * 3.2, 2.0)) * (1.0 - wDrop);
-        glass += vec3(1.0) * sw * (0.1 + 0.4 * bend);
+        glass.rgb += vec3(1.0) * sw * (0.1 + 0.4 * bend);
 
-        glass += vec3(1.0) * flash * 0.18 * (1.0 - 0.6 * t);
+        glass.rgb += vec3(1.0) * flash * 0.18 * (1.0 - 0.6 * t);
 
-        col = over(vec4(glass * cov, cov), col);
+        col = over(glass * cov, col);
     }
 
     fragColor = col * qt_Opacity;
