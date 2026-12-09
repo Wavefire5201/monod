@@ -222,6 +222,7 @@ Time from the end of speech to the first word on screen, measured with `tests/la
 | Speech end → first words, Hermes | 3.4-3.9 s | 1.3-1.5 s |
 | Speech end → answer, desktop action | ~2 s | ~1 s (one model call, the answer from a template) |
 | Speech end → answer, desktop lookup | 2.1-2.5 s | ~1.7 s |
+| Speech end → first spoken word (Phonon) | | 1.4 s (trivia), 2.0 s (RAM lookup) |
 
 What the numbers showed:
 
@@ -241,6 +242,34 @@ What the numbers showed:
   made up: it apologised for them or returned nothing. The fast lane gives it the conversation as a transcript in
   the system prompt instead.
 - A local model on the GPU would answer in about 0.2 s, but it would hold most of the 16 GB of VRAM all the time.
+
+## Voice
+
+Picked 2026-12-09 from Artificial Analysis's open-weights TTS arena and measurements on this machine
+(RX 7800 XT, ROCm 7.2; hex transcribed every sample to check the words):
+
+| | Phonon 31M (replies) | Ming-3.0-tts-0.5b (`ming/render.py`) |
+|---|---|---|
+| Arena Elo | 1103 (Kokoro 82M: 1058) | 1175, behind only Fish Drama 3 and Breeze 2 |
+| Runs on | CPU, Rust (`ptts`), 2 threads | GPU, PyTorch ROCm |
+| First audio | ~25 ms after a sentence is handed over | whole fragment at once |
+| Speed | 11-13x real time | 0.7-0.8x real time |
+| Memory | ~150 MB RAM | ~3 GB VRAM |
+| Licence | Apache-2.0 | MIT |
+
+- The two models ranked above Ming don't fit: Fish Drama 3 is 20.8 GB even at int4 and needs NVIDIA kernels;
+  Breeze TTS 2 is NVIDIA-only. The GPU streaming models (Qwen3-TTS, Maya 2, MOSS-Realtime) are CUDA-first,
+  and the local LLM server holds ~8.7 GB of the 16 GB VRAM.
+- The reply streams in as text; `speech.py` cuts it at sentence ends (the first segment at a comma after five
+  words), so speech starts as soon as the first clause exists. Markdown leftovers are stripped and "Dec 12"
+  becomes "December 12" (it read "deck"); Phonon reads numbers, decimals and units itself.
+- Hermes's streamed text isn't append-only: `plain()` rewrites `**bold**` once the pair closes, and text before
+  a tool call is replaced by the answer. The speaker tracks what it has consumed by letters and digits only, and
+  treats a mismatch as a new reply, so neither repeats nor skips speech.
+- No echo cancellation: while it talks the mic hears it. Follow-up listening waits until it is done, and during
+  speech only the wake detector runs. "Hermes" said by the voice itself is ignored when most words of the
+  transcript are words of the reply.
+- A freshly loaded Phonon takes ~170 ms on its first sentence; the warm-up at wake synthesizes a throwaway word.
 
 ## Wake word
 

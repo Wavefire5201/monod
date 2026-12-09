@@ -1,6 +1,6 @@
 # hermes-wake
 
-Prototype: always-on wake word → liquid-glass overlay → live transcript → a short spoken-style chat with an LLM, mirrored to the living-room TV.
+Prototype: always-on wake word → liquid-glass overlay → live transcript → a short spoken chat with an LLM, mirrored to the living-room TV.
 
 - **Wake word** (`wake.py`): two stages. A sherpa-onnx keyword spotter running loose, plus checkpoints early in every stretch of speech (Silero VAD), propose candidates; `hex transcribe` (~70 ms) confirms that the speech starts a sentence with "Hey/Okay/Yo Hermes" or "Hermes". On 600 synthetic clips (900 voices, quiet, noisy, reverberant) it wakes on 95% against 50% for the spotter alone, with no false wakes in 2 h of dictation and audiobooks. Say it in the same breath as the request ("Hey Hermes, what time is it?"): the audio from the wake phrase on is the first turn. ~2.5% of a core; while someone talks, a hex check every few seconds. Without hex the spotter decides alone.
 - **End of speech**: Silero VAD (1.3 s of silence ends the utterance; 5 s with no speech cancels).
@@ -9,7 +9,8 @@ Prototype: always-on wake word → liquid-glass overlay → live transcript → 
 - **Brain** (`agent.py`): the final transcript goes to [Hermes Agent](https://github.com/NousResearch/hermes-agent) through its API server, so the full agent answers: tools, memory, skills. Each conversation is one Hermes session. While Hermes runs a tool the card says what it's doing ("Searching the web…"). When it needs permission it asks in the card and you answer out loud ("yes" / "no"); anything unclear is asked again, and silence ends the conversation, which stops the run. Voice turns ask Hermes for `gpt-5.6-luna` at low reasoning effort, which starts answering ~0.9 s after the turn ends (set `HERMES_MODEL`/`HERMES_PROVIDER`/`HERMES_REASONING` in `hermes.env` to change it, or `HERMES_MODEL=` for Hermes's own default). Hermes is asked to answer from what it knows and reach for tools only when it must. Without a Hermes config, `chat.py` falls back to a plain OpenCode Go model (`gpt-5.6-luna`), no tools.
 - **Fast lane** (`fastlane.py`): Hermes's tools run where Hermes runs, so a desktop request skips it. A turn that sounds like one (volume, media, RAM/CPU/GPU/disk, timers) goes to `claude-haiku-5-5` on OpenCode Go with a few local tools (`wpctl`, `playerctl`, `/proc` and sysfs, `systemd-run` + `notify-send`): one call picks the tool; an action (volume, mute, play/pause/skip, timer) is then said from a template ("Volume's at 30 percent."), anything it looked up is phrased by a second call. The first call must pick a tool or `hand_to_hermes`, so anything else lands in Hermes after one fast call. Hermes is told about fast-lane turns in its next run's instructions.
 - **Early end of turn**: after 0.2 s of silence (0.3 s after the last word) the engine transcribes what it has; if that reads as a finished sentence (final punctuation, no dangling "to"/"and"/"the"…) the turn ends there instead of after the full 1.3 s. A finished question reaches the brain ~0.4 s after you stop; `tests/latency.py` shows the whole timeline.
-- **Follow-ups**: after the reply the engine keeps listening without the wake word for 5–16 s (longer for longer replies), so you can just answer; silence ends the conversation. Up to 12 turns of history, reset on each wake.
+- **Voice** (`speech.py`): the reply is read aloud while it streams in. [Phonon 31M](https://huggingface.co/gradium/phonon-31m-en) (Apache-2.0, CPU, `ptts`) gets each sentence as soon as it is complete (the first may end at a comma), and its first audio comes ~25 ms later: about 1.4 s after you stop talking for a question Hermes answers directly. It loads at wake (~0.4 s, in the background), takes ~150 MB, and is dropped after 5 idle minutes. The mic hears the speakers, so while it talks only "Hey Hermes" is listened for: that cuts it off and starts a new turn in the same conversation (a transcript made of the reply's own words doesn't count). `--voice off` for text only.
+- **Follow-ups**: once the reply has been spoken (or, with the voice off, shown) the engine keeps listening without the wake word for 5–10 s (5–16 s to read it silently), so you can just answer; silence ends the conversation. Up to 12 turns of history, reset on each wake.
 - **TV mirror**: while every desktop monitor is asleep (DPMS off, checked with `hyprctl` at each turn), conversation events are also POSTed to tv-desk's `/api/hermes` (`--mirror`), which relays them over its WebSocket; `public/hermes.js` draws the same conversation over the Desk dashboard. If the screen wakes mid-conversation the TV is sent `end`.
 
 ## Design
@@ -88,9 +89,27 @@ qs -p ~/development/hermes-wake ipc call hermes dismiss
 
 Final transcripts are logged: `qs log -p ~/development/hermes-wake | grep heard`.
 
+## Offline rendering (best quality)
+
+`ming/render.py` turns text into speech with [Ming-3.0-tts-0.5b](https://github.com/inclusionAI/Ming-3.0-tts)
+(MIT, #4 on Artificial Analysis's open-weights TTS board, well above Phonon) on the GPU through ROCm, at 44.1 kHz.
+It runs at ~0.8x real time and needs ~3.5 GB of free VRAM, so it is for batch work, not replies. `ming/setup.sh`
+installs it once into `~/.local/share/hermes-wake/ming` (~3 GB; its own torch, never loaded by the engine).
+
+```sh
+ming/setup.sh                                        # once
+python3 ming/render.py notes.txt                     # -> notes.wav (US_Emma; also UK_George, UK_Charlotte)
+python3 ming/render.py a.txt b.txt -o out/           # one WAV per file; paragraphs joined with a pause
+python3 ming/render.py --clone voice.wav story.txt   # clone a 5-15 s recording (its words transcribed by hex)
+python3 ming/render.py --design "a calm, low-voiced older male narrator" story.txt
+python3 ming/render.py --style "warm, intimate storytelling, unhurried" story.txt
+```
+
+Tags such as `[Laughter]`, `[Sigh]`, `[Breathing]`, `[Uhm]` in the text are performed, not read.
+
 ## Tuning
 
-Environment for `qs`: `HERMES_BRAIN` (`auto`, `hermes`, `opencode`), `HERMES_FAST_LANE=0`, `HERMES_CHAT_MODEL` picks the OpenCode model, `HERMES_MIRROR` the mirror URL (default
+Environment for `qs`: `HERMES_BRAIN` (`auto`, `hermes`, `opencode`), `HERMES_VOICE` (a voice or `off`), `HERMES_FAST_LANE=0`, `HERMES_CHAT_MODEL` picks the OpenCode model, `HERMES_MIRROR` the mirror URL (default
 `http://127.0.0.1:8790/api/hermes`; set it empty to turn the mirror off). Other flags: edit the `command` in `shell.qml`.
 
 | flag | default | |
@@ -104,6 +123,8 @@ Environment for `qs`: `HERMES_BRAIN` (`auto`, `hermes`, `opencode`), `HERMES_FAS
 | `--fast-model` | claude-haiku-5-5 | OpenCode Go model for the fast lane |
 | `--no-fast-lane` | | desktop requests go to Hermes too |
 | `--no-chat` | | transcript only, the old behaviour |
+| `--voice` | Hadley | Phonon voice for replies (`uvx ptts -l en --list-voices`: Miles, Maeve, Harper, Everly, …), or `off` |
+| `--voice-device` | PipeWire default sink | output name or index; `file:PATH` writes numbered WAVs instead (tests) |
 | `--mirror URL` | | POST conversation events there |
 | `--mirror-when` | screen-off | `always` mirrors with the screen on too (`HERMES_MIRROR_WHEN` from the shell) |
 
@@ -121,6 +142,7 @@ tests/engine_test.sh                    # synthetic clips through the engine (ne
 .venv/bin/python tests/agent_test.py    # Hermes client against a fake Runs API: text, tools, voice approval, failure, stop
 .venv/bin/python tests/fastlane_test.py # routing, hand-off, context for Hermes, tools with the shell stubbed
 .venv/bin/python tests/endpoint_test.py # early end of turn; a mid-sentence pause still waits (needs hex)
+.venv/bin/python tests/speech_test.py   # spoken replies: sentence cutting, stop, follow-up after the last word, barge-in (needs hex)
 .venv/bin/python tests/wake_clips.py    # synthesize wake eval clips (900 voices) into ~/.cache/hermes-wake-eval
 .venv/bin/python tests/wake_eval.py     # wake recall, confusables, false wakes on your own hex dictations (needs hex)
 .venv/bin/python tests/latency.py       # live: one-breath "Hey Hermes, …" in real time, every event timed from the end of speech
