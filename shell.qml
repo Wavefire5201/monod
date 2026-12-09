@@ -10,7 +10,8 @@ import Quickshell.Hyprland
 //      qs -p ~/development/hermes-wake ipc call hermes ask "what's a good name for a cat"
 // Env: HERMES_BRAIN (auto: Hermes on davinci when ~/.config/hermes-wake/hermes.env exists, else opencode),
 //      HERMES_FAST_LANE=0 (send desktop requests to Hermes too), HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable),
-//      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always)
+//      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always),
+//      HERMES_VOICE (Phonon voice that speaks replies, default Hadley; off for text only)
 ShellRoot {
     id: shell
 
@@ -150,6 +151,9 @@ ShellRoot {
             const mirror = Quickshell.env("HERMES_MIRROR") ?? "http://127.0.0.1:8790/api/hermes";
             if (model)
                 c.push("--chat-model", model);
+            const voice = Quickshell.env("HERMES_VOICE");     // a Phonon voice, or off
+            if (voice)
+                c.push("--voice", voice);
             if (mirror)
                 c.push("--mirror", mirror, "--mirror-when", Quickshell.env("HERMES_MIRROR_WHEN") || "screen-off");
             return c;

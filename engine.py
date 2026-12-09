@@ -28,6 +28,7 @@ import numpy as np
 from agent import HermesAgent, load_config as hermes_config, yes_or_no
 from fastlane import Router
 from chat import Chat
+from speech import DEFAULT_VOICE, Speaker
 from wake import SR, WakeDetector, make_vad, strip_wake
 
 BLOCK = 1600  # 100 ms
@@ -243,6 +244,15 @@ class Engine:
         self.chat, self.brain_label = self.make_brain(args)
         self.approving = False  # Hermes asked for permission; the next utterance answers it
         self.cmds = queue.Queue()
+        # Replies are spoken too. The mic hears the speakers, so while it talks only "Hey Hermes" (barge-in)
+        # is listened for, and the follow-up window opens once it has finished.
+        self.speaker = None
+        if self.chat and args.voice != "off":
+            self.speaker = Speaker(args.voice, args.voice_device)
+            self.speaker.on_done = lambda: self.cmds.put("_spoken")
+            self.speaker.on_start = lambda: emit("speaking")
+        self.after_speech = None  # (reply words, window) of the follow-up to open once the speaker is done
+        self.reply_text = ""
         self.preroll = collections.deque(maxlen=int(self.PREROLL * SR / BLOCK))
         self.reset_listen()
         self.mode = "idle"
@@ -278,6 +288,9 @@ class Engine:
         """heard: the detector's Wake, whose audio (the wake phrase and whatever followed it) starts the turn."""
         emit("wake", keyword=keyword)
         self.approving = False
+        self.hush()
+        if self.speaker:
+            self.speaker.warm()  # loads while you talk and it thinks
         if self.chat:
             self.chat.reset()
         self.reset_listen()
@@ -290,8 +303,19 @@ class Engine:
             self.heard_speech = bool(strip_wake(heard.text))
         self.set_mode("listening")
 
+    def hush(self):
+        self.after_speech = None
+        self.reply_text = ""
+        if self.speaker:
+            self.speaker.stop()
+
+    def say(self, text, final=False):
+        if self.speaker:
+            self.speaker.feed(text, final)
+
     def end_conversation(self):
         self.approving = False
+        self.hush()
         if self.chat:
             self.chat.stop()
             self.chat.reset()
@@ -316,6 +340,8 @@ class Engine:
             self.set_mode("idle")
 
     def ask(self, text):
+        self.hush()
+        self.wake_det.reset()  # listens for a barge-in while it answers
         self.set_mode("thinking")
         self.chat.ask(text, self.on_reply, self.on_reply_end, self.on_reply_error)
 
@@ -324,24 +350,57 @@ class Engine:
             self.set_mode("replying")
         if self.mode == "replying":
             emit("reply", text=text)
+            self.reply_text = text
+            self.say(text)
 
     def on_reply_end(self, text):
         if self.mode not in ("thinking", "replying"):
             return
         emit("reply_end", text=text)
+        self.reply_text = text
+        self.say(text, final=True)
         self.cmds.put("_followup " + str(len(text.split())))
 
     def on_reply_error(self, message):
         if self.mode not in ("thinking", "replying"):
             return
         emit("reply_error", message=message)
+        self.hush()
         self.cmds.put("_followup 8")
+
+    def echoes(self, text):
+        """Whether a transcript heard while speaking is just the speakers: most of its words are the reply's."""
+        words = re.findall(r"[a-z0-9']+", text.lower())
+        said = set(re.findall(r"[a-z0-9']+", self.reply_text.lower()))
+        return len(words) >= 2 and sum(w in said for w in words) >= 0.6 * len(words)
+
+    def barge_in(self, heard):
+        """"Hey Hermes" while it was answering: stop talking and take a new turn in the same conversation."""
+        emit("reply_end", text=self.reply_text or "Stopped.")
+        self.hush()
+        if self.chat:
+            self.chat.stop()
+        self.approving = False
+        emit("listen")
+        self.reset_listen()
+        self.vad.reset()
+        self.tx.through_wake = True
+        self.utt = [heard.audio]
+        self.heard_speech = bool(strip_wake(heard.text))
+        self.set_mode("listening")
 
     def answer_approval(self, text):
         choice = yes_or_no(text)
         if choice is None:
             emit("approval", text="Sorry, was that a yes or a no?")
-            self.start_followup(0, window=10.0)
+            if self.speaker:
+                self.hush()
+                self.reply_text = "Sorry, was that a yes or a no?"
+                self.say(self.reply_text, final=True)
+                self.after_speech = (0, 10.0)
+                self.set_mode("replying")
+            else:
+                self.start_followup(0, window=10.0)
             return
         self.approving = False
         self.set_mode("thinking")  # the run resumes (or wraps up after a no) on the same stream
@@ -350,8 +409,11 @@ class Engine:
             self.cmds.put("_followup 8")
 
     def start_followup(self, words, window=None):
-        # Long enough to read the reply, then reply without the wake word.
-        self.followup_left = window or min(16.0, 5.0 + 0.28 * words)
+        # Long enough to read the reply (or, once it has been spoken, to start answering), then reply
+        # without the wake word.
+        if window is None:
+            window = min(10.0, 5.0 + 0.05 * words) if self.speaker else min(16.0, 5.0 + 0.28 * words)
+        self.followup_left = window
         self.preroll.clear()
         self.vad.reset()
         self.set_mode("followup", window=round(self.followup_left, 1))
@@ -390,11 +452,24 @@ class Engine:
             else:
                 self.set_mode("idle")
         elif verb == "_followup" and self.mode in ("thinking", "replying"):
-            self.start_followup(int(arg or 0))
+            if self.speaker and self.speaker.speaking:
+                self.after_speech = (int(arg or 0), None)  # opened by "_spoken"
+            else:
+                self.start_followup(int(arg or 0))
+        elif verb == "_spoken" and self.after_speech and self.mode in ("thinking", "replying"):
+            words, window = self.after_speech
+            self.after_speech = None
+            self.start_followup(words, window)
         elif verb == "_approval" and self.mode in ("thinking", "replying"):
             emit("approval", text=arg)
             self.approving = True
-            self.start_followup(0, window=15.0)
+            if self.speaker:
+                self.hush()
+                self.reply_text = arg
+                self.say(arg, final=True)
+                self.after_speech = (0, 15.0)
+            else:
+                self.start_followup(0, window=15.0)
 
     def feed(self, block):
         dt = len(block) / SR
@@ -426,6 +501,12 @@ class Engine:
             self.followup_left -= dt
             if self.followup_left <= 0:
                 self.end_conversation()
+            return
+
+        if self.mode in ("thinking", "replying") and self.speaker:
+            heard = self.wake_det.feed(block)
+            if heard and not self.echoes(strip_wake(heard.text) or heard.text):
+                self.barge_in(heard)
             return
 
         if self.mode != "listening":
@@ -532,6 +613,10 @@ def parse_args(argv=None):
     ap.add_argument("--no-fast-lane", dest="fast_lane", action="store_false",
                     help="send desktop requests (volume, media, RAM, timers) to Hermes too")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
+    ap.add_argument("--voice", default=DEFAULT_VOICE,
+                    help="Phonon voice that reads replies aloud (Hadley, Miles, Maeve, Harper, ...; "
+                         "`uvx ptts -l en --list-voices`), or off for text only")
+    ap.add_argument("--voice-device", default=None, help="output device name or index for the voice")
     ap.add_argument("--mirror", help="also POST every event to this URL (e.g. http://127.0.0.1:8790/api/hermes)")
     ap.add_argument("--mirror-when", choices=["always", "screen-off"], default="screen-off",
                     help="mirror a conversation only while every desktop monitor is asleep (default), or always")

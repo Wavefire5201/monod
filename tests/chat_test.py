@@ -19,6 +19,10 @@ sys.path.insert(0, str(ROOT))
 import engine  # noqa: E402
 
 argv = sys.argv[1:]
+if "--voice-device" not in argv:  # the spoken reply goes to WAVs, not the speakers
+    import tempfile
+    VOICE_DIR = tempfile.mkdtemp(prefix="hermes-voice-")
+    argv += ["--voice-device", f"file:{VOICE_DIR}/reply"]
 clip_name = None
 if "--clip" in argv:
     i = argv.index("--clip")
@@ -66,6 +70,10 @@ for e in events:
         print(f'  {e["type"]}: {e.get("text") or e.get("message") or e.get("label")!r}')
 replies = [e for e in events if e["type"] == "reply"]
 print(f"  streamed updates: {len(replies)}")
+if "VOICE_DIR" in globals():
+    for f in sorted(Path(VOICE_DIR).glob("*.wav")):
+        with wave.open(str(f)) as w:
+            print(f"  voice: {f} ({w.getnframes() / w.getframerate():.1f} s)")
 ok = sum(e["type"] == "reply_end" for e in events) == 2 and events[-1]["type"] in ("end", "state")
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

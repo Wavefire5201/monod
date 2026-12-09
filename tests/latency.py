@@ -55,7 +55,9 @@ def run(argv, name):
         for i in range(0, len(audio), engine.BLOCK):
             eng.feed(audio[i:i + engine.BLOCK])
             time.sleep(max(0, t0 + (i + engine.BLOCK) / engine.SR - time.monotonic()))
-            if any(e["type"] in ("reply_end", "reply_error") for _, e in out.events):
+            ended = [t for t, e in out.events if e["type"] in ("reply_end", "reply_error")]
+            spoke = not eng.speaker or any(e["type"] == "speaking" for _, e in out.events)
+            if ended and (spoke or time.monotonic() - ended[0] > 3):
                 break
     finally:
         if eng.chat:
@@ -63,7 +65,7 @@ def run(argv, name):
         sys.stdout = real
     end = t0 + speech_end
     seen = set()
-    print(f"{name}  (brain {eng.brain_label})")
+    print(f"{name}  (brain {eng.brain_label})" + (f"  voice error: {eng.speaker.error}" if eng.speaker and eng.speaker.error else ""))
     for t, e in out.events:
         k = e["type"] if e["type"] != "state" else "state:" + e["state"]
         if k in seen or k in ("level", "partial"):
@@ -77,5 +79,8 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     clips = [a for a in args if a.startswith("lat_")] or ["lat_ask", "lat_fast"]
     flags = [a for a in args if not a.startswith("lat_")]
+    if "--voice-device" not in flags:  # time the voice without playing it
+        import tempfile
+        flags += ["--voice-device", f"file:{tempfile.mkdtemp(prefix='hermes-voice-')}/reply"]
     for c in clips:
         run(flags, c)
