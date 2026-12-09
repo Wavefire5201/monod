@@ -241,6 +241,10 @@ What the numbers showed:
 - Replaying earlier turns as chat messages without their tool calls made Haiku decide those answers had been
   made up: it apologised for them or returned nothing. The fast lane gives it the conversation as a transcript in
   the system prompt instead.
+- The local CLIProxyAPI (ChatGPT/Codex and Copilot logins) works for both the fast lane and plain chat, and every
+  model picked the right fast-lane tool, but it is slower: first token 0.85-1 s against Go's 0.5 s, a tool pick
+  1.1-1.5 s against 0.65 s, at any reasoning effort (`minimal` is refused). Speech end to first spoken word for
+  a RAM lookup: 2.7 s against 2.0 s. It is `--llm cpa`; Go stays the default.
 - A local model on the GPU would answer in about 0.2 s, but it would hold most of the 16 GB of VRAM all the time.
 
 ## Voice

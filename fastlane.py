@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
-from chat import URL, load_key, plain
+from chat import endpoint, plain
 
 DESKTOP = re.compile(
     r"\b(volume|louder|quieter|softer|mute|unmute|pause|unpause|resume|skip|next (song|track)|previous (song|track)"
@@ -157,13 +157,13 @@ RUN = {"system_status": system_status, "set_volume": set_volume, "mute": mute, "
 
 
 class FastLane:
-    def __init__(self, model):
+    def __init__(self, model, provider="go"):
         self.model = model
-        self.key = load_key()
+        self.url, self.key, _ = endpoint(provider)
 
     def _stream(self, messages, session, cancel, on_delta, must_use_tool=False):
         """One model call; returns (text, tool_calls)."""
-        req = urllib.request.Request(URL, json.dumps({
+        req = urllib.request.Request(self.url, json.dumps({
             "model": self.model, "stream": True, "max_tokens": 300, "tools": TOOLS, "messages": messages,
             "tool_choice": "required" if must_use_tool else "auto",
         }).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}",
@@ -245,9 +245,9 @@ class Router:
     """The engine's brain: desktop-sounding turns try the fast lane first, everything else goes to Hermes.
     Same shape as HermesAgent (reset/ask/stop/answer/history, on_tool/on_approval)."""
 
-    def __init__(self, hermes, model):
+    def __init__(self, hermes, model, provider="go"):
         self.hermes = hermes
-        self.fast = FastLane(model)
+        self.fast = FastLane(model, provider)
         self.label = hermes.label
         self.turns = []  # the whole conversation, both lanes, for context
         self.unsynced = []  # fast-lane turns Hermes hasn't been told about

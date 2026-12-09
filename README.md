@@ -119,6 +119,7 @@ Environment for `qs`: `HERMES_BRAIN` (`auto`, `hermes`, `opencode`), `HERMES_VOI
 | `--end-silence` | 1.3 s | |
 | `--early-silence` | 0.2 s | end sooner when the transcript is a finished sentence; 0 disables |
 | `--brain` | auto | `hermes` (needs `hermes.env`), `opencode`, or auto: Hermes when configured |
+| `--llm` | go | gateway for the fast lane and `--brain opencode`: `go` (OpenCode Go) or `cpa` (local CLIProxyAPI on :8317, ChatGPT/Copilot logins; ~0.4 s slower per call, no Claude, so the fast lane uses `gpt-5.6-luna`). `HERMES_LLM` from the shell |
 | `--chat-model` | gpt-5.6-luna | OpenCode Go model for `--brain opencode`; `subq-savant-1.4-free` costs nothing |
 | `--fast-model` | claude-haiku-5-5 | OpenCode Go model for the fast lane |
 | `--no-fast-lane` | | desktop requests go to Hermes too |

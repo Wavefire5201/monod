@@ -27,7 +27,7 @@ import numpy as np
 
 from agent import HermesAgent, load_config as hermes_config, yes_or_no
 from fastlane import Router
-from chat import Chat
+from chat import PROVIDERS, Chat
 from speech import DEFAULT_VOICE, Speaker
 from wake import SR, WakeDetector, make_vad, strip_wake
 
@@ -263,12 +263,12 @@ class Engine:
         if brain == "auto":
             brain = "hermes" if hermes_config() else "opencode"
         if brain == "hermes":
-            agent = Router(HermesAgent(), args.fast_model) if args.fast_lane else HermesAgent()
+            agent = Router(HermesAgent(), args.fast_model, args.llm) if args.fast_lane else HermesAgent()
             agent.on_tool = lambda label, detail: emit("tool", label=label, detail=detail[:200])
             agent.on_approval = lambda question, _ev: self.cmds.put("_approval " + question)
             return agent, agent.label
         if brain == "opencode":
-            return Chat(args.chat_model), args.chat_model
+            return Chat(args.chat_model, provider=args.llm), args.chat_model
         return None, ""
 
     def reset_listen(self):
@@ -606,10 +606,13 @@ def parse_args(argv=None):
     ap.add_argument("--brain", choices=["auto", "hermes", "opencode"], default="auto",
                     help="hermes: the Hermes Agent API (tools, memory) from ~/.config/hermes-wake/hermes.env; "
                          "opencode: plain chat with --chat-model; auto: hermes when configured")
+    ap.add_argument("--llm", choices=PROVIDERS, default="go",
+                    help="gateway for the fast lane and --brain opencode: go (OpenCode Go, fastest) or cpa (the local "
+                         "CLIProxyAPI on :8317, ChatGPT/Copilot logins, ~0.4 s slower per call). Hermes picks its own.")
     ap.add_argument("--chat-model", default="gpt-5.6-luna",
                     help="OpenCode Go model for --brain opencode and the fast lane (free option: subq-savant-1.4-free)")
-    ap.add_argument("--fast-model", default="claude-haiku-5-5",
-                    help="OpenCode Go model for the fast lane (fastest and steadiest tool calls in our tests)")
+    ap.add_argument("--fast-model", default=None,
+                    help="model for the fast lane (default: claude-haiku-5-5 on go, gpt-5.6-luna on cpa, which has no Claude)")
     ap.add_argument("--no-fast-lane", dest="fast_lane", action="store_false",
                     help="send desktop requests (volume, media, RAM, timers) to Hermes too")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
@@ -623,6 +626,8 @@ def parse_args(argv=None):
     ap.add_argument("--file", help="feed a WAV instead of the mic (testing)")
     ap.add_argument("--realtime", action="store_true", help="with --file, pace at real time")
     args = ap.parse_args(argv)
+    if args.fast_model is None:
+        args.fast_model = "gpt-5.6-luna" if args.llm == "cpa" else "claude-haiku-5-5"
     if args.device and args.device.isdigit():
         args.device = int(args.device)
     if args.file:

@@ -1,7 +1,10 @@
-"""Streaming chat against the OpenCode Go gateway (OpenAI-compatible).
+"""Streaming chat against an OpenAI-compatible gateway: OpenCode Go (default) or the local CLIProxyAPI.
 
-The key comes from $OPENCODE_API_KEY or opencode's own auth.json ("opencode-go").
-Go asks clients to send their own user agent and a stable x-opencode-session per conversation.
+go:  the key comes from $OPENCODE_API_KEY or opencode's own auth.json ("opencode-go"). Go asks clients to send
+     their own user agent and a stable x-opencode-session per conversation.
+cpa: CLIProxyAPI on 127.0.0.1:8317 (the ChatGPT/Copilot logins in ~/.cli-proxy-api); the key comes from
+     $CLIPROXY_API_KEY or the first `sk-cpa-` key in its config.yaml. About twice Go's time to first token
+     (0.85-1 s vs 0.5 s, 2026-12-09), and no Claude models.
 """
 
 import json
@@ -16,6 +19,9 @@ from pathlib import Path
 
 URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 AUTH = Path.home() / ".local/share/opencode/auth.json"
+CPA_URL = os.environ.get("CLIPROXY_URL", "http://127.0.0.1:8317/v1") + "/chat/completions"
+CPA_CONFIG = Path.home() / ".cli-proxy-api/config.yaml"
+PROVIDERS = ("go", "cpa")
 
 SYSTEM = """You are Hermes, a voice assistant living on the user's Linux desktop (an Arch machine called galileo).
 The user talks to you out loud; their words reach you through speech-to-text, so expect small transcription errors and read for intent.
@@ -27,7 +33,16 @@ You cannot run commands, set reminders, play media or see the screen yet, and yo
 It is {now}."""
 
 
-def load_key():
+def load_key(provider="go"):
+    if provider == "cpa":
+        key = os.environ.get("CLIPROXY_API_KEY")
+        if key:
+            return key
+        try:
+            m = re.search(r"sk-cpa-[A-Za-z0-9_-]+", CPA_CONFIG.read_text())
+            return m and m.group(0)
+        except OSError:
+            return None
     key = os.environ.get("OPENCODE_API_KEY")
     if key:
         return key
@@ -35,6 +50,13 @@ def load_key():
         return json.loads(AUTH.read_text())["opencode-go"]["key"]
     except (OSError, KeyError, ValueError):
         return None
+
+
+def endpoint(provider):
+    """(url, key, missing-key message) for a provider."""
+    if provider == "cpa":
+        return CPA_URL, load_key("cpa"), f"No CLIProxyAPI key: set CLIPROXY_API_KEY or add one to {CPA_CONFIG}."
+    return URL, load_key("go"), "No OpenCode Go key: set OPENCODE_API_KEY or log in with `opencode auth login`."
 
 
 def plain(text):
@@ -45,10 +67,10 @@ def plain(text):
 
 
 class Chat:
-    def __init__(self, model, max_turns=12):
+    def __init__(self, model, max_turns=12, provider="go"):
         self.model = model
+        self.url, self.key, self.no_key = endpoint(provider)
         self.max_turns = max_turns
-        self.key = load_key()
         self.history = []
         self.session = None
         self.cancel = threading.Event()
@@ -71,7 +93,7 @@ class Chat:
 
     def _run(self, on_delta, on_done, on_error):
         if not self.key:
-            on_error("No OpenCode Go key: set OPENCODE_API_KEY or log in with `opencode auth login`.")
+            on_error(self.no_key)
             return
         now = time.strftime("%A, %B %-d %Y, %-I:%M %p")
         body = json.dumps({
@@ -80,7 +102,7 @@ class Chat:
             "max_tokens": 600,
             "messages": [{"role": "system", "content": SYSTEM.format(now=now)}, *self.history],
         }).encode()
-        req = urllib.request.Request(URL, body, {
+        req = urllib.request.Request(self.url, body, {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.key}",
             "User-Agent": "hermes-wake/0.1",
