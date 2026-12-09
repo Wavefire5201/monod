@@ -13,6 +13,7 @@ check() { # clip expected-keyword expected-text-substring
 check pos      hey_hermes "call mom tomorrow"
 check pos_ok   ok_hermes  "calendar today"
 check pos_bare hermes     "volume down"
+check pos_wait hey_hermes "calendar today"   # wake, a pause for the overlay, then the question
 check neg      ""         ""
 check neg_chat ""         ""
 exit $fail

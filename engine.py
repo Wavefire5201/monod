@@ -285,7 +285,9 @@ class Engine:
         self.tx.through_wake = True
         if heard is not None and len(heard.audio):
             self.utt = [heard.audio]
-            self.heard_speech = True
+            # Only words after the wake phrase count as the request having started. Wake confirmed after
+            # "Hey Hermes." and a pause: wait for the request (no-speech timeout), don't end the turn on silence.
+            self.heard_speech = bool(strip_wake(heard.text))
         self.set_mode("listening")
 
     def end_conversation(self):
@@ -363,7 +365,8 @@ class Engine:
         if isinstance(c, tuple):  # ("_early", utterance length when transcribed, text)
             _, n, text = c
             if self.mode == "listening" and self.early == "" and n <= len(self.utt):
-                self.early = text or None
+                # Empty (only the wake phrase so far): settled for this pause, so don't re-check every block.
+                self.early = text or "…"
             return
         verb, _, arg = c.partition(" ")
         if verb == "trigger" and self.mode == "idle":

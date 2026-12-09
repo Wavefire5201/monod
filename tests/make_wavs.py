@@ -18,6 +18,7 @@ CLIPS = {
     "pos_bare": ["Hermes.", "Turn the volume down a little."],
     "neg": ["Hey there.", "Remind me to call mom tomorrow at five, and then play some music."],
     "pause_mid": ["Set a timer for", "five minutes."],  # a mid-sentence pause the early end must wait out
+    "pos_wait": ["Hey Hermes.", "What's on my calendar today?"],  # waits for the overlay before asking
     # latency.py: one breath, wake phrase and question together; both are safe to send to real tools
     "lat_ask": ["Hey Hermes, what is the tallest mountain on Earth?"],
     "lat_fast": ["Hey Hermes, how much RAM am I using?"],
@@ -25,7 +26,7 @@ CLIPS = {
 }
 
 
-GAPS = {"pause_mid": 0.8}  # s of silence after each part
+GAPS = {"pause_mid": 0.8, "pos_wait": 2.0}  # s of silence after each part
 
 
 def ipa(text):
