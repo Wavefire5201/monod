@@ -46,9 +46,9 @@ def check(name, ok, detail):
 
 
 slow, _ = turn("pos_ok", 0)
-fast, text = turn("pos_ok", 0.45)
+fast, text = turn("pos_ok", 0.2)
 check("finished question ends early", fast < slow - 0.4 and "calendar" in text, f"{fast:+.2f}s vs {slow:+.2f}s, {text!r}")
-_, text = turn("pause_mid", 0.45)
+_, text = turn("pause_mid", 0.2)
 check("mid-sentence pause waits for the rest", "minutes" in text.lower(), repr(text))
 print("FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)

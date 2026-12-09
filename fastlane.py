@@ -125,6 +125,34 @@ def set_timer(seconds, label=""):
     return {"started": True, "seconds": int(seconds), "label": label, "unit": unit}
 
 
+def spoken_time(seconds):
+    s = int(seconds)
+    parts = [(s // 3600, "hour"), (s % 3600 // 60, "minute"), (s % 60, "second")]
+    words = [f"{n} {unit}{'s' if n != 1 else ''}" for n, unit in parts if n]
+    return " and ".join(words) or "0 seconds"
+
+
+def said(name, args, result):
+    """What an action tool did, in words: actions need no second model call to be phrased.
+    None for anything whose answer depends on what was found (status, what's playing)."""
+    if name == "set_volume" and result.get("volume_percent") is not None:
+        return f"Volume's at {result['volume_percent']} percent."
+    if name == "mute":
+        return "Muted." if result.get("muted") else "Unmuted."
+    if name == "set_timer" and result.get("started"):
+        label = result.get("label") or "Timer"
+        what = "Timer" if label.lower() == "timer" else f"Timer for {label}"
+        return f"{what} set for {spoken_time(result['seconds'])}."
+    if name == "media":
+        action = args.get("action")
+        song = f"{result['title']} by {result['artist']}" if result.get("title") and result.get("artist") else result.get("title")
+        if action in ("next", "previous"):
+            return f"Now playing {song}." if song else ("Skipped." if action == "next" else "Went back.")
+        if action in ("play", "pause", "toggle"):
+            return "Paused." if result.get("status") == "Paused" else "Playing." if result.get("status") == "Playing" else None
+    return None
+
+
 RUN = {"system_status": system_status, "set_volume": set_volume, "mute": mute, "media": media, "set_timer": set_timer}
 
 
@@ -196,13 +224,20 @@ class FastLane:
                 {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
                 for c in calls]})
             acted = True
+            plain_words = []
             for c in calls:
                 on_tool(LABELS.get(c["name"], "Working"), c["name"])
                 try:
-                    result = RUN[c["name"]](**json.loads(c["args"] or "{}"))
+                    args = json.loads(c["args"] or "{}")
+                    result = RUN[c["name"]](**args)
                 except (TypeError, ValueError) as e:
-                    result = {"error": str(e)}
+                    args, result = {}, {"error": str(e)}
+                plain_words.append(said(c["name"], args, result) if isinstance(result, dict) else None)
                 messages.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(result)})
+            if all(plain_words):  # only actions, all done: say so without another model call
+                text = " ".join(plain_words)
+                on_delta(text)
+                return text
         return plain(raw or "").strip() or None
 
 

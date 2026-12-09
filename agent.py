@@ -4,8 +4,10 @@ Each conversation is one Hermes session (session_id "hermes-wake-<uuid>"), so He
 A turn is a run: POST /v1/runs, then the run's SSE events stream text deltas, tool starts and ends,
 approval requests and the terminal event. Config comes from ~/.config/hermes-wake/hermes.env
 (HERMES_API_URL, HERMES_API_KEY, optional HERMES_MODEL/HERMES_PROVIDER) or the same names in the environment.
-Voice turns default to glm-5.3-flash on opencode-go: with Hermes's ~13k-token prompt it starts answering in
-~0.7-1.2 s, against 1-2.7 s for deepseek-v4.1-flash. HERMES_MODEL= (empty) keeps Hermes's own default.
+Voice turns default to gpt-5.6-luna on opencode-go: through Hermes (its ~13k-token prompt and tools) it starts
+answering in ~0.9-1.3 s, against 2.4-4 s for glm-5.3-flash and 5 s for Hermes's own default (2026-12-08).
+HERMES_MODEL= (empty) keeps Hermes's own default. HERMES_REASONING (default low) sets the reasoning effort: at
+the model's default effort luna's first words wander between 0.8 and 2.8 s; at low they come in 0.8-1.2 s.
 """
 
 import json
@@ -24,7 +26,9 @@ INSTRUCTIONS = """The user is talking to you out loud through hermes-wake, a voi
 Their words reach you through speech-to-text, so expect small transcription errors and read for intent.
 Your reply is shown as text in a small glass card, so answer in plain conversational sentences: no markdown,
 lists, headings, emoji or code blocks. Usually one to three sentences; longer only when asked for detail.
-Your tools run on davinci, not on the desktop in front of them; say so if that matters for the request."""
+Your tools run on davinci, not on the desktop in front of them; say so if that matters for the request.
+They are waiting on you in real time: answer from what you already know whenever you can, and use a tool only
+for what you can't know without one (anything current, their files, messages, schedules, your memory)."""
 
 # What the card says while a tool runs: first matching prefix wins.
 TOOL_LABELS = [
@@ -55,11 +59,12 @@ def load_config():
                 cfg[k.strip()] = v.strip()
     except OSError:
         pass
-    for k in ("HERMES_API_URL", "HERMES_API_KEY", "HERMES_MODEL", "HERMES_PROVIDER"):
+    for k in ("HERMES_API_URL", "HERMES_API_KEY", "HERMES_MODEL", "HERMES_PROVIDER", "HERMES_REASONING"):
         if k in os.environ:
             cfg[k] = os.environ[k]
-    cfg.setdefault("HERMES_MODEL", "glm-5.3-flash")
+    cfg.setdefault("HERMES_MODEL", "gpt-5.6-luna")
     cfg.setdefault("HERMES_PROVIDER", "opencode-go")
+    cfg.setdefault("HERMES_REASONING", "low")  # none/minimal/low/medium/high; empty keeps the model's default
     return cfg if cfg.get("HERMES_API_URL") and cfg.get("HERMES_API_KEY") else None
 
 
@@ -75,6 +80,8 @@ class HermesAgent:
         self.base = cfg["HERMES_API_URL"].rstrip("/")
         self.key = cfg["HERMES_API_KEY"]
         self.model = {"model": cfg["HERMES_MODEL"], "provider": cfg["HERMES_PROVIDER"]} if cfg.get("HERMES_MODEL") else {}
+        if cfg.get("HERMES_REASONING"):
+            self.model["model_options"] = {"reasoning": {"effort": cfg["HERMES_REASONING"]}}
         self.history = []  # only for the engine's "has this conversation started" check; Hermes holds the real one
         self.session = None
         self.run_id = None

@@ -77,11 +77,22 @@ r.fast._stream = scripted(("", [call("hand_to_hermes")]))
 out = run(r, "Play some music by Bonobo")
 check("hand_to_hermes passes the turn on", hermes.asked[-1][0] == "Play some music by Bonobo" and hermes.asked[-1][1] == "", hermes.asked[-1])
 
-r.fast._stream = scripted(("", [call("set_volume", '{"percent": 30}')]), ("", []), ("", []))
+r.fast._stream = scripted(("", [call("set_volume", '{"percent": 30}')]))
 ran.clear()
 out = run(r, "Set the volume to 30")
-check("quiet after acting says Done, never re-runs it in Hermes", out.get("text") == "Done." and ran == [("vol", 30)]
-      and hermes.asked[-1][0] != "Set the volume to 30", (out, ran))
+check("an action is phrased locally, without a second model call", out.get("text") == "Volume's at 30 percent."
+      and ran == [("vol", 30)], (out, ran))
+
+r.fast._stream = scripted(("", [call("system_status")]), ("", []), ("", []))
+ran.clear()
+out = run(r, "How much RAM is free?")
+check("quiet after looking says Done, never re-runs it in Hermes", out.get("text") == "Done." and ran == ["status"]
+      and hermes.asked[-1][0] != "How much RAM is free?", (out, ran))
+
+check("timer and media phrasing", fastlane.said("set_timer", {}, {"started": True, "seconds": 3660, "label": "tea"})
+      == "Timer for tea set for 1 hour and 1 minute." and fastlane.said("media", {"action": "next"},
+      {"title": "Kerala", "artist": "Bonobo"}) == "Now playing Kerala by Bonobo."
+      and fastlane.said("media", {"action": "status"}, {}) is None)
 
 r.fast._stream = scripted(("", []))
 n = len(hermes.asked)

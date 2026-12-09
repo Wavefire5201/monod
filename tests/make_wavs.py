@@ -18,6 +18,9 @@ CLIPS = {
     "pos_bare": ["Hermes.", "Turn the volume down a little."],
     "neg": ["Hey there.", "Remind me to call mom tomorrow at five, and then play some music."],
     "pause_mid": ["Set a timer for", "five minutes."],  # a mid-sentence pause the early end must wait out
+    # latency.py: one breath, wake phrase and question together; both are safe to send to real tools
+    "lat_ask": ["Hey Hermes, what is the tallest mountain on Earth?"],
+    "lat_fast": ["Hey Hermes, how much RAM am I using?"],
     "neg_chat": ["I was reading about Greek mythology and the messenger gods, it was pretty interesting."],
 }
 
