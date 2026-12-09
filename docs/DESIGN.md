@@ -211,26 +211,67 @@ What that loop caught, in order:
 
 ## Latency
 
-Time from the end of speech to the first word on screen. Each number below was measured (2026-12-08), not
-estimated:
+Time from the end of speech to the first word on screen, measured with `tests/latency.py` (a one-breath
+"Hey Hermes, …" clip played in real time; every engine event stamped from the last word):
 
-| Stage | Before | After |
+| Stage | First pass | 2026-12-08 (second pass) |
 |---|---|---|
-| Waiting for silence | 1.2 s | ~0.45 s when the transcript is a finished sentence |
+| Waiting for silence | 1.2 s, or ~0.7 s when the transcript was a finished sentence | 0.3-0.5 s |
 | Transcription (`hex`, warm) | ~0.05 s | same |
-| Hermes, first words | 1-2.7 s with `deepseek-v4.1-flash` (5 s right after a restart) | 0.7-1.8 s with `glm-5.3-flash` |
-| Desktop request | 5-6 s through Hermes (and its answer was about davinci) | 1.2-1.6 s in the fast lane |
+| Hermes, first words | 2.4-4 s with `glm-5.3-flash` (0.7-1.8 s when first measured) | 0.8-1.2 s with `gpt-5.6-luna`, low reasoning |
+| Speech end → first words, Hermes | 3.4-3.9 s | 1.3-1.5 s |
+| Speech end → answer, desktop action | ~2 s | ~1 s (one model call, the answer from a template) |
+| Speech end → answer, desktop lookup | 2.1-2.5 s | ~1.7 s |
 
 What the numbers showed:
 
-- Hermes itself costs little, a few tenths of a second. The model was the main cost: `deepseek-v4.1-flash` slows
-  down with Hermes's ~13k-token prompt, and `glm-5.3-flash` barely does.
-- For the fast lane's tool calls `claude-haiku-5-5` was the steadiest, at 0.65-0.7 s per call. The other flash
-  models on Go ranged from 0.5 to 2.3 s.
+- Hermes itself costs about 0.17 s (run created, event stream open). The model is the cost.
+- The silence wait was mostly the VAD: Silero reports silence only after its `min_silence_duration`, and the
+  early-end timer started after that. The listening VAD now reports after 0.1 s, the early end waits 0.2 s more,
+  and the full end waits 1.3 s (about the old 1.2 s + 0.25 s).
+- `gpt-5.6-luna` at its default effort reasons a variable amount: first words anywhere from 0.8 to 2.8 s for the
+  same question. Hermes's run API takes `model_options.reasoning.effort`; at `low` it holds at 0.8-1.2 s.
+  `none` and `minimal` were no faster. On the Go gateway with a 13k-token prompt: luna 0.6 s, glm 1.1-1.3 s,
+  Haiku 1.6 s (0.5 s with a short prompt), deepseek 2.7 s, gemini 6 s.
+- With the default effort luna also reached for tools on trivia (once it ran code to answer "tallest mountain",
+  8.6 s). The voice instructions now say to answer from what it knows and use a tool only when it must.
+- The fast lane stays on Haiku: luna picked the same tools (11/11) at about the same speed. What it saves is
+  the second call: an action's answer is a template.
 - Replaying earlier turns as chat messages without their tool calls made Haiku decide those answers had been
   made up: it apologised for them or returned nothing. The fast lane gives it the conversation as a transcript in
   the system prompt instead.
 - A local model on the GPU would answer in about 0.2 s, but it would hold most of the 16 GB of VRAM all the time.
+
+## Wake word
+
+The first version woke on a sherpa-onnx open-vocabulary keyword spotter (the 3.3M-parameter GigaSpeech model) at
+fixed thresholds. Measured on 600 synthetic clips (LibriTTS-R, 900 voices, 0.8-1.3x speed, -30 to -3 dB, 5-35 dB
+SNR, half with reverb; `tests/wake_clips.py`), it caught 50.5%. Its misses didn't depend on level or noise; it
+just never found "Hermes" for many voices. No threshold, boost, beam width or extra spelling got it past ~80%,
+and by then 30% of confusable phrases ("Hey Herman", "her mess") fired. A 20M streaming recognizer with
+"HERMES" as a hotword did no better (49%).
+
+`hex transcribe` heard "Hermes" in 92% of the same clips in ~70 ms. So `wake.py` uses the spotter, run loose
+(threshold 0.01, beam 16, a few spellings), only to propose candidates, and adds candidates of its own:
+checkpoints at 0.6, 1.1, 1.7, 2.4 and 3.2 s into every stretch of speech, plus one look at any short stretch
+when it ends. hex then transcribes the stretch so far. It wakes when a sentence starts with the wake phrase:
+"Hermes" as the first or second word (a quick "Yo Hermes" comes out "You Hermes"), or "hey/okay/hi/yo" plus a
+near-miss ("hurries", "Hermies"). "I left Hermes running" doesn't wake.
+
+| | spotter alone | two stages |
+|---|---|---|
+| recall, 600 clips | 50.5% | 95.3% |
+| confusables woke (300) | 21 | 1-2 |
+| false wakes, 0.6 h of the user's dictations | 0 | 0 |
+| false wakes, 1.5 h of LibriSpeech | | 0 |
+
+Most remaining misses are clips the synthetic voice garbled ("You'll hear me's"). The checks cost ~2.5% of a
+core, plus a hex call every few seconds while someone is talking (hex transcribe saves nothing to its
+history). The spotter and VAD are shared with the rest of the engine, so the process stays at ~91 MB. When hex
+is busy or down, the spotter's strict phrases decide alone, as before.
+
+Because the wake is decided on the transcript, the wake phrase and the request can be one breath: the audio from
+the start of that stretch becomes the turn, and the transcript is cut after the wake phrase.
 
 ## The TV version
 

@@ -1,0 +1,123 @@
+"""Wake word accuracy: streams the eval sets through wake.WakeDetector with hex confirming, as the engine does.
+
+Sets: pos/hard from tests/wake_clips.py; "user" = your own hex dictation recordings (real voice, real mic; the
+two that say "Hermes" are left out); "libri" = LibriSpeech test-clean as .wav under $HERMES_EVAL/LibriSpeech
+(optional: fetch https://www.openslr.org/resources/12/test-clean.tar.gz and convert the .flac to 16 kHz .wav).
+Needs the hex service. --no-confirm measures the keyword spotter alone (the old behaviour).
+Run: .venv/bin/python tests/wake_eval.py [--no-confirm] [pos hard user libri]
+2026-12-08: recall 95.3% (spotter alone: 50.5%), confusables 2/300 (21/300), 0 false wakes in 0.6 h of
+dictation and 1.5 h of LibriSpeech.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+DATA = Path(os.environ.get("HERMES_EVAL", Path.home() / ".cache/hermes-wake-eval"))
+HEX = Path.home() / ".local/share/hex/history-audio"
+SR = 16000
+_det = None
+_calls = 0
+
+
+def load(path):
+    with wave.open(str(path)) as w:
+        rate, n, ch = w.getframerate(), w.getnframes(), w.getnchannels()
+        x = np.frombuffer(w.readframes(n), "<i2").astype(np.float32) / 32768
+    if ch > 1:
+        x = x.reshape(-1, ch).mean(1)
+    if rate != SR:
+        x = np.interp(np.arange(0, len(x), rate / SR), np.arange(len(x)), x).astype(np.float32)
+    return x
+
+
+def sets():
+    hermes = {e["recording"] for e in json.loads(subprocess.run(
+        ["hex", "history", "--json", "--limit", "100000", "--grep", "hermes"], capture_output=True, text=True).stdout
+        or "{}").get("entries", [])}
+    return {"pos": sorted((DATA / "data/pos").glob("*.wav")), "hard": sorted((DATA / "data/hard").glob("*.wav")),
+            "user": [p for p in sorted(HEX.glob("*.wav")) if str(p) not in hermes],
+            "libri": sorted((DATA / "LibriSpeech").rglob("*.wav"))[::4]}
+
+
+def hex_tx(samples):
+    """hex transcribe, waiting out "busy" (the workers share one hex)."""
+    global _calls
+    _calls += 1
+    fd, path = tempfile.mkstemp(suffix=".wav", dir=os.environ.get("XDG_RUNTIME_DIR"))
+    os.close(fd)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes())
+    try:
+        for _ in range(200):
+            o = subprocess.run(["hex", "transcribe", path, "--json"], capture_output=True, text=True)
+            try:
+                r = json.loads(o.stdout)
+            except ValueError:
+                r = {}
+            if r.get("status") == "transcript":
+                return r.get("text", "")
+            if r.get("code") == "no-speech":
+                return ""
+            if r.get("code") != "busy":
+                return None
+            time.sleep(0.02)
+        return ""  # as the engine: busy is no wake
+    finally:
+        Path(path).unlink()
+
+
+def init(confirm):
+    global _det
+    import wake
+    _det = wake.WakeDetector(hex_tx if confirm else (lambda _s: None))
+
+
+def run_file(path):
+    global _calls
+    _calls = 0
+    _det.reset()
+    x = np.concatenate([load(path), np.zeros(SR, np.float32)])
+    hits = []
+    for i in range(0, len(x), 1600):
+        w = _det.feed(x[i:i + 1600])
+        if w:
+            hits.append((round((i + 1600) / SR, 2), w.keyword, w.how, w.text))
+    return str(path), len(x) / SR, hits, _calls
+
+
+def main():
+    args = sys.argv[1:]
+    confirm = "--no-confirm" not in args
+    want = [a for a in args if not a.startswith("--")] or ["pos", "hard", "user"]
+    with ProcessPoolExecutor(6, initializer=init, initargs=(confirm,)) as ex:
+        for k, files in sets().items():
+            if k not in want or not files:
+                continue
+            res = list(ex.map(run_file, files, chunksize=2))
+            hours = sum(r[1] for r in res) / 3600
+            n_hit, n_trig = sum(bool(r[2]) for r in res), sum(len(r[2]) for r in res)
+            if k == "pos":
+                summ = f"recall {n_hit}/{len(res)} = {n_hit / len(res):.1%}"
+            elif k == "hard":
+                summ = f"confusables woke {n_hit}/{len(res)}: " + "; ".join(r[2][0][3] or r[2][0][2] for r in res if r[2])[:200]
+            else:
+                summ = f"{n_trig} false wakes in {hours:.2f} h" + "".join(
+                    f"\n         {Path(r[0]).name} @{h[0]}s {h[2]}: {h[3]!r}" for r in res for h in r[2])
+            print(f"{k:6} {summ}   (hex checks {sum(r[3] for r in res) / hours:.0f}/h of audio)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -24,21 +24,13 @@ import wave
 from pathlib import Path
 
 import numpy as np
-import sentencepiece as spm
-import sherpa_onnx
 
 from agent import HermesAgent, load_config as hermes_config, yes_or_no
 from fastlane import Router
 from chat import Chat
+from wake import SR, WakeDetector, make_vad, strip_wake
 
-ROOT = Path(__file__).resolve().parent
-KWS_DIR = ROOT / "models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
-VAD_MODEL = ROOT / "models/silero_vad.onnx"
-SR = 16000
 BLOCK = 1600  # 100 ms
-
-# "phrase#threshold" overrides --threshold for that phrase; short phrases need a lower one.
-DEFAULT_PHRASES = ["hey hermes", "ok hermes", "hermes#0.1"]
 
 
 _out = threading.Lock()
@@ -114,45 +106,6 @@ def start_mirror(url, when="always"):
     threading.Thread(target=pump, daemon=True).start()
 
 
-def keywords_text(phrases, boost, threshold):
-    """Turn plain phrases into the KWS keyword format: tokens :boost #threshold @label."""
-    sp = spm.SentencePieceProcessor(model_file=str(KWS_DIR / "bpe.model"))
-    lines = []
-    for spec in phrases:
-        p, _, thr = spec.partition("#")
-        toks = " ".join(sp.encode(p.strip().upper(), out_type=str))
-        label = p.strip().lower().replace(" ", "_")
-        lines.append(f"{toks} :{boost} #{thr or threshold} @{label}")
-    return "\n".join(lines)
-
-
-def make_kws(phrases, boost, threshold):
-    kw_file = Path(tempfile.gettempdir()) / f"hermes-wake-{os.getpid()}.keywords"
-    kw_file.write_text(keywords_text(phrases, boost, threshold) + "\n")
-    return sherpa_onnx.KeywordSpotter(
-        tokens=str(KWS_DIR / "tokens.txt"),
-        encoder=str(KWS_DIR / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-        decoder=str(KWS_DIR / "decoder-epoch-12-avg-2-chunk-16-left-64.onnx"),
-        joiner=str(KWS_DIR / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-        keywords_file=str(kw_file),
-        num_threads=1,
-        max_active_paths=4,
-        keywords_score=boost,
-        keywords_threshold=threshold,
-        num_trailing_blanks=1,
-    )
-
-
-def make_vad():
-    cfg = sherpa_onnx.VadModelConfig()
-    cfg.silero_vad.model = str(VAD_MODEL)
-    cfg.silero_vad.threshold = 0.5
-    cfg.silero_vad.min_silence_duration = 0.25
-    cfg.silero_vad.min_speech_duration = 0.1
-    cfg.sample_rate = SR
-    return sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=60)
-
-
 WAKE_PREFIX = re.compile(r"^\s*((hey|ok|okay|hi)[\s,]+)?hermes\b[\s,.!?]*", re.I)
 
 
@@ -170,6 +123,25 @@ def sounds_finished(text):
     return last not in TRAILING
 
 
+HEX_API = Path.home() / ".local/share/hex/local-api.json"
+_hex_seen = (0.0, False)
+
+
+def hex_service_up():
+    """Whether the hex service is running (its pid from local-api.json is alive); rechecked every 5 s."""
+    global _hex_seen
+    now = time.monotonic()
+    if now - _hex_seen[0] < 5:
+        return _hex_seen[1]
+    try:
+        os.kill(int(json.loads(HEX_API.read_text())["pid"]), 0)
+        up = True
+    except (OSError, ValueError, KeyError, TypeError):
+        up = False
+    _hex_seen = (now, up)
+    return up
+
+
 class Transcriber:
     """Runs `hex transcribe` on a snapshot of the utterance, one job at a time."""
 
@@ -179,10 +151,12 @@ class Transcriber:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.busy = threading.Lock()
         self.n = 0
+        self.through_wake = False
 
-    def run(self, samples, retries=0):
+    def run(self, samples, retries=0, raw=False, name=None, timeout=20):
+        """The transcript, with the wake phrase stripped unless raw. None when hex couldn't answer."""
         self.n += 1
-        path = self.dir / f"utt-{self.n % 4}.wav"
+        path = self.dir / (name or f"utt-{self.n % 4}.wav")
         pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
         with wave.open(str(path), "wb") as w:
             w.setnchannels(1)
@@ -192,24 +166,41 @@ class Transcriber:
         cmd = ["hex", "transcribe", str(path), "--json"]
         if self.model:
             cmd += ["--model", self.model]
-        text = ""
+        text = None
         for attempt in range(retries + 1):
             try:
-                out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
                 reply = json.loads(out.stdout) if out.stdout.strip() else {}
-            except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
-                emit("error", message=f"hex transcribe failed: {e}")
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+                if not raw:
+                    emit("error", message=f"hex transcribe failed: {e}")
                 break
             if reply.get("status") == "transcript":
                 text = reply.get("text", "")
                 break
             if reply.get("code") == "no-speech":  # nothing said yet, not a failure
+                text = ""
                 break
             if reply.get("code") != "busy" or attempt == retries:
-                emit("error", message=reply.get("message") or out.stderr.strip() or "hex transcribe failed")
+                if not raw:
+                    emit("error", message=reply.get("message") or out.stderr.strip() or "hex transcribe failed")
                 break
-            time.sleep(0.15)
-        return WAKE_PREFIX.sub("", text).strip()
+            time.sleep(0.15 if retries > 2 else 0.03)
+        if raw:
+            return text
+        text = text or ""
+        # On the wake turn the clip starts before the wake phrase ("Hey Hermes, what time is it?").
+        return strip_wake(text) if self.through_wake else WAKE_PREFIX.sub("", text).strip()
+
+    def wake_check(self, samples):
+        """For the wake detector: the raw transcript; "" when hex is busy; None when its service is down (the
+        keyword spotter then decides alone).
+        Never without the hex service: `hex transcribe` would then load the model itself, every call."""
+        if not hex_service_up():
+            return None
+        # Busy means hex is taking a dictation: whatever is being said there isn't meant for us.
+        text = self.run(samples, retries=1, raw=True, name="wake.wav", timeout=3)
+        return "" if text is None else text
 
     def final(self, samples):
         # Wait out any in-flight partial: hex serves one transcription at a time.
@@ -245,10 +236,10 @@ class Engine:
 
     def __init__(self, args):
         self.args = args
-        self.kws = make_kws(args.phrases, args.boost, args.threshold)
-        self.kws_stream = self.kws.create_stream()
-        self.vad = make_vad()
+        self.vad = make_vad(min_silence=0.1)  # turn-end timing counts from here, so report silence quickly
         self.tx = Transcriber(args.model)
+        # Without confirmation the keyword spotter decides alone, as before (and misses ~half of varied voices).
+        self.wake_det = WakeDetector(self.tx.wake_check if args.confirm else (lambda _s: None), self.vad)
         self.chat, self.brain_label = self.make_brain(args)
         self.approving = False  # Hermes asked for permission; the next utterance answers it
         self.cmds = queue.Queue()
@@ -283,13 +274,18 @@ class Engine:
         self.mode = mode
         emit("state", state=mode, **extra)
 
-    def wake(self, keyword):
+    def wake(self, keyword, heard=None):
+        """heard: the detector's Wake, whose audio (the wake phrase and whatever followed it) starts the turn."""
         emit("wake", keyword=keyword)
         self.approving = False
         if self.chat:
             self.chat.reset()
         self.reset_listen()
         self.vad.reset()
+        self.tx.through_wake = True
+        if heard is not None and len(heard.audio):
+            self.utt = [heard.audio]
+            self.heard_speech = True
         self.set_mode("listening")
 
     def end_conversation(self):
@@ -298,7 +294,7 @@ class Engine:
             self.chat.stop()
             self.chat.reset()
         emit("end")
-        self.kws_stream = self.kws.create_stream()
+        self.wake_det.reset()
         self.set_mode("idle")
 
     def finish(self, cancelled=False, text=None):
@@ -314,7 +310,7 @@ class Engine:
         elif self.chat and self.chat.history:
             self.end_conversation()  # a follow-up that turned out to be nothing
         else:
-            self.kws_stream = self.kws.create_stream()
+            self.wake_det.reset()
             self.set_mode("idle")
 
     def ask(self, text):
@@ -380,6 +376,7 @@ class Engine:
         elif verb == "ask" and arg and self.mode in ("idle", "followup"):
             if self.mode == "idle":
                 self.wake("typed")
+                self.tx.through_wake = False
             else:
                 emit("listen")
             emit("final", text=arg, cancelled=False)
@@ -403,14 +400,9 @@ class Engine:
             self.command(self.cmds.get())
 
         if self.mode == "idle":
-            self.kws_stream.accept_waveform(SR, block)
-            while self.kws.is_ready(self.kws_stream):
-                self.kws.decode_stream(self.kws_stream)
-                kw = self.kws.get_result(self.kws_stream)
-                if kw:
-                    self.kws.reset_stream(self.kws_stream)
-                    self.wake(kw)
-                    break
+            heard = self.wake_det.feed(block)
+            if heard:
+                self.wake(heard.keyword, heard)
             return
 
         if self.mode == "followup":
@@ -423,6 +415,7 @@ class Engine:
             if speaking:
                 emit("listen")
                 self.reset_listen()
+                self.tx.through_wake = False
                 self.utt = list(self.preroll)
                 self.heard_speech = True
                 self.set_mode("listening")
@@ -491,7 +484,7 @@ class Engine:
 
         with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=BLOCK,
                             device=self.args.device, callback=cb):
-            emit("ready", phrases=self.args.phrases, model=self.brain_label)
+            emit("ready", phrases=["hey hermes", "ok hermes", "hermes"], model=self.brain_label)
             self.set_mode("idle")
             while True:
                 self.feed(q.get())
@@ -504,7 +497,7 @@ class Engine:
         if rate != SR:
             x = np.interp(np.arange(0, len(x), rate / SR), np.arange(len(x)), x).astype(np.float32)
         x = np.concatenate([np.zeros(SR // 2, np.float32), x, np.zeros(SR * 4, np.float32)])
-        emit("ready", phrases=self.args.phrases, model=self.brain_label)
+        emit("ready", phrases=["hey hermes", "ok hermes", "hermes"], model=self.brain_label)
         self.set_mode("idle")
         for i in range(0, len(x), BLOCK):
             self.feed(x[i:i + BLOCK])
@@ -515,14 +508,12 @@ class Engine:
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phrase", dest="phrases", action="append",
-                    help="wake phrase (repeatable); default: hey hermes / ok hermes / hermes")
-    ap.add_argument("--boost", type=float, default=2.0, help="keyword boost (higher = easier)")
-    ap.add_argument("--threshold", type=float, default=0.2, help="trigger threshold (higher = stricter)")
+    ap.add_argument("--no-confirm", dest="confirm", action="store_false",
+                    help="wake on the keyword spotter alone (old behaviour) instead of confirming candidates with hex")
     ap.add_argument("--device", default=None, help="input device name or index")
     ap.add_argument("--model", default=None, help="hex model id (default: hex's selected model)")
-    ap.add_argument("--end-silence", type=float, default=1.2)
-    ap.add_argument("--early-silence", type=float, default=0.45,
+    ap.add_argument("--end-silence", type=float, default=1.3)
+    ap.add_argument("--early-silence", type=float, default=0.2,
                     help="end the turn after this much silence when the transcript reads as a finished sentence; 0 disables")
     ap.add_argument("--no-speech-timeout", type=float, default=5.0)
     ap.add_argument("--max-seconds", type=float, default=30.0)
@@ -531,7 +522,7 @@ def parse_args(argv=None):
     ap.add_argument("--brain", choices=["auto", "hermes", "opencode"], default="auto",
                     help="hermes: the Hermes Agent API (tools, memory) from ~/.config/hermes-wake/hermes.env; "
                          "opencode: plain chat with --chat-model; auto: hermes when configured")
-    ap.add_argument("--chat-model", default="glm-5.3-flash",
+    ap.add_argument("--chat-model", default="gpt-5.6-luna",
                     help="OpenCode Go model for --brain opencode and the fast lane (free option: subq-savant-1.4-free)")
     ap.add_argument("--fast-model", default="claude-haiku-5-5",
                     help="OpenCode Go model for the fast lane (fastest and steadiest tool calls in our tests)")
@@ -544,7 +535,6 @@ def parse_args(argv=None):
     ap.add_argument("--file", help="feed a WAV instead of the mic (testing)")
     ap.add_argument("--realtime", action="store_true", help="with --file, pace at real time")
     args = ap.parse_args(argv)
-    args.phrases = args.phrases or DEFAULT_PHRASES
     if args.device and args.device.isdigit():
         args.device = int(args.device)
     if args.file:
