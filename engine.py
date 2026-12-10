@@ -260,8 +260,8 @@ class Engine:
         self.followup_left = 0.0
 
     def load_voice_id(self, args):
-        """The speaker check for --speaker me, or None (= everyone) with one speakable error if it can't load.
-        A gate on waking, barge-in and follow-ups only; it never authorizes anything. Called from the feed thread."""
+        """The speaker check for --speaker me, or None (= everyone) with one error event (logged by the overlay, not shown) if it can't load.
+        A gate on waking, barge-in and follow-ups only; it never authorizes anything. Called from __init__."""
         if args.speaker != "me":
             return None
         try:
@@ -275,15 +275,17 @@ class Engine:
         emit("error", message=f"{why}, so anyone can wake me. Run tests/enroll.py to enrol your voice.")
         return None
 
-    def voice_ok(self, audio, where):
+    def voice_ok(self, audio, where, tail=True):
         """Whether the enrolled voice said it. Always True without a voiceprint (--speaker any, or none enrolled)
-        or when the check can't tell or fails: the user is never locked out."""
+        or when the check can't tell or fails: the user is never locked out. Wake and barge-in audio runs from the
+        start of the stretch of speech, so its tail is scored too (a reply or a TV may fill the head); a follow-up
+        is judged on its first seconds. Each score is computed once, on capped audio."""
         if self.voice_id is None:
             return True
         try:
-            if self.voice_id.accepts(audio):
+            ok, score = self.voice_id.check(audio, tail)
+            if ok:
                 return True
-            score = self.voice_id.score(audio)
         except Exception as e:
             print(f"speaker check failed, accepting: {e!r}", file=sys.stderr, flush=True)
             return True
@@ -357,10 +359,11 @@ class Engine:
 
     def finish(self, cancelled=False, text=None):
         audio = np.concatenate(self.utt) if self.utt else np.zeros(0, np.float32)
-        if not cancelled and self.heard_speech and not self.tx.through_wake and not self.voice_ok(audio, "followup"):
-            # Someone else: clear their words from the screen and mirror, and spend the time they took from the
-            # window, so chatter can't keep the mic open for ever.
-            emit("partial", text="")
+        if (not cancelled and self.heard_speech and not self.tx.through_wake
+                and not self.voice_ok(audio, "followup", tail=False)):
+            # Someone else: retire their live card (a cancelled, empty final) and clear their words from the mirror,
+            # and spend the time they took from the window, so chatter can't keep the mic open for ever.
+            emit("final", text="", cancelled=True)
             self.followup_left -= self.elapsed
             if self.followup_left <= 0:
                 self.end_conversation()

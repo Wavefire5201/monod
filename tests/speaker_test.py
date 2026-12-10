@@ -71,6 +71,8 @@ with tempfile.TemporaryDirectory() as d:
         "wrong dim": lambda f: np.savez(f, embedding=np.ones(10, np.float32), model=speaker.DEFAULT_MODEL),
         "missing key": lambda f: np.savez(f, model=speaker.DEFAULT_MODEL),
         "NaN embedding": lambda f: np.savez(f, embedding=np.full(sc.ex.dim, np.nan, np.float32), model=speaker.DEFAULT_MODEL),
+        "all-zero embedding": lambda f: np.savez(f, embedding=np.zeros(sc.ex.dim, np.float32), model=speaker.DEFAULT_MODEL),
+        "non-unit embedding": lambda f: np.savez(f, embedding=np.full(sc.ex.dim, 3.0, np.float32), model=speaker.DEFAULT_MODEL),
         "corrupt": lambda f: open(f, "wb").write(b"not an npz"),
         "truncated": lambda f: open(f, "wb").write((tmp / "vp.npz").read_bytes()[:100]),
     }.items():
@@ -97,6 +99,35 @@ with tempfile.TemporaryDirectory() as d:
         check("enrol NaN refused", True)
     check("NaN score can't tell", nan.score(a[5]) is None and nan.accepts(a[5]))
     check("atomic: no temp left", [p.name for p in tmp.iterdir()] == ["vp.npz"])
+    # check(): scored audio is capped (head 3.5 s, tail 2.5 s), each window once, either window passes
+    seen = []
+    real_embed = sc.embed
+    sc.embed = lambda x: (seen.append(len(x)), real_embed(x))[1]
+    h, t = int(speaker.HEAD_S * 16000), int(speaker.TAIL_S * 16000)
+    long = np.tile(np.concatenate(a[:3]), 3)[:30 * 16000]
+    long = np.concatenate([long, long])[:30 * 16000]
+    ok, s = sc.check(long)
+    check("check: 30 s wake audio embeds at most head+tail, one embed per window",
+          len(seen) <= 2 and sum(seen) <= h + t and max(seen) <= h, seen)
+    seen.clear()
+    sc.check(long, tail=False)
+    check("check: follow-up audio embeds only the head", seen == [h], seen)
+    seen.clear()
+    sc.check(long[:2 * 16000])
+    check("check: short audio is one embed", seen == [2 * 16000], seen)
+    sc.embed = real_embed
+    thr = sc.threshold
+    mix = np.concatenate([b[0], b[1], a[5]])  # another voice first, the user's phrase last
+    mix = mix[-(h + 3 * 16000):] if len(mix) > h + 3 * 16000 else mix
+    head_s, tail_s = sc.score(mix[:h]), sc.score(mix[-t:])
+    sc.threshold = (head_s + tail_s) / 2
+    check("check: passes if either window passes", sc.check(mix)[0] == (max(head_s, tail_s) >= sc.threshold) and sc.check(mix)[0],
+          f"{head_s} {tail_s}")
+    sc.threshold = 2.0
+    ok, best = sc.check(mix)
+    check("check: rejects when neither passes, reports the better score", not ok and abs(best - max(head_s, tail_s)) < 1e-5)
+    sc.threshold = thr
+    check("check: no voiceprint audio shorter than 0.5 s can't tell -> ok", sc.check(short) == (True, None))
     sc.score(a[5])  # warm-up
     ts = []
     for _ in range(5):
@@ -127,6 +158,12 @@ class Stub:
 
     def score(self, audio):
         return 0.123456
+
+    def check(self, audio, tail=True):
+        self.calls += 1
+        if self.boom:
+            raise RuntimeError("model fell over")
+        return self.ok, 0.123456
 
 
 class Chat:
@@ -202,9 +239,10 @@ for ok in (False, True):
     if ok:
         check(f"{tag}: follow-up is asked", eng.chat.asked == ["what time is it"] and "rejected" not in kinds)
     else:
-        check(f"{tag}: follow-up not asked, back to followup with the window left, no final",
+        check(f"{tag}: follow-up not asked, back to followup with the window left, live card retired by an empty cancelled final",
               not eng.chat.asked and eng.mode == "followup" and abs(eng.followup_left - 4.0) < 0.01
-              and "final" not in kinds and [d["where"] for k, d in ev if k == "rejected"] == ["followup"], ev)
+              and [d for k, d in ev if k == "final"] == [{"text": "", "cancelled": True}]
+              and [d["where"] for k, d in ev if k == "rejected"] == ["followup"], ev)
 
     eng, ev = make("--speaker", "any", ok=ok)  # a wake turn's own follow-through isn't re-checked
     eng.mode, eng.tx.through_wake, eng.heard_speech, eng.utt = "listening", True, True, [clip]
@@ -221,8 +259,8 @@ eng.finish(text="what time is it")
 kinds = [k for k, _ in ev]
 check("window spent: rejected follow-up with 0.3 s left ends the conversation",
       eng.mode == "idle" and not eng.chat.asked and "end" in kinds, f"{eng.mode} {kinds}")
-parts = [d["text"] for k, d in ev if k == "partial"]
-check("rejected follow-up's partial is cleared, no final", parts == ["some other voice", ""] and "final" not in kinds, parts)
+finals = [d for k, d in ev if k == "final"]
+check("rejected follow-up ends with an empty cancelled final, no 'You' card", finals == [{"text": "", "cancelled": True}], finals)
 eng, ev = make("--speaker", "any", ok=False)
 eng.followup_left, left = 5.0, []
 for _ in range(5):

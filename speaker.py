@@ -7,13 +7,18 @@ Model choice, tests/speaker_eval.py 2026-12-10: enrolled on 61 even-numbered hex
 user scores' 2% quantile, rounded down. Rejects odd/upos, accepts of other voices, median ms per embedding:
 
   campplus   thr 0.41  rejects 0.0% / 5.0%  accepts 0.2%  16 ms
-  wespeaker  thr 0.44  rejects 0.0% / 0.0%  accepts 0.5%  19 ms   <- chosen
+  wespeaker  thr 0.44  rejects 0.0% / 0.0%  accepts 0.5%  17 ms   <- chosen
   titanet    thr 0.35  rejects 0.0% / 5.0%  accepts 0.3%  14 ms
 
-All three meet user rejects <= 2% and impostor accepts <= 1%. campplus has the fewest accepts, but the gap is 1-3
-clips of 594 while its one upos reject is 1 of 20; wespeaker rejects none of the user's wake clips, and the
-spec favours the user. Mono's own Phonon voice scored 0 accepts in every model (6 clips only). The first call after
-loading costs 21-29 ms; it is a 1.5-2 s clip, so a 10 s dictation costs more (the engine passes wake audio only).
+The pooled user reject rate is <= 2% by construction and all three keep impostor accepts <= 1%, but only wespeaker
+rejects none of the 20 wake clips (the others reject 1). campplus has the fewest accepts, a gap of 1-3 clips of 594,
+and the spec favours the user. All 32 Phonon clips (6 of them mono's own voice, Hadley) were rejected in every model.
+The first call after loading costs ~21 ms. Embedding costs ~10 ms per second of audio (3 s 30 ms, 10 s 96 ms, 30 s
+305 ms), so check() scores at most HEAD_S + TAIL_S = 6 s (~60 ms) however long the audio is.
+
+Overlapped speech defeats the check: a wake phrase spoken over mono's own reply (reply -20 to 0 dB relative to the
+user) is rejected for 100% of the 20 clips whether the full window, the tail or either is scored (the one exception: the
+32-clip reply mix at -20 dB, tail 85-90% for campplus/titanet); tail lengths of 1-2.5 s did not help at -6 dB (80-100% rejected). See speaker_eval's barge-in lines.
 """
 import os
 from pathlib import Path
@@ -24,6 +29,8 @@ import sherpa_onnx
 ROOT = Path(__file__).resolve().parent
 SR = 16000
 MIN_SAMPLES = SR // 2  # under 0.5 s there is too little to embed: "can't tell"
+HEAD_S = 3.5  # s scored from the start of the audio (the wake phrase, or a follow-up's first words)
+TAIL_S = 2.5  # s scored from its end: where the wake phrase just was, when the stretch began with something else
 MODELS = {
     "campplus": "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
     "wespeaker": "wespeaker_en_voxceleb_CAM++.onnx",
@@ -52,8 +59,9 @@ class SpeakerCheck:
                 raise VoiceprintMismatch(f"{self.path} is unreadable: {e}") from e
             if saved != model:
                 raise VoiceprintMismatch(f"{self.path} was made with {saved}, not {model}")
-            if emb.ndim != 1 or len(emb) != self.ex.dim or not np.isfinite(emb).all():
-                raise VoiceprintMismatch(f"{self.path} holds a bad embedding (shape {emb.shape}, expected {self.ex.dim})")
+            if (emb.ndim != 1 or len(emb) != self.ex.dim or not np.isfinite(emb).all()
+                    or abs(float(np.linalg.norm(emb)) - 1) >= 1e-2):
+                raise VoiceprintMismatch(f"{self.path} holds a bad embedding (shape {emb.shape}, expected {self.ex.dim}, unit norm)")
             self.print = emb
 
     @property
@@ -83,6 +91,22 @@ class SpeakerCheck:
     def accepts(self, samples):
         s = self.score(samples)
         return s is None or s >= self.threshold
+
+    def check(self, samples, tail=True):
+        """(ok, best score or None). Scores the first HEAD_S seconds and, for audio longer than that when `tail`, the
+        last TAIL_S too; passes if either does (favours the user: the head may be a reply or a TV, the tail the user).
+        Can't-tell counts as ok. Embeds at most HEAD_S + TAIL_S = 6 s (~60 ms) however long the audio is."""
+        h, t = int(HEAD_S * SR), int(TAIL_S * SR)
+        wins = [samples[:h]] + ([samples[-t:]] if tail and len(samples) > h else [])
+        best = None
+        for w in wins:
+            s = self.score(w)
+            if s is None:
+                return True, None
+            best = s if best is None else max(best, s)
+            if s >= self.threshold:
+                return True, s
+        return False, best
 
     def enroll(self, clips):
         """Voiceprint = renormalised mean of the clips' embeddings; saved 0600 atomically. Returns the clips used."""
