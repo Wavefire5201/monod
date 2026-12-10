@@ -1,12 +1,14 @@
 """Always-on wake word listener and voice chat loop. Emits JSON lines on stdout for the overlay.
 
 Events: ready, wake {keyword}, listen (a follow-up turn started without the wake word),
-state {idle|listening|finishing|thinking|replying|followup, window?}, level {rms},
+state {idle|listening|finishing|thinking|replying|followup_pending|followup, window?}, level {rms},
 partial {text}, final {text, cancelled}, reply {text} (streamed, full text so far),
 reply_end {text}, reply_error {message}, tool {label, detail} (Hermes started a tool),
 approval {text} (Hermes asks permission; the next utterance answers yes or no), end (conversation over), error {message},
 announce {text} (mono said something unprompted while idle), display {kind, ref} (mono wants something shown),
 rejected {where: wake|barge_in|followup, score} (the speaker check turned a voice away; --speaker me).
+followup_pending: the reply is complete but still being spoken; the follow-up ring shows full and holds until
+state followup (with window) starts it draining. ready {phrases, model} carries the brain label ("mono", "hermes", ...).
 Stdin commands: "trigger" (fake a wake), "cancel", "ask <text>" (type instead of speak).
 """
 
@@ -465,6 +467,7 @@ class Engine:
                 self.say(self.reply_text, final=True)
                 self.after_speech = (0, 10.0)
                 self.set_mode("replying")
+                emit("state", state="followup_pending")
             else:
                 self.start_followup(0, window=10.0)
             return
@@ -520,6 +523,7 @@ class Engine:
         elif verb == "_followup" and self.mode in ("thinking", "replying"):
             if self.speaker and self.speaker.speaking:
                 self.after_speech = (int(arg or 0), None)  # opened by "_spoken"
+                emit("state", state="followup_pending")
             else:
                 self.start_followup(int(arg or 0))
         elif verb == "_spoken" and self.after_speech and self.mode in ("thinking", "replying"):
@@ -541,6 +545,7 @@ class Engine:
                 self.reply_text = arg
                 self.say(arg, final=True)
                 self.after_speech = (0, 15.0)
+                emit("state", state="followup_pending")
             else:
                 self.start_followup(0, window=15.0)
 

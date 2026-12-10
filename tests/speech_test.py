@@ -144,6 +144,15 @@ opened = next((t for t, k, d in ev if k == "state" and d.get("state") == "follow
 check("follow-up opens after the last word", opened is not None and opened >= last_audio - 0.05,
       f"opened {opened and opened - last_audio:+.2f} s vs last audio")
 
+states = [(k, d.get("state")) for _, k, d in ev if k in ("reply_end", "state")]
+names = [x[1] or x[0] for x in states]
+check("ring is held while speaking, then counts down",
+      "reply_end" in names and "followup_pending" in names and names.count("followup") == 1
+      and names.index("reply_end") < names.index("followup_pending") < names.index("followup"), names)
+pend = next((t for t, k, d in ev if k == "state" and d.get("state") == "followup_pending"), None)
+check("held ring appears before the voice ends", pend is not None and opened is not None and pend < opened - 0.5,
+      f"pending {pend and opened and opened - pend:.2f} s before followup")
+
 # Its own words through the mic (no echo cancellation) must not count as "Hey Mono".
 mount = load("neg_chat")
 eng, ev = run("Sure. " + "That's a fun question to think about. " * 4, audio=mount, seconds=10)
