@@ -463,7 +463,8 @@ impl Run<'_> {
             empty = AppIndex::default();
             &empty
         };
-        let Some(call) = fastpath::parse_with(text, index, || (ctx.tool_ctx.clock)()) else {
+        let style = ctx.tool_ctx.config.profile.clock;
+        let Some(call) = fastpath::parse_with(text, index, style, || (ctx.tool_ctx.clock)()) else {
             return Ok(None);
         };
         let (reply, ran) = match call {

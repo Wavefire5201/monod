@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-use mono::config::{Config, Paths};
+use mono::config::{Clock, Config, Paths};
 use mono::fastpath::{FastCall, parse_with};
 use mono::tools::{AppIndex, Apps, FakeRunner, Registry, ToolCtx, ToolError};
 use serde::Deserialize;
@@ -54,8 +54,29 @@ fn clock() -> jiff::Zoned {
     "2026-12-10T15:04:00[UTC]".parse().unwrap()
 }
 
+/// The data file's answers are in 12-hour time.
 fn run(text: &str, index: &AppIndex) -> Option<FastCall> {
-    parse_with(text, index, clock)
+    parse_with(text, index, Clock::H12, clock)
+}
+
+#[test]
+fn time_answer_follows_the_clock() {
+    let index = AppIndex::default();
+    let at = |hm: &str, c: Clock| {
+        let now: jiff::Zoned = format!("2026-12-10T{hm}:00-06:00[America/Chicago]")
+            .parse()
+            .unwrap();
+        match parse_with("what time is it", &index, c, || now) {
+            Some(FastCall::Answer(a)) => a,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(at("15:15", Clock::H12), "It's 3:15 PM.");
+    assert_eq!(at("15:15", Clock::H24), "It's 15:15.");
+    assert_eq!(at("09:05", Clock::H12), "It's 9:05 AM.");
+    assert_eq!(at("09:05", Clock::H24), "It's 9:05.");
+    assert_eq!(at("00:30", Clock::H12), "It's 12:30 AM.");
+    assert_eq!(at("00:30", Clock::H24), "It's 0:30.");
 }
 
 #[test]

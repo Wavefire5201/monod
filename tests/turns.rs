@@ -626,10 +626,12 @@ async fn fast_time_has_no_tool_event() {
     let msgs = c.turn().await;
     assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::Tool { .. })));
     let text = done_text(&msgs);
-    assert!(
-        text.starts_with("It's ") && (text.ends_with(" AM.") || text.ends_with(" PM.")),
-        "{text}"
-    );
+    // No [profile] in the test config: the default 24-hour clock.
+    let hm = text.strip_prefix("It's ").and_then(|t| t.strip_suffix('.'));
+    let ok = hm
+        .and_then(|t| t.split_once(':'))
+        .is_some_and(|(h, m)| h.parse::<u8>().is_ok_and(|h| h < 24) && m.len() == 2);
+    assert!(ok, "{text}");
     assert!(fake.requests().is_empty());
 }
 

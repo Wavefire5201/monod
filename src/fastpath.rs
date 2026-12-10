@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use crate::config::Clock;
 use crate::tools::AppIndex;
 
 /// What a fast-path match asks for.
@@ -46,17 +47,18 @@ const LABEL_WORDS: usize = 3;
 /// Timer ceiling, the tool's own.
 const MAX_SECONDS: u32 = 86_400;
 
-/// Parses `text`; `None` means the agent loop handles it.
+/// Parses `text`; `None` means the agent loop handles it. Times are spoken in 24-hour style.
 #[must_use]
 pub fn parse(text: &str, apps: &AppIndex) -> Option<FastCall> {
-    parse_with(text, apps, jiff::Zoned::now)
+    parse_with(text, apps, Clock::default(), jiff::Zoned::now)
 }
 
-/// Like [`parse`], with the clock used for time questions.
+/// Like [`parse`], with the clock style and the clock used for time questions.
 #[must_use]
 pub fn parse_with(
     text: &str,
     apps: &AppIndex,
+    style: Clock,
     now: impl FnOnce() -> jiff::Zoned,
 ) -> Option<FastCall> {
     let norm = normalise(text);
@@ -76,7 +78,7 @@ pub fn parse_with(
         return Some(c);
     }
     if is_time(Cur(words)) {
-        return Some(FastCall::Answer(spoken_time(&now())));
+        return Some(FastCall::Answer(spoken_time(&now(), style)));
     }
     if let Some(c) = timer(Cur(words)) {
         return Some(c);
@@ -377,8 +379,13 @@ fn is_time(core: Cur) -> bool {
     })
 }
 
-fn spoken_time(now: &jiff::Zoned) -> String {
-    format!("It's {}.", now.strftime("%-I:%M %p"))
+fn spoken_time(now: &jiff::Zoned, style: Clock) -> String {
+    let fmt = match style {
+        Clock::H12 => "%-I:%M %p",
+        // No leading zero: "9:05", not "09:05".
+        Clock::H24 => "%-H:%M",
+    };
+    format!("It's {}.", now.strftime(fmt))
 }
 
 /// Seconds in a spoken duration: "10 minutes", "an hour and a half", "2 hours 30 minutes".
