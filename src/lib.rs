@@ -9,6 +9,7 @@ pub mod conversation;
 pub mod fastpath;
 pub mod handler;
 pub mod llm;
+pub mod net;
 pub mod prompt;
 pub mod protocol;
 pub mod safety;

@@ -1,0 +1,713 @@
+//! Outbound HTTP for tools: public addresses only, pinned DNS, capped bodies.
+//!
+//! Every web guard (`web_fetch`, the display download, `play_video`, the agent browser) uses
+//! [`check_url`]'s rule: each hop's host resolves through [`NetPolicy::resolve`], and any
+//! non-public answer is refused unless the policy exempts it (Review Focus 2).
+
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, LOCATION};
+use url::{Host, Url};
+
+use crate::tools::{NetPolicy, ToolCtx, ToolError};
+
+/// Refusal for a private, local or otherwise non-public address (ruling #20).
+pub const PRIVATE: &str = "I can't open local or private addresses.";
+/// Refusal for a compressed or otherwise encoded body (ruling #18).
+pub const ENCODED: &str = "I can't read that page.";
+/// Redirects followed before giving up.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// A fetched body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// Where the redirects ended.
+    pub final_url: Url,
+    /// The `Content-Type` header, or empty.
+    pub content_type: String,
+    /// The body, at most the cap.
+    pub body: Vec<u8>,
+}
+
+/// Whether `ip` is a public unicast address. False for loopback, private, link-local, CGNAT,
+/// ULA, unspecified, broadcast, documentation, multicast, reserved and `0.0.0.0/8`, and for
+/// IPv4-mapped, NAT64 and 6to4 forms of those.
+#[must_use]
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4_public(v4),
+        IpAddr::V6(v6) => v6_public(v6),
+    }
+}
+
+fn v4_public(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let local = a == 0
+        || a == 10
+        || a == 127
+        || a >= 224 // multicast, reserved, broadcast
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113);
+    !local
+}
+
+fn v6_public(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return v4_public(v4);
+    }
+    let s = ip.segments();
+    let embedded =
+        |hi: u16, lo: u16| v4_public(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return embedded(s[6], s[7]);
+    }
+    if s[0] == 0x2002 {
+        return embedded(s[1], s[2]);
+    }
+    let local = s[..6] == [0; 6] // ::, ::1 and IPv4-compatible
+        || ip.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00 // ULA
+        || (s[0] & 0xffc0) == 0xfe80 // link-local
+        || (s[0] & 0xffc0) == 0xfec0 // site-local
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+        || (s[0] == 0x3fff && s[1] < 0x1000) // documentation 3fff::/20
+        || s[..4] == [0x100, 0, 0, 0]; // discard
+    !local
+}
+
+/// Resolves `url`'s host through the policy and returns the one address to connect to.
+/// An exempt host (`allow_private`, or its `host:port` in `allow_hosts`) may be private.
+///
+/// # Errors
+/// `Refused(PRIVATE)` when any answer is non-public and not exempt; `Failed` when the name
+/// doesn't resolve; `BadArgs` without a host or port.
+pub async fn check_url(net: &NetPolicy, url: &Url) -> Result<SocketAddr, ToolError> {
+    let bad = || ToolError::BadArgs("not a web address".into());
+    let port = url.port_or_known_default().ok_or_else(bad)?;
+    let ips = match url.host().ok_or_else(bad)? {
+        Host::Ipv4(ip) => vec![IpAddr::V4(ip)],
+        Host::Ipv6(ip) => vec![IpAddr::V6(ip)],
+        Host::Domain(d) => (net.resolve)(d)
+            .await
+            .map_err(|e| ToolError::Failed(format!("resolving {d}: {e}")))?,
+    };
+    let first = *ips
+        .first()
+        .ok_or_else(|| ToolError::Failed("no address".into()))?;
+    let host_port = format!("{}:{port}", url.host_str().unwrap_or_default());
+    let exempt = net.allow_private
+        || net
+            .allow_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&host_port));
+    if !exempt && !ips.iter().copied().all(is_public) {
+        return Err(ToolError::Refused(PRIVATE.into()));
+    }
+    Ok(SocketAddr::new(first, port))
+}
+
+/// GETs `url`, following up to [`MAX_REDIRECTS`] checked redirects, and reads at most
+/// `max_bytes` of body within `timeout`.
+///
+/// # Errors
+/// `Refused(PRIVATE)` for a private address at any hop, `Refused(ENCODED)` for an encoded
+/// body, `Failed("too large")` past the cap, `Timeout`, and `Failed` for transport errors and
+/// non-success statuses.
+pub async fn get_capped(
+    ctx: &ToolCtx,
+    url: &Url,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Fetched, ToolError> {
+    let fetch = async {
+        let (final_url, mut resp) = open(ctx, url).await?;
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let mut body = Vec::new();
+        read_capped(&mut resp, max_bytes as u64, |c| {
+            body.extend_from_slice(c);
+            Ok(())
+        })
+        .await?;
+        Ok(Fetched {
+            final_url,
+            content_type,
+            body,
+        })
+    };
+    tokio::time::timeout(timeout, fetch)
+        .await
+        .unwrap_or(Err(ToolError::Timeout))
+}
+
+/// Like [`get_capped`], but streams the body to `path` through `path.part` and returns the
+/// byte count. The part file is removed on any error.
+///
+/// # Errors
+/// As [`get_capped`], plus `Failed` when the file can't be written.
+pub async fn download_to(
+    ctx: &ToolCtx,
+    url: &Url,
+    path: &Path,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<u64, ToolError> {
+    let part = part_path(path);
+    let fetch = async {
+        let (_, mut resp) = open(ctx, url).await?;
+        let mut file = std::fs::File::create(&part).map_err(io_failed)?;
+        let n = read_capped(&mut resp, max_bytes, |c| {
+            file.write_all(c).map_err(io_failed)
+        })
+        .await?;
+        file.flush().map_err(io_failed)?;
+        drop(file);
+        std::fs::rename(&part, path).map_err(io_failed)?;
+        Ok(n)
+    };
+    let r = tokio::time::timeout(timeout, fetch)
+        .await
+        .unwrap_or(Err(ToolError::Timeout));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r
+}
+
+fn part_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// `User-Agent` for every request; no personal contact (ruling #33).
+fn user_agent() -> String {
+    format!("mono/{} (local desktop assistant)", crate::VERSION)
+}
+
+/// Follows redirects by hand, checking and pinning every hop, up to a success response with
+/// an identity body.
+async fn open(ctx: &ToolCtx, start: &Url) -> Result<(Url, reqwest::Response), ToolError> {
+    let mut url = start.clone();
+    for hop in 0..=MAX_REDIRECTS {
+        let web = matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none();
+        if !web {
+            return Err(if hop == 0 {
+                ToolError::BadArgs("not a web address".into())
+            } else {
+                ToolError::Failed("redirect to a non-web address".into())
+            });
+        }
+        let addr = check_url(&ctx.net, &url).await?;
+        let resp = pinned_client(&url, addr)?
+            .get(url.clone())
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = resp.status();
+        if status.is_redirection()
+            && let Some(loc) = resp.headers().get(LOCATION)
+        {
+            let next = loc
+                .to_str()
+                .ok()
+                .and_then(|l| url.join(l).ok())
+                .ok_or_else(|| ToolError::Failed("bad redirect".into()))?;
+            url = next;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(ToolError::Failed(format!("http {status}")));
+        }
+        let identity = resp.headers().get(CONTENT_ENCODING).is_none_or(|v| {
+            v.to_str()
+                .is_ok_and(|e| e.trim().eq_ignore_ascii_case("identity"))
+        });
+        if !identity {
+            return Err(ToolError::Refused(ENCODED.into()));
+        }
+        return Ok((url, resp));
+    }
+    Err(ToolError::Failed("too many redirects".into()))
+}
+
+/// A one-hop client that connects only to `addr`: no proxy (ruling #19), no redirects, and no
+/// DNS of its own, so a second answer can't differ from the checked one.
+fn pinned_client(url: &Url, addr: SocketAddr) -> Result<reqwest::Client, ToolError> {
+    crate::llm::install_crypto();
+    let mut b = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(NoDns)
+        .connect_timeout(Duration::from_secs(5))
+        .user_agent(user_agent());
+    if let Some(Host::Domain(d)) = url.host() {
+        b = b.resolve(d, addr);
+    }
+    b.build().map_err(transport)
+}
+
+/// Refuses every lookup; only the pinned override answers.
+struct NoDns;
+
+impl reqwest::dns::Resolve for NoDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let msg = format!("{} is not pinned", name.as_str());
+        Box::pin(async move { Err(msg.into()) })
+    }
+}
+
+/// Reads the body chunk by chunk, stopping past `max` wire bytes.
+async fn read_capped(
+    resp: &mut reqwest::Response,
+    max: u64,
+    mut sink: impl FnMut(&[u8]) -> Result<(), ToolError>,
+) -> Result<u64, ToolError> {
+    let too_large = || ToolError::Failed("too large".into());
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Err(too_large());
+    }
+    let mut total = 0_u64;
+    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        total += chunk.len() as u64;
+        if total > max {
+            return Err(too_large());
+        }
+        sink(&chunk)?;
+    }
+    Ok(total)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn transport(e: reqwest::Error) -> ToolError {
+    ToolError::Failed(format!("http: {e}"))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn io_failed(e: std::io::Error) -> ToolError {
+    ToolError::Failed(format!("writing: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{FakeRunner, NetPolicy, ToolCtx, ToolError, test_ctx};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+    use url::Url;
+
+    const T: Duration = Duration::from_secs(5);
+
+    fn refused_private() -> ToolError {
+        ToolError::Refused("I can't open local or private addresses.".into())
+    }
+
+    #[test]
+    fn is_public_table() {
+        for s in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "255.255.255.255",
+            "224.0.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "::",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::1",
+        ] {
+            assert!(!is_public(s.parse().unwrap()), "{s}");
+        }
+        for s in ["93.184.215.14", "2606:4700::1", "1.1.1.1", "::ffff:1.1.1.1"] {
+            assert!(is_public(s.parse().unwrap()), "{s}");
+        }
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        /// Path and `Accept-Encoding` of every request seen.
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    fn note(f: &Fake, path: &str, h: &HeaderMap) {
+        let enc = h
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        f.seen.lock().unwrap().push((path.into(), enc));
+    }
+
+    async fn serve() -> (Arc<Fake>, Url) {
+        let fake = Arc::new(Fake::default());
+        let app = Router::new()
+            .route(
+                "/",
+                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+                    note(&f, "/", &h);
+                    ([(header::CONTENT_TYPE, "text/plain")], "hello")
+                }),
+            )
+            .route(
+                "/hop",
+                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+                    note(&f, "/hop", &h);
+                    (StatusCode::FOUND, [(header::LOCATION, "/")])
+                }),
+            )
+            .route(
+                "/private",
+                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+                    note(&f, "/private", &h);
+                    (StatusCode::FOUND, [(header::LOCATION, "http://10.0.0.1/")])
+                }),
+            )
+            .route(
+                "/loop",
+                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+                    note(&f, "/loop", &h);
+                    (StatusCode::FOUND, [(header::LOCATION, "/loop")])
+                }),
+            )
+            .route(
+                "/gzip",
+                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+                    note(&f, "/gzip", &h);
+                    // One chunk, then nothing: reading the whole body would hang.
+                    let body = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(vec![0x1f_u8, 0x8b, 8, 0])
+                    })
+                    .chain(futures_util::stream::pending());
+                    Response::builder()
+                        .header(header::CONTENT_ENCODING, "gzip")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/file",
+                get(|| async { ([(header::CONTENT_TYPE, "image/png")], vec![7_u8; 100_000]) }),
+            )
+            .route(
+                "/sized",
+                get(|| async { vec![0_u8; 3 << 20].into_response() }),
+            )
+            .route(
+                "/stream",
+                get(|| async {
+                    let chunks = futures_util::stream::iter(
+                        (0..48).map(|_| Ok::<_, std::io::Error>(vec![0_u8; 64 << 10])),
+                    );
+                    Body::from_stream(chunks).into_response()
+                }),
+            )
+            .with_state(fake.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (fake, url)
+    }
+
+    use futures_util::StreamExt as _;
+
+    fn ctx(net: NetPolicy) -> ToolCtx {
+        let mut c = test_ctx(Rc::new(FakeRunner::new()));
+        c.net = net;
+        c
+    }
+
+    /// Policy exempting the fake's `host:port`.
+    fn exempt(base: &Url) -> NetPolicy {
+        NetPolicy {
+            allow_hosts: vec![format!(
+                "{}:{}",
+                base.host_str().unwrap(),
+                base.port().unwrap()
+            )],
+            ..NetPolicy::default()
+        }
+    }
+
+    fn at(base: &Url, path: &str) -> Url {
+        base.join(path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn refuses_loopback_without_override() {
+        let (f, base) = serve().await;
+        let c = ctx(NetPolicy::default());
+        assert_eq!(
+            get_capped(&c, &base, 1000, T).await.unwrap_err(),
+            refused_private()
+        );
+        assert!(f.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exempt_host_fetches_with_identity_encoding() {
+        let (f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let got = get_capped(&c, &at(&base, "/hop"), 1000, T).await.unwrap();
+        assert_eq!(got.body, b"hello");
+        assert_eq!(got.content_type, "text/plain");
+        assert_eq!(got.final_url, at(&base, "/"));
+        let seen = f.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                ("/hop".into(), "identity".into()),
+                ("/".into(), "identity".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_private_fetches() {
+        let (_f, base) = serve().await;
+        let c = ctx(NetPolicy {
+            allow_private: true,
+            ..NetPolicy::default()
+        });
+        assert_eq!(get_capped(&c, &base, 1000, T).await.unwrap().body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn resolver_seam() {
+        let (f, base) = serve().await;
+        let port = base.port().unwrap();
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let ten = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        // A private answer is refused before anything connects.
+        let c = ctx(NetPolicy::fixed(&[("intranet.test", ten)]));
+        let u = Url::parse("http://intranet.test/").unwrap();
+        assert_eq!(
+            get_capped(&c, &u, 1000, T).await.unwrap_err(),
+            refused_private()
+        );
+        assert_eq!(check_url(&c.net, &u).await.unwrap_err(), refused_private());
+        // Unknown names fail; nothing falls back to real DNS.
+        let u = Url::parse("http://unknown.test/").unwrap();
+        assert!(matches!(
+            get_capped(&c, &u, 1000, T).await.unwrap_err(),
+            ToolError::Failed(_)
+        ));
+        // A name pinned to the fake's address, exempted by host:port, works.
+        let mut net = NetPolicy::fixed(&[("fake.test", lo)]);
+        net.allow_hosts = vec![format!("fake.test:{port}")];
+        let c = ctx(net);
+        let u = Url::parse(&format!("http://fake.test:{port}/")).unwrap();
+        let got = get_capped(&c, &u, 1000, T).await.unwrap();
+        assert_eq!(got.body, b"hello");
+        assert_eq!(got.final_url.host_str(), Some("fake.test"));
+        assert_eq!(f.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_refused() {
+        let (f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let start = Instant::now();
+        let e = get_capped(&c, &at(&base, "/private"), 1000, T)
+            .await
+            .unwrap_err();
+        assert_eq!(e, refused_private());
+        // Refused at once: a connect to 10.0.0.1 would hang or fail as a transport error.
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(f.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn too_many_redirects_fail() {
+        let (f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let e = get_capped(&c, &at(&base, "/loop"), 1000, T)
+            .await
+            .unwrap_err();
+        assert_eq!(e, ToolError::Failed("too many redirects".into()));
+        assert_eq!(f.seen.lock().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn gzip_refused() {
+        let (f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let e = get_capped(&c, &at(&base, "/gzip"), 1 << 20, T)
+            .await
+            .unwrap_err();
+        assert_eq!(e, ToolError::Refused("I can't read that page.".into()));
+        assert_eq!(
+            f.seen.lock().unwrap().clone(),
+            [("/gzip".into(), "identity".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn cap() {
+        // A raw server, so the test sees exactly when the client stops reading.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut req = [0_u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut req).await;
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let chunk = vec![b'x'; 64 << 10];
+                for i in 0..48 {
+                    // Past 2.5 MB, give the client time to hit the cap and hang up.
+                    if i == 40 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    if s.write_all(&chunk).await.is_err() {
+                        return false;
+                    }
+                    sent.fetch_add(chunk.len(), Ordering::SeqCst);
+                }
+                s.flush().await.is_ok()
+            })
+        };
+        let c = ctx(exempt(&base));
+        let e = get_capped(&c, &base, 2 << 20, T).await.unwrap_err();
+        assert_eq!(e, ToolError::Failed("too large".into()));
+        assert!(!server.await.unwrap(), "the whole 3 MB body was sent");
+        assert!(sent.load(Ordering::SeqCst) < 3 << 20);
+    }
+
+    #[tokio::test]
+    async fn cap_by_content_length() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let e = get_capped(&c, &at(&base, "/sized"), 2 << 20, T)
+            .await
+            .unwrap_err();
+        assert_eq!(e, ToolError::Failed("too large".into()));
+    }
+
+    #[tokio::test]
+    async fn timeout_is_timeout() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let e = get_capped(&c, &at(&base, "/gzip"), 1 << 20, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert_eq!(e, ToolError::Timeout);
+    }
+
+    /// Re-runs itself in a child with every proxy variable pointing at a recording listener:
+    /// reqwest reads proxy settings from the environment, and tests can't set it in-process.
+    #[tokio::test]
+    async fn proxy_ignored() {
+        if std::env::var_os("MONO_PROXY_CHILD").is_some() {
+            let (f, base) = serve().await;
+            let c = ctx(exempt(&base));
+            assert_eq!(get_capped(&c, &base, 1000, T).await.unwrap().body, b"hello");
+            assert_eq!(f.seen.lock().unwrap().len(), 1);
+            return;
+        }
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        {
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                while proxy.accept().await.is_ok() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["net::tests::proxy_ignored", "--exact", "--nocapture"])
+            .env("MONO_PROXY_CHILD", "1");
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            cmd.env(k, &proxy_url).env(k.to_lowercase(), &proxy_url);
+        }
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        let out = cmd.output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "child ran no test:\n{stdout}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a request went through the proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_streams() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.png");
+        let part = dir.path().join("x.png.part");
+        let n = download_to(&c, &at(&base, "/file"), &path, 1 << 20, T)
+            .await
+            .unwrap();
+        assert_eq!(n, 100_000);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7_u8; 100_000]);
+        assert!(!part.exists());
+
+        let big = dir.path().join("big.bin");
+        let e = download_to(&c, &at(&base, "/stream"), &big, 1 << 20, T)
+            .await
+            .unwrap_err();
+        assert_eq!(e, ToolError::Failed("too large".into()));
+        assert!(!big.exists());
+        assert!(!dir.path().join("big.bin.part").exists());
+
+        let e = download_to(&ctx(NetPolicy::default()), &base, &big, 1 << 20, T)
+            .await
+            .unwrap_err();
+        assert_eq!(e, refused_private());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
