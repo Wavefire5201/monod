@@ -3,7 +3,8 @@ streamed reply, then a spoken follow-up clip played into the follow-up window an
 window closing. Needs the hex service and network.
 Run: .venv/bin/python tests/chat_test.py [--brain hermes|opencode|mono] [--clip pos|neg_chat|...]
 Against Hermes the clip defaults to small talk, so the test never schedules or runs anything real.
-Mono may be played "pos": its reminder is a local timer, which the test cancels afterwards through monoctl."""
+Mono may be played "pos": its reminder is a local timer (a mono-timer-* systemd user unit), which the test stops
+afterwards without asking the model."""
 
 import io
 import json
@@ -65,8 +66,12 @@ with redirect_stdout(buf):
 
 if eng.chat:
     eng.chat.stop(wait=True)  # never leave a Hermes run going after the test
-if mono and clip_name.startswith("pos"):  # the clip may have set a timer: cancel it so it never announces
-    subprocess.run(["monoctl", "ask", "cancel the timer"], timeout=60, check=False)
+if mono and clip_name.startswith("pos"):  # the clip may have set a timer: stop it so it never announces
+    listed = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "mono-timer-*"],
+                            capture_output=True, text=True, timeout=10, check=False).stdout
+    for unit in [line.split()[0] for line in listed.splitlines() if line.strip()]:
+        subprocess.run(["systemctl", "--user", "stop", unit], timeout=10, check=False)
+        print(f"  stopped {unit}")
 events = [json.loads(l) for l in buf.getvalue().splitlines()]
 kinds = [e["type"] if e["type"] != "state" else "state:" + e["state"] for e in events if e["type"] not in ("level", "reply", "partial")]
 print(" → ".join(kinds))
