@@ -19,6 +19,10 @@ use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema}
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum normalised score to launch.
 const MIN_SCORE: f32 = 0.5;
+/// Shortest name (in characters) that may launch anything; ASR fragments are not names.
+const MIN_QUERY: usize = 3;
+/// Largest `.desktop` file read.
+const MAX_FILE: u64 = 256 * 1024;
 /// Names returned by `list`.
 const LIST_MAX: usize = 30;
 /// Longest app name echoed back from model output.
@@ -86,6 +90,22 @@ fn desktop_files(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<(String, 
     }
 }
 
+/// Text of a regular file, truncated to [`MAX_FILE`] bytes; `None` for anything else or on error.
+fn read_bounded(path: &Path) -> Option<String> {
+    use std::io::Read;
+    // Stat before open: opening a FIFO would block.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_FILE)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 impl AppIndex {
     /// Scans `dirs` in priority order (first id wins) and reads launch counts from `usage`.
     ///
@@ -101,10 +121,7 @@ impl AppIndex {
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                let Some(e) = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|t| desktop_entry::parse(&t))
-                else {
+                let Some(e) = read_bounded(&path).and_then(|t| desktop_entry::parse(&t)) else {
                     tracing::debug!("skipping {}", path.display());
                     continue;
                 };
@@ -132,8 +149,18 @@ impl AppIndex {
     }
 
     /// Best fuzzy match for `query` with a score in `0..=1`; ties go to the more used app, then name.
+    // Used by the fast path (a later task); only tests call it today.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn best(&self, query: &str) -> Option<(&App, f32)> {
+        self.ranked(query)
+            .into_iter()
+            .next()
+            .map(|(a, s, _)| (a, s))
+    }
+
+    /// Matches best first as `(app, score 0..=1, raw score)`.
+    fn ranked(&self, query: &str) -> Vec<(&App, f32, u32)> {
         let query = query.trim();
         let pat = Pattern::new(
             query,
@@ -147,32 +174,48 @@ impl AppIndex {
         // The best the query can do is match itself.
         let ceiling = score(query);
         if ceiling == 0 {
+            return Vec::new();
+        }
+        let mut hits: Vec<(&App, u32)> = self
+            .apps
+            .iter()
+            .filter_map(|app| {
+                let kw = app.keywords.join(" ");
+                let raw = [Some(app.name.as_str()), app.generic.as_deref(), Some(&kw)]
+                    .into_iter()
+                    .flatten()
+                    .map(&mut score)
+                    .max()
+                    .unwrap_or(0);
+                (raw > 0).then_some((app, raw))
+            })
+            .collect();
+        hits.sort_by(|(a, ra), (b, rb)| {
+            rb.cmp(ra)
+                .then_with(|| self.count(b).cmp(&self.count(a)))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        #[allow(clippy::cast_precision_loss)]
+        hits.into_iter()
+            .map(|(a, raw)| (a, (raw as f32 / ceiling as f32).min(1.0), raw))
+            .collect()
+    }
+
+    /// The app to launch for `query`: a confident, unambiguous match only.
+    ///
+    /// Needs at least [`MIN_QUERY`] characters, a score of [`MIN_SCORE`], and no tie for first
+    /// place unless the winner's name is exactly the query.
+    #[must_use]
+    pub fn launchable(&self, query: &str) -> Option<&App> {
+        let query = query.trim();
+        if query.chars().count() < MIN_QUERY {
             return None;
         }
-        let mut best: Option<(&App, u32)> = None;
-        for app in &self.apps {
-            let kw = app.keywords.join(" ");
-            let raw = [Some(app.name.as_str()), app.generic.as_deref(), Some(&kw)]
-                .into_iter()
-                .flatten()
-                .map(&mut score)
-                .max()
-                .unwrap_or(0);
-            if raw == 0 {
-                continue;
-            }
-            let better = best.is_none_or(|(b, bs)| {
-                raw.cmp(&bs)
-                    .then(self.count(app).cmp(&self.count(b)))
-                    .then_with(|| b.name.cmp(&app.name))
-                    .is_gt()
-            });
-            if better {
-                best = Some((app, raw));
-            }
-        }
-        #[allow(clippy::cast_precision_loss)]
-        best.map(|(a, raw)| (a, (raw as f32 / ceiling as f32).min(1.0)))
+        let ranked = self.ranked(query);
+        let &(app, score, raw) = ranked.first()?;
+        let tied = ranked.get(1).is_some_and(|&(_, _, r2)| r2 == raw);
+        let exact = app.name.eq_ignore_ascii_case(query);
+        (score >= MIN_SCORE && (exact || !tied)).then_some(app)
     }
 
     /// Up to `n` apps, most used first, then by name.
@@ -352,18 +395,17 @@ impl Apps {
             }
             Call::Launch(name) => {
                 let app = index
-                    .best(&name)
-                    .filter(|(_, s)| *s >= MIN_SCORE)
-                    .map(|(a, _)| a)
+                    .launchable(&name)
                     .ok_or_else(|| ToolError::NotFound(format!("an app called {name}")))?;
                 let argv: Vec<String> = if ctx.run.exists("uwsm") {
-                    ["uwsm", "app", "--"]
+                    // Service mode returns once the unit starts; scope (the default) blocks.
+                    ["uwsm", "app", "-t", "service", "--"]
                         .map(String::from)
                         .into_iter()
                         .chain([format!("{}.desktop", app.id)])
                         .collect()
                 } else {
-                    vec!["gtk-launch".into(), app.id.clone()]
+                    vec!["gtk-launch".into(), "--".into(), app.id.clone()]
                 };
                 let out = ctx.run.run(&argv, TIMEOUT).await?;
                 if out.status != 0 {
@@ -563,7 +605,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             f.calls(),
-            vec![argv(&["uwsm", "app", "--", "firefox.desktop"])]
+            vec![argv(&[
+                "uwsm",
+                "app",
+                "-t",
+                "service",
+                "--",
+                "firefox.desktop"
+            ])]
         );
         assert_eq!(o.template.as_deref(), Some("Opening Firefox."));
     }
@@ -576,7 +625,7 @@ mod tests {
             .call(json!({"action":"launch","name":"Firefox"}), &ctx(&f))
             .await
             .unwrap();
-        assert_eq!(f.calls(), vec![argv(&["gtk-launch", "firefox"])]);
+        assert_eq!(f.calls(), vec![argv(&["gtk-launch", "--", "firefox"])]);
     }
 
     #[tokio::test]
@@ -602,6 +651,74 @@ mod tests {
             "I couldn't find an app called pod bay doors."
         );
         assert!(f.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn vague_and_ambiguous_names_do_not_launch() {
+        let f = Rc::new(FakeRunner::new());
+        f.script("uwsm", ok());
+        for name in ["s", "fi", " s "] {
+            let e = tool()
+                .call(json!({"action":"launch","name":name}), &ctx(&f))
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::NotFound(_)), "{name}: {e:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["one", "two"] {
+            std::fs::write(
+                dir.path().join(format!("{n}.desktop")),
+                format!("[Desktop Entry]\nType=Application\nName=Foo {n}\n"),
+            )
+            .unwrap();
+        }
+        let t = Apps::new(vec![dir.path().to_path_buf()], None);
+        let e = t
+            .call(json!({"action":"launch","name":"foo"}), &ctx(&f))
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_string(), "I couldn't find an app called foo.");
+        assert!(f.calls().is_empty());
+        // An exact name still wins a tie, and clear queries launch.
+        t.call(json!({"action":"launch","name":"foo one"}), &ctx(&f))
+            .await
+            .unwrap();
+        tool()
+            .call(json!({"action":"launch","name":"web browser"}), &ctx(&f))
+            .await
+            .unwrap();
+        assert_eq!(f.calls().len(), 2);
+    }
+
+    #[test]
+    fn oversized_and_non_regular_files_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = format!(
+            "[Desktop Entry]\nType=Application\nName=Big\nComment={}\n",
+            "x".repeat(300_000)
+        );
+        std::fs::write(dir.path().join("big.desktop"), big).unwrap();
+        std::fs::write(
+            dir.path().join("ok.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Ok\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("d.desktop")).unwrap();
+        let fifo = dir.path().join("fifo.desktop");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let i = AppIndex::load(&[dir.path().to_path_buf()], None);
+        // The big file is cut at the cap but its head still parses; the FIFO never blocks.
+        assert_eq!(ids(&i), ["big", "ok"]);
+        let len = read_bounded(&dir.path().join("big.desktop")).unwrap().len();
+        assert_eq!(u64::try_from(len).unwrap(), MAX_FILE);
+        assert!(read_bounded(&fifo).is_none());
+        assert!(read_bounded(dir.path()).is_none());
     }
 
     #[tokio::test]
