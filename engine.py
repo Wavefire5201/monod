@@ -29,7 +29,7 @@ from agent import HermesAgent, load_config as hermes_config, yes_or_no
 from fastlane import Router
 from chat import PROVIDERS, Chat
 from speech import DEFAULT_VOICE, Speaker
-from wake import SR, WakeDetector, make_vad, strip_wake
+from wake import PHRASES, SR, WakeDetector, make_vad, strip_wake
 
 BLOCK = 1600  # 100 ms
 
@@ -107,9 +107,6 @@ def start_mirror(url, when="always"):
     threading.Thread(target=pump, daemon=True).start()
 
 
-WAKE_PREFIX = re.compile(r"^\s*((hey|ok|okay|hi)[\s,]+)?hermes\b[\s,.!?]*", re.I)
-
-
 TRAILING = set("""a an the and or but so to of for with in on at from by about like um uh my your our their
 this that these those if because then than is are was were be am i we you he she they it's what's when where which
 who how and,""".split())
@@ -153,6 +150,7 @@ class Transcriber:
         self.busy = threading.Lock()
         self.n = 0
         self.through_wake = False
+        self.phrase = PHRASES["hermes"]
 
     def run(self, samples, retries=0, raw=False, name=None, timeout=20):
         """The transcript, with the wake phrase stripped unless raw. None when hex couldn't answer."""
@@ -191,7 +189,7 @@ class Transcriber:
             return text
         text = text or ""
         # On the wake turn the clip starts before the wake phrase ("Hey Hermes, what time is it?").
-        return strip_wake(text) if self.through_wake else WAKE_PREFIX.sub("", text).strip()
+        return strip_wake(text, self.phrase) if self.through_wake else self.phrase.prefix.sub("", text).strip()
 
     def wake_check(self, samples):
         """For the wake detector: the raw transcript; "" when hex is busy; None when its service is down (the
@@ -300,7 +298,7 @@ class Engine:
             self.utt = [heard.audio]
             # Only words after the wake phrase count as the request having started. Wake confirmed after
             # "Hey Hermes." and a pause: wait for the request (no-speech timeout), don't end the turn on silence.
-            self.heard_speech = bool(strip_wake(heard.text))
+            self.heard_speech = bool(strip_wake(heard.text, self.tx.phrase))
         self.set_mode("listening")
 
     def hush(self):
@@ -386,7 +384,7 @@ class Engine:
         self.vad.reset()
         self.tx.through_wake = True
         self.utt = [heard.audio]
-        self.heard_speech = bool(strip_wake(heard.text))
+        self.heard_speech = bool(strip_wake(heard.text, self.tx.phrase))
         self.set_mode("listening")
 
     def answer_approval(self, text):
@@ -505,7 +503,7 @@ class Engine:
 
         if self.mode in ("thinking", "replying") and self.speaker:
             heard = self.wake_det.feed(block)
-            if heard and not self.echoes(strip_wake(heard.text) or heard.text):
+            if heard and not self.echoes(strip_wake(heard.text, self.tx.phrase) or heard.text):
                 self.barge_in(heard)
             return
 
@@ -568,7 +566,7 @@ class Engine:
 
         with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=BLOCK,
                             device=self.args.device, callback=cb):
-            emit("ready", phrases=["hey hermes", "ok hermes", "hermes"], model=self.brain_label)
+            emit("ready", phrases=self.tx.phrase.ready, model=self.brain_label)
             self.set_mode("idle")
             while True:
                 self.feed(q.get())
@@ -581,7 +579,7 @@ class Engine:
         if rate != SR:
             x = np.interp(np.arange(0, len(x), rate / SR), np.arange(len(x)), x).astype(np.float32)
         x = np.concatenate([np.zeros(SR // 2, np.float32), x, np.zeros(SR * 4, np.float32)])
-        emit("ready", phrases=["hey hermes", "ok hermes", "hermes"], model=self.brain_label)
+        emit("ready", phrases=self.tx.phrase.ready, model=self.brain_label)
         self.set_mode("idle")
         for i in range(0, len(x), BLOCK):
             self.feed(x[i:i + BLOCK])

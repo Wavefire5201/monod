@@ -27,37 +27,64 @@ KWS_DIR = ROOT / "models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
 VAD_MODEL = ROOT / "models/silero_vad.onnx"
 SR = 16000
 
-# Strict: fire on their own (used only when no transcriber answers). Loose: candidates for confirmation.
-STRICT = ["hey hermes", "ok hermes", "hermes#0.1"]
-LOOSE = ["hey hermes#0.01", "ok hermes#0.01", "hermes#0.01", "hermies#0.01", "hermez#0.01", "her mees#0.01"]
-
 LEAD = r"hey|hay|ok|okay|hi|yo|hello|oi"
+BREAK = r"(?:^|[.!?,;:]\s*|\s-\s*)"  # the start, or a sentence/clause break the recognizer punctuated
+END = r"(?=$|[\s.,!?;:'-])"
 EXACT = r"herm[eè]s"  # the word itself counts as a sentence's first or second word ("Yo" often comes out "You")
 # Near-misses the recognizer makes of a quick "Hermes"; only count after "hey"/"okay"/...
 FUZZY = r"herm(?:ie|y|ee|i|u)?[sz]|herm(?:y|ie|e)'s|her\s?mees|her\s?me'?s|harmes|herpes|hurries|herbie'?s|herbies|hermease"
-# At the start, or after a sentence/clause break the recognizer punctuated.
-WAKE_RE = re.compile(
-    rf"(?:^|[.!?,;:]\s*|\s-\s*)(?:(?:(?P<lead>[\w']+)[\s,]+)?(?P<word>{EXACT})|(?P<lead2>{LEAD})[\s,]+(?P<fuzzy>{FUZZY}))"
-    rf"(?=$|[\s.,!?;:'-])", re.I)
+MONO = r"mono|monno|moño|moe\s?no|mo\s?no"
 
 
-def find_wake(text):
+@dataclass(frozen=True)
+class Phrase:
+    name: str
+    strict: list  # fire on their own (used only when no transcriber answers)
+    loose: list   # candidates for confirmation
+    regex: re.Pattern  # the phrase in a transcript; group "lead"/"lead2" is the lead word
+    prefix: re.Pattern  # leading phrase to drop from a follow-up turn's transcript
+    ready: list   # phrases announced in the "ready" event
+
+
+PHRASES = {
+    "hermes": Phrase(
+        "hermes",
+        ["hey hermes", "ok hermes", "hermes#0.1"],
+        ["hey hermes#0.01", "ok hermes#0.01", "hermes#0.01", "hermies#0.01", "hermez#0.01", "her mees#0.01"],
+        re.compile(
+            rf"{BREAK}(?:(?:(?P<lead>[\w']+)[\s,]+)?(?P<word>{EXACT})|(?P<lead2>{LEAD})[\s,]+(?P<fuzzy>{FUZZY}))"
+            rf"{END}", re.I),
+        re.compile(r"^\s*((hey|ok|okay|hi)[\s,]+)?hermes\b[\s,.!?]*", re.I),
+        ["hey hermes", "ok hermes", "hermes"]),
+    "mono": Phrase(
+        "mono",
+        ["hey mono", "ok mono"],
+        ["hey mono#0.01", "ok mono#0.01", "hey moe no#0.01", "hey mo no#0.01"],
+        # always behind a lead word: bare "mono" is an ordinary word
+        re.compile(rf"{BREAK}(?P<lead>{LEAD})[\s,.!?]+(?P<word>{MONO}){END}", re.I),
+        re.compile(rf"^\s*(?:{LEAD})[\s,.!?]+(?:{MONO})\b[\s,.!?]*", re.I),
+        ["hey mono", "ok mono"]),
+}
+
+
+def find_wake(text, phrase=PHRASES["hermes"]):
     """The wake phrase's match in a transcript, or None."""
-    return WAKE_RE.search(text or "")
+    return phrase.regex.search(text or "")
 
 
-def strip_wake(text):
+def strip_wake(text, phrase=PHRASES["hermes"]):
     """Drop everything up to and including the wake phrase (and the punctuation after it)."""
-    m = find_wake(text)
+    m = find_wake(text, phrase)
     if not m:
         return text.strip()
     return re.sub(r"^[\s.,!?;:-]+", "", text[m.end():]).strip()
 
 
-def label(m):
-    lead = (m.group("lead") or m.group("lead2") or "").lower()
+def label(m, phrase=PHRASES["hermes"]):
+    g = m.groupdict()
+    lead = (g.get("lead") or g.get("lead2") or "").lower()
     lead = {"okay": "ok", "hay": "hey"}.get(lead, lead)
-    return f"{lead}_hermes" if re.fullmatch(LEAD, lead) else "hermes"
+    return f"{lead}_{phrase.name}" if re.fullmatch(LEAD, lead) else phrase.name
 
 
 def keywords_text(phrases, boost, threshold):
@@ -110,12 +137,13 @@ class WakeDetector:
     KEEP = 8.0      # s of audio kept
     WINDOW = 5.0    # s at most sent to the recognizer
 
-    def __init__(self, transcribe, vad=None, strict=STRICT, loose=LOOSE):
+    def __init__(self, transcribe, vad=None, phrase=PHRASES["hermes"]):
         """vad: a make_vad() to share (the engine's; the detector only runs while the engine is idle)."""
         self.transcribe = transcribe
+        self.phrase = phrase
         # One spotter (one copy of the model), two streams: the strict phrases alone, and strict + loose.
-        self.kws = make_kws(strict, 2.0, 0.2)
-        self.loose_kw = keywords_text(loose, 2.0, 0.01)
+        self.kws = make_kws(phrase.strict, 2.0, 0.2)
+        self.loose_kw = keywords_text(phrase.loose, 2.0, 0.01)
         self.vad = vad or make_vad()
         self.reset()
 
@@ -158,10 +186,10 @@ class WakeDetector:
             self.hex_down = True
             return None
         self.hex_down = False
-        m = find_wake(text)
+        m = find_wake(text, self.phrase)
         if not m:
             return None
-        return Wake(label(m), self.audio_since(start if self.onset is None else self.onset), text, how)
+        return Wake(label(m, self.phrase), self.audio_since(start if self.onset is None else self.onset), text, how)
 
     def feed(self, block):
         self.buf.append(block)
