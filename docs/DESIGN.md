@@ -339,33 +339,35 @@ worst). It is a reported aim, not a bar: the user's own voice is what counts.
 Wakes, barge-ins and follow-ups are checked against a voiceprint of the user (`--speaker me`, the default;
 `tests/enroll.py`, stored in `~/.local/state/hermes-wake/voiceprint.npz`, mode 0600). Wake and barge-in
 audio runs from the start of the speech stretch (up to 8 s), which during a reply is mostly mono's own voice, so
-`SpeakerCheck.check` scores the first 3.5 s and, if there is more, the last 2.5 s, and passes when either does;
-follow-ups are judged on their first 3.5 s. Each window is embedded once (~10 ms per second of audio), at most 6 s
-(~60 ms) in total. `tests/speaker_eval.py` enrols on 61 dictations and tests
+`SpeakerCheck.check` keeps only the voiced frames (20 ms frames under peak - 40 dB are dropped: silence or a noise
+floor around the phrase dilutes the embedding, and a follow-up's audio carries pre-roll and trailing quiet), scores the
+first 3.5 s and, if there is more, the last 1.5 s, and passes when either does; follow-ups are judged on their first
+3.5 s. Under 0.4 s voiced can't be told, and a window that can't be scored is skipped (fail-open only if none can be).
+Each window is embedded once (~10 ms per second of audio), at most 5 s (~50 ms) in total. `tests/speaker_eval.py` enrols on 61 dictations and tests
 on the user's other dictations and 20 wake clips against 300 synthetic voices, 262 LibriSpeech clips, 32 clips of
 the reply voice and 6 more:
 
 | model | threshold | user rejected (dictations / wake clips) | others accepted | median per check |
 |---|---|---|---|---|
-| CAM++ | 0.41 | 0.0% / 5.0% | 0.2% | 16.4 ms |
-| WeSpeaker (chosen) | 0.44 | 0.0% / 0.0% | 0.5% | 16.9 ms |
-| TitaNet | 0.35 | 0.0% / 5.0% | 0.3% | 14.3 ms |
+| CAM++ | 0.41 | 0.0% / 5.0% | 0.2% | 16.0 ms |
+| WeSpeaker (chosen) | 0.44 | 0.0% / 0.0% | 0.5% | 16.0 ms |
+| TitaNet | 0.35 | 0.0% / 0.0% | 0.3% | 13.4 ms |
 
 Targets: rejects the user at most 2%, accepts others at most 1%, at most 30 ms. All three keep others under 1%
-and the dictation rejects at 0%, but only WeSpeaker rejects none of the wake clips. None of the 32 reply-voice clips
+and the dictation rejects at 0%; CAM++ rejects 1 of the 20 wake clips, the others none (scores are of the voiced audio only). None of the 32 reply-voice clips
 (6 of them mono's own voice) passes, so a spoken "hey mono" can't barge in on itself. A rejected
 wake stays idle (a `rejected` event), a rejected barge-in is ignored, and a rejected follow-up doesn't extend the
 window (its live card is retired by an empty, cancelled `final`). Audio too short to judge counts as the user. With
 no voiceprint, or an unusable one (another model, wrong size, not unit length), the engine emits one `error` event,
 which the overlay only logs, and runs as `--speaker any`.
 
-**Known limit: overlapped speech.** `speaker_eval` mixes the 20 wake clips over the reply voice (3 s of reply, then the
-phrase with the reply still playing) at reply levels of -20, -12, -6 and 0 dB relative to the user. WeSpeaker rejects
-the user's clip in 100% of cases at every level for the full window, the tail and either (CAM++ and TitaNet likewise,
-except 85-90% for the tail at -20 dB with the 32-clip mix). That is far above the 10% bar, so with the gate on, a
-spoken barge-in over a reply of similar loudness will not work (typing, the cancel command or waiting still do).
-An ad hoc sweep of tail lengths (1-2.5 s) rejected 60-100% at -6 dB, so no window choice rescues it. The threshold was
-not tuned; fixing it needs echo cancellation or ducking the reply while the mic listens.
+**Known limit: overlapped speech.** `speaker_eval` mixes the reply voice in under the user's wake clip (same span; gain
+from voiced RMS) at -20, -12, -6 and 0 dB relative to the user. WeSpeaker at 0.44 rejects the user's clip in 30-40% of
+the 20 cases at -20 dB, 75-85% at -12 dB, 95-100% at -6 and 0 dB (CAM++ and TitaNet are worse). So with the gate on, a
+spoken barge-in over a reply at -12 dB or louder relative to the user is mostly rejected, and only a quiet reply
+(-20 dB) mostly passes (typing, the cancel command or waiting still work). The threshold was not tuned; fixing it needs
+echo cancellation or ducking the reply while the mic listens. Silence padding is not the cause: a follow-up's pre-roll
+and trailing quiet rejected 55% of clips untrimmed and 0% scored voiced-only.
 
 ## The TV version
 
