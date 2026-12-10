@@ -401,9 +401,10 @@ fn system(core: Cur) -> Option<FastCall> {
             }
             return None;
         }
-        // "how much ram|memory|vram|video memory am i using | is used | is free ...".
+        // "how much [free] ram|memory|vram am i using | is used | is free | do i have ...".
         let mut m = core;
         m.eat_seq(&["how", "much"]);
+        let pre = m.eat_any(FREE).is_some();
         let gpu = m.eat("vram") || m.eat_seq(&["video", "memory"]) || m.eat_seq(&["gpu", "memory"]);
         if !gpu && m.eat_any(&["ram", "memory"]).is_none() {
             return None;
@@ -413,14 +414,14 @@ fn system(core: Cur) -> Option<FastCall> {
             || m.eat_seq(&["is", "in", "use"])
             || m.eat_seq(&["is", "used"])
             || m.eat_seq(&["do", "i", "have"])
+            || pre && m.eat_seq(&["is", "there"])
             || m.eat("is") && m.eat_any(FREE).is_some();
         if !said {
             return None;
         }
-        // "do i have" only with a free word ("do i have left"), never bare.
-        let bare_have = core.0.ends_with(&["do", "i", "have"]);
         m.eat_any(FREE);
-        return (m.done() && !bare_have)
+        return m
+            .done()
             .then(|| system_status(Some(if gpu { "gpu" } else { "ram" })));
     }
     // "how busy is the gpu".

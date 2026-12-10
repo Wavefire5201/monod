@@ -1074,3 +1074,35 @@ expect = "agent"
 [[case]]
 text = "system"
 expect = "agent"
+
+[[case]]
+text = "how much RAM do I have"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "how much free memory is there"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "how much memory is available"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "how much VRAM do I have"
+expect = { tool = "system", args = { action = "status", what = "gpu" } }
+
+[[case]]
+text = "how much RAM do I need"
+expect = "agent"
+
+[[case]]
+text = "how much memory do you have"
+expect = "agent"
+
+[[case]]
+text = "how much free memory does a phone have"
+expect = "agent"
+
+[[case]]
+text = "how much memory is there in a goldfish brain"
+expect = "agent"
