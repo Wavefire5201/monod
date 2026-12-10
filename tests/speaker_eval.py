@@ -4,6 +4,13 @@
          by speech.Speaker (1.5 s; "hadley" is mono's own voice, the one that could barge in on itself).
 Leading silence is trimmed first (the engine hands the check VAD-cut speech). Enrolment uses the first 10 s of a clip.
 Phonon and hadley are also counted in 'phonon'; the pooled impostor figure is synth+libri+phonon.
+Barge-in overlap: each user wake clip (20) after 3 s of the reply voice, the reply still going under it, at -20, -12, -6 and 0 dB
+relative to the user, reply = hadley (6 clips) or all 32 Phonon clips; user rejected when scored on the capped full window
+(first 3.5 s), the tail (last 2.5 s) or either passing (what the engine does).
+2026-12-10 result: every model and level rejects 100% of the user's clips on full, tail and either (wespeaker, thr 0.44),
+the only exceptions being campplus/titanet's tail at -20 dB with the 32-clip mix (90% / 85%). Well over the 10% bar: a
+spoken barge-in over a reply of similar loudness is rejected by the gate whatever window is scored; the threshold was
+not tuned. An ad hoc sweep of tail lengths (wespeaker) rejected 60-100% at -6 dB for 1.0-2.5 s.
 Per model: the threshold where the pooled user rejects are <= 2%, user rejects there (odd / upos), impostor accepts
 (pooled and per set), median ms per embedding. Nothing per clip is printed or stored.
 Run: .venv/bin/python tests/speaker_eval.py [model ...]"""
@@ -73,12 +80,28 @@ def collect():
     libri = [trim(load(p), 2) for p in sorted((DATA / "LibriSpeech").rglob("*.wav"))[::10]]
     ph = [(p.stem.split("-")[0].lower(), trim(load(p), 1.5)) for p in sorted(PHONON.glob("*.wav"))]
     ph += [(n, trim(x, 1.5)) for n, x in render_mono()]
+    replies = {"hadley": [x for n, x in ph if n == "hadley"], "phonon": [x for _, x in ph]}
     return enroll, {"odd": odd, "upos": upos}, {
-        "synth": mono, "libri": libri, "phonon": [x for _, x in ph], "hadley": [x for n, x in ph if n == "hadley"]}
+        "synth": mono, "libri": libri, "phonon": [x for _, x in ph], "hadley": [x for n, x in ph if n == "hadley"]}, replies
+
+
+def overlap(user, replies, db, rng):
+    """Barge-in audio as the wake detector hands it over: 3 s of the reply's voice, then the user's wake clip with the
+    reply still going under it, ending where the phrase ended. The reply is `db` dB relative to the user (-6: quieter)."""
+    ref = np.concatenate([np.concatenate([r, np.zeros(2400, np.float32)]) for r in replies])
+    ref = np.tile(ref, 8 * SR // len(ref) + 2)
+    out = []
+    for u in user:
+        r = ref[(o := int(rng.integers(0, len(ref) - 8 * SR))):][:3 * SR + len(u)]
+        g = np.sqrt(np.mean(u ** 2)) * 10 ** (db / 20) / (np.sqrt(np.mean(r ** 2)) + 1e-9)
+        r = r * g
+        r[3 * SR:] += u
+        out.append(r)
+    return out
 
 
 def main(models):
-    enroll, user, other = collect()
+    enroll, user, other, replies = collect()
     print(f"enrol {len(enroll)} dictations; user odd {len(user['odd'])} upos {len(user['upos'])}; other "
           + " ".join(f"{k} {len(v)}" for k, v in other.items()))
     for m in models:
@@ -101,6 +124,12 @@ def main(models):
                 return np.array(out)
             u = {k: sco(v) for k, v in user.items()}
             o = {k: sco(v) for k, v in other.items() if v}
+            h, tl = int(speaker.HEAD_S * SR), int(speaker.TAIL_S * SR)
+            mixed = {}  # (reply source, dB) -> (head scores, tail scores); None = can't tell
+            for src, rs in replies.items():
+                for db in (-20, -12, -6, 0):
+                    xs = overlap(user["upos"], rs, db, np.random.default_rng(7))
+                    mixed[src, db] = ([sc.score(x[:h]) for x in xs], [sc.score(x[-tl:]) for x in xs])
         pool = np.sort(np.concatenate(list(u.values())))
         t = pool[int(0.02 * len(pool))]  # at most 2% of pooled user scores fall below
         t = np.floor(t * 100) / 100  # round down: favour the user
@@ -110,6 +139,11 @@ def main(models):
         print(f"{m:10s} thr {t:.2f}  user rejects odd {rej['odd']:.1%} upos {rej['upos']:.1%}  "
               f"impostor accepts {(allo >= t).mean():.1%} ("
               + " ".join(f"{k} {a:.1%}" for k, a in acc.items()) + f")  median {np.median(ms):.1f} ms (first call {cold:.0f})")
+        for (src, db), (hs, ts) in mixed.items():
+            r = lambda v: v is not None and v < t  # noqa: E731
+            n = len(hs)
+            print(f"{'':10s} barge-in mix, reply {src} at {db:+d} dB: user rejected  full {sum(map(r, hs)) / n:.0%}  "
+                  f"tail {sum(map(r, ts)) / n:.0%}  either {sum(r(a) and r(b) for a, b in zip(hs, ts)) / n:.0%}")
 
 
 if __name__ == "__main__":
