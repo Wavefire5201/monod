@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Map, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub use router::Router;
@@ -110,6 +110,20 @@ impl Client {
         tx: mpsc::Sender<Event>,
         cancel: CancellationToken,
     ) -> Result<(), LlmError> {
+        self.stream_inner(p, key, body, tx, cancel, None).await
+    }
+
+    /// [`Client::stream`], also notifying `progress` whenever a delta was parsed, even one
+    /// (a tool-call fragment) that completes no event yet.
+    pub(crate) async fn stream_inner(
+        &self,
+        p: &Provider,
+        key: Option<&Secret>,
+        body: Value,
+        tx: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+        progress: Option<&Notify>,
+    ) -> Result<(), LlmError> {
         let mut url = p.url.clone();
         let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
         url.set_path(&path);
@@ -147,6 +161,11 @@ impl Client {
                 Some(Err(e)) => return Err(http_err(e)),
                 None => parser.end()?,
             };
+            if parser.take_progress()
+                && let Some(n) = progress
+            {
+                n.notify_one();
+            }
             for ev in events {
                 tokio::select! {
                     biased;

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -36,7 +36,7 @@ impl Router {
 
     /// Streams one model turn into `tx`; returns the provider that answered.
     ///
-    /// No first event within the provider's `first_token_timeout`, or an error
+    /// No first delta (text or tool-call fragment) within the provider's `first_token_timeout`, or an error
     /// before the first event, drops that request and retries once on the next
     /// usable provider in `order`. Errors after the first event are returned.
     ///
@@ -125,12 +125,15 @@ impl Router {
             Failure::Retry(LlmError::Http("api key unavailable".into()))
         })?;
         let (itx, mut irx) = mpsc::channel(16);
-        let run = self
-            .client
-            .stream(p, key.as_ref(), body, itx, cancel.clone());
+        let progress = Notify::new();
+        let run =
+            self.client
+                .stream_inner(p, key.as_ref(), body, itx, cancel.clone(), Some(&progress));
         tokio::pin!(run);
         let deadline = Instant::now() + p.first_token_timeout;
+        // `seen`: an event reached the caller (no retry after that). `alive`: any delta arrived.
         let mut seen = false;
+        let mut alive = false;
         let result = loop {
             tokio::select! {
                 biased;
@@ -138,9 +141,12 @@ impl Router {
                 r = &mut run => break r,
                 Some(ev) = irx.recv() => {
                     seen = true;
+                    alive = true;
                     forward(tx, cancel, ev).await?;
                 }
-                () = sleep_until(deadline), if !seen => {
+                // Any parsed delta counts: a tool-call-only reply emits nothing until complete.
+                () = progress.notified(), if !alive => alive = true,
+                () = sleep_until(deadline), if !alive => {
                     return Err(Failure::Retry(LlmError::Timeout));
                 }
             }

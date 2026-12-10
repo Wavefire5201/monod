@@ -357,3 +357,20 @@ async fn key_error_falls_through() {
     assert_eq!(turn(&router(lp, cpa(&c), 0)).await.0.unwrap(), "cpa");
     assert!(l.requests().is_empty());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn tool_call_fragments_count_as_first_token() {
+    // Fragments arrive at once; the call completes only after the first-token timeout.
+    let mut script = Script::tool("weather", r#"{"action":"now"}"#);
+    script.chunks[1].0 = Duration::from_millis(600);
+    let l = Fake::start(script).await;
+    let c = Fake::start(Script::text(&["cloud"])).await;
+    let lp = provider(&l, "qwen4", true, Duration::from_millis(300));
+    let (res, evs) = turn(&router(lp, cpa(&c), 0)).await;
+    assert_eq!(res.unwrap(), "local");
+    assert!(
+        matches!(&evs[0], Event::ToolCall(t) if t.name == "weather"),
+        "{evs:?}"
+    );
+    assert!(c.requests().is_empty(), "must not fall back");
+}

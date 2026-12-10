@@ -19,12 +19,18 @@ pub(super) struct SseParser {
     buf: Vec<u8>,
     calls: BTreeMap<u64, PartialCall>,
     finished: bool,
+    progress: bool,
 }
 
 impl SseParser {
     /// True once `finish_reason` or `[DONE]` was seen; later input is ignored.
     pub(super) fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// True once since the last call if any delta (text or tool-call fragment) was parsed.
+    pub(super) fn take_progress(&mut self) -> bool {
+        std::mem::take(&mut self.progress)
     }
 
     /// Consumes a chunk and returns the events it completed.
@@ -78,6 +84,9 @@ impl SseParser {
             return;
         };
         let delta = choice.get("delta");
+        if delta.is_some_and(|d| d.get("content").is_some() || d.get("tool_calls").is_some()) {
+            self.progress = true;
+        }
         if let Some(t) = delta
             .and_then(|d| d.get("content"))
             .and_then(Value::as_str)
@@ -177,5 +186,18 @@ mod tests {
         assert!(matches!(&evs[0], Event::ToolCall(c) if c.id == "a" && c.arguments == "{\"x\":1}"));
         assert!(matches!(&evs[1], Event::ToolCall(c) if c.id == "b"));
         assert_eq!(evs[2], Event::Finish("tool_calls".into()));
+    }
+
+    #[test]
+    fn tool_fragment_is_progress() {
+        let mut p = SseParser::default();
+        assert!(p.feed(b": ping\n").is_empty());
+        assert!(!p.take_progress());
+        let evs = p.feed(
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"x\"}}]}}]}\n",
+        );
+        assert!(evs.is_empty());
+        assert!(p.take_progress());
+        assert!(!p.take_progress());
     }
 }

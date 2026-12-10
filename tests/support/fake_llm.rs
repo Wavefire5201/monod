@@ -65,6 +65,25 @@ impl Script {
         }
     }
 
+    /// One tool call per `(name, arguments)`, `finish_reason: tool_calls`, `[DONE]`.
+    pub fn tools(calls: &[(&str, &str)]) -> Self {
+        let mut chunks: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| (Duration::ZERO, sse_tool(i, name, args)))
+            .collect();
+        chunks.push((Duration::ZERO, sse_finish("tool_calls")));
+        chunks.push((Duration::ZERO, "data: [DONE]\n\n".into()));
+        Self {
+            chunks,
+            ..Self::default()
+        }
+    }
+
+    pub fn tool(name: &str, args: &str) -> Self {
+        Self::tools(&[(name, args)])
+    }
+
     pub fn hang(hang: Hang) -> Self {
         Self {
             hang,
@@ -97,6 +116,14 @@ pub fn sse_text(s: &str) -> String {
     )
 }
 
+pub fn sse_tool(index: usize, name: &str, args: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"choices": [{"delta": {"tool_calls": [{"index": index, "id": format!("call_{index}"),
+            "type": "function", "function": {"name": name, "arguments": args}}]}}]})
+    )
+}
+
 pub fn sse_finish(reason: &str) -> String {
     format!(
         "data: {}\n\n",
@@ -107,6 +134,10 @@ pub fn sse_finish(reason: &str) -> String {
 #[derive(Default)]
 struct Inner {
     script: Mutex<Option<Script>>,
+    /// Per-request scripts: request `i` gets `seq[i]`, the last one repeats.
+    seq: Mutex<Vec<Script>>,
+    /// Canned `/v1/forecast` body.
+    forecast: Mutex<Option<Value>>,
     bodies: Mutex<Vec<Value>>,
     auth: Mutex<Vec<Option<String>>>,
     slot_hits: AtomicUsize,
@@ -117,6 +148,15 @@ struct Inner {
 impl Inner {
     fn script(&self) -> Script {
         self.script.lock().unwrap().clone().unwrap()
+    }
+
+    /// Script for the `n`th chat request (0-based).
+    fn chat_script(&self, n: usize) -> Script {
+        let seq = self.seq.lock().unwrap();
+        match seq.get(n).or(seq.last()) {
+            Some(s) => s.clone(),
+            None => self.script(),
+        }
     }
 }
 
@@ -153,6 +193,7 @@ impl Fake {
         let app = Router::new()
             .route("/slots", get(slots))
             .route("/v1/chat/completions", post(chat))
+            .route("/v1/forecast", get(forecast))
             .with_state(st.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -160,6 +201,23 @@ impl Fake {
             let _ = axum::serve(listener, app).await;
         });
         Self { addr, st, task }
+    }
+
+    /// Request `i` is answered by `scripts[i]`; the last one repeats.
+    pub async fn start_seq(scripts: Vec<Script>) -> Self {
+        let f = Self::start(scripts[0].clone()).await;
+        *f.st.seq.lock().unwrap() = scripts;
+        f
+    }
+
+    /// Serves `body` on `/v1/forecast` (Open-Meteo shape).
+    pub fn set_forecast(&self, body: Value) {
+        *self.st.forecast.lock().unwrap() = Some(body);
+    }
+
+    /// Scheme and host only, for endpoint overrides.
+    pub fn root_url(&self) -> String {
+        format!("http://{}", self.addr)
     }
 
     pub fn base_url(&self) -> String {
@@ -202,19 +260,30 @@ async fn slots(State(st): State<Arc<Inner>>) -> Json<Value> {
     Json(s.slots)
 }
 
+async fn forecast(State(st): State<Arc<Inner>>) -> Response {
+    match st.forecast.lock().unwrap().clone() {
+        Some(v) => Json(v).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn chat(
     State(st): State<Arc<Inner>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    st.bodies.lock().unwrap().push(body);
+    let n = {
+        let mut b = st.bodies.lock().unwrap();
+        b.push(body);
+        b.len() - 1
+    };
     st.auth.lock().unwrap().push(
         headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned),
     );
-    let s = st.script();
+    let s = st.chat_script(n);
     let guard = Guard {
         st: st.clone(),
         done: AtomicBool::new(false),
