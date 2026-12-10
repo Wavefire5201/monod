@@ -154,7 +154,7 @@ pub async fn get_capped(
 }
 
 /// Like [`get_capped`], but streams the body to `path` through `path.part` and returns the
-/// byte count. The part file is removed on any error.
+/// byte count. The part file is removed on any error, and when the future is dropped.
 ///
 /// # Errors
 /// As [`get_capped`], plus `Failed` when the file can't be written.
@@ -165,26 +165,63 @@ pub async fn download_to(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<u64, ToolError> {
-    let part = part_path(path);
     let fetch = async {
         let (_, mut resp) = open(ctx, url).await?;
-        let mut file = std::fs::File::create(&part).map_err(io_failed)?;
+        let mut part = PartFile::create(part_path(path))?;
+        let file = &mut part.file;
         let n = read_capped(&mut resp, max_bytes, |c| {
             file.write_all(c).map_err(io_failed)
         })
         .await?;
-        file.flush().map_err(io_failed)?;
-        drop(file);
-        std::fs::rename(&part, path).map_err(io_failed)?;
+        part.finish(path)?;
         Ok(n)
     };
-    let r = tokio::time::timeout(timeout, fetch)
+    tokio::time::timeout(timeout, fetch)
         .await
-        .unwrap_or(Err(ToolError::Timeout));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&part);
+        .unwrap_or(Err(ToolError::Timeout))
+}
+
+/// A `.part` file that removes itself unless [`PartFile::finish`] renamed it into place.
+struct PartFile {
+    path: PathBuf,
+    file: std::fs::File,
+    done: bool,
+}
+
+impl PartFile {
+    /// Replaces any stale part (a symlink there is removed, never followed) and creates the
+    /// file exclusively.
+    fn create(path: PathBuf) -> Result<Self, ToolError> {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_failed(e)),
+            _ => {}
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(io_failed)?;
+        Ok(Self {
+            path,
+            file,
+            done: false,
+        })
     }
-    r
+
+    fn finish(mut self, to: &Path) -> Result<(), ToolError> {
+        self.file.flush().map_err(io_failed)?;
+        std::fs::rename(&self.path, to).map_err(io_failed)?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn part_path(path: &Path) -> PathBuf {
@@ -421,6 +458,17 @@ mod tests {
                         .header(header::CONTENT_ENCODING, "gzip")
                         .body(Body::from_stream(body))
                         .unwrap()
+                }),
+            )
+            .route(
+                "/slow",
+                get(|| async {
+                    // One chunk, then the body never ends.
+                    let body = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(vec![1_u8; 10])
+                    })
+                    .chain(futures_util::stream::pending());
+                    Body::from_stream(body).into_response()
                 }),
             )
             .route(
@@ -709,5 +757,45 @@ mod tests {
             .unwrap_err();
         assert_eq!(e, refused_private());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropped_download_leaves_no_part() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.bin");
+        let part = dir.path().join("x.bin.part");
+        let slow = at(&base, "/slow");
+        {
+            let fut = std::pin::pin!(download_to(&c, &slow, &path, 1 << 20, T));
+            let appeared = async {
+                while !part.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                r = fut => panic!("download finished: {r:?}"),
+                () = appeared => {}
+            }
+        }
+        assert!(!part.exists());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn part_symlink_not_followed() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let path = dir.path().join("x.png");
+        std::os::unix::fs::symlink(&victim, dir.path().join("x.png.part")).unwrap();
+        let r = download_to(&c, &at(&base, "/file"), &path, 1 << 20, T).await;
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(r, Ok(100_000));
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7_u8; 100_000]);
+        assert!(!dir.path().join("x.png.part").exists());
     }
 }
