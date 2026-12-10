@@ -183,5 +183,41 @@ expression: pretty
       }
     },
     "type": "function"
+  },
+  {
+    "function": {
+      "description": "This computer's memory, disk space, GPU, processor load and uptime.",
+      "name": "system",
+      "parameters": {
+        "additionalProperties": false,
+        "description": "Flat arguments as the model sends them.",
+        "properties": {
+          "action": {
+            "description": "Always status.",
+            "enum": [
+              "status"
+            ],
+            "type": "string"
+          },
+          "what": {
+            "description": "Which part to report; omit for everything.",
+            "enum": [
+              "all",
+              "ram",
+              "disk",
+              "gpu",
+              "cpu",
+              "uptime"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
   }
 ]

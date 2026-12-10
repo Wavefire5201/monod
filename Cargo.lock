@@ -727,6 +727,7 @@ dependencies = [
  "jiff",
  "nucleo-matcher",
  "reqwest",
+ "rustix",
  "rustls",
  "schemars",
  "serde",

@@ -4,6 +4,7 @@ mod apps;
 mod desktop_entry;
 mod media;
 mod runner;
+mod system;
 mod testing;
 mod timer;
 mod weather;
@@ -256,6 +257,7 @@ impl Registry {
             Box::new(apps.clone()),
             Box::new(weather::Weather::default()),
             Box::new(timer::Timer::from_env()),
+            Box::new(system::System::default()),
         ]);
         r.apps = Some(apps);
         r
