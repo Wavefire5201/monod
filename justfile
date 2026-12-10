@@ -27,8 +27,9 @@ setup:
     #!/usr/bin/env bash
     set -euo pipefail
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
-    target="${CARGO_TARGET_DIR:-$HOME/.cache/mono-setup-target}"
-    for tool in cargo-nextest cargo-deny@0.21.0 cargo-machete@0.9.1 typos-cli@1.49.0 taplo-cli; do
+    target="$HOME/.cache/mono-setup-target"
+    trap 'rm -rf "$target"' EXIT
+    for tool in cargo-nextest cargo-audit@0.22.2 cargo-deny@0.21.0 cargo-machete@0.9.1 typos-cli@1.49.0 taplo-cli; do
         cargo install --locked --target-dir "$target" "$tool"
     done
     rm -rf "$target"
