@@ -72,10 +72,10 @@ pub fn parse_with(
         .filter(|w| !matches!(*w, "the" | "my" | "this"))
         .collect();
     let core = Cur(&core);
-    if let Some(c) = volume(core).or_else(|| media(core)) {
+    if let Some(c) = volume(core).or_else(|| media(Cur(words))) {
         return Some(c);
     }
-    if is_time(core) {
+    if is_time(Cur(words)) {
         return Some(FastCall::Answer(spoken_time(&now())));
     }
     if let Some(c) = timer(Cur(words)) {
@@ -347,6 +347,10 @@ fn media(core: Cur) -> Option<FastCall> {
     let verb = c.eat_any(&[
         "pause", "play", "resume", "unpause", "next", "skip", "previous",
     ])?;
+    // "pause the music": an article only before a noun; "play this" names something.
+    if verb != "play" && c.0.len() > 1 {
+        c.eat_any(&["the", "this", "my"]);
+    }
     match verb {
         "pause" if c.only(OBJ) => Some(control("pause")),
         // "play" alone only: "play <anything>" names something to play.
@@ -354,8 +358,7 @@ fn media(core: Cur) -> Option<FastCall> {
         "resume" | "unpause" if c.only(&["music", "song", "track", "playback"]) => {
             Some(control("play"))
         }
-        "next" if c.only(&["song", "track"]) => Some(control("next")),
-        "skip" if c.only(OBJ) => Some(control("next")),
+        "next" | "skip" if c.only(&["song", "track"]) => Some(control("next")),
         "previous" if c.only(&["song", "track"]) => Some(control("previous")),
         _ => None,
     }
@@ -363,11 +366,11 @@ fn media(core: Cur) -> Option<FastCall> {
 
 fn is_time(core: Cur) -> bool {
     let mut c = core;
-    let asks = (c.eat_seq(&["what", "time", "is", "it"]))
-        || (c.eat_any(&["whats"]).is_some() || c.eat_seq(&["what", "is"]))
-            && (c.eat("time") || c.eat_seq(&["current", "time"]))
-        || c.eat_seq(&["tell", "me", "time"])
-        || c.eat_seq(&["do", "you", "have", "time"]);
+    let asks = c.eat_seq(&["what", "time", "is", "it"])
+        || (c.eat("whats") || c.eat_seq(&["what", "is"]))
+            && (c.eat_seq(&["the", "time"]) || c.eat_seq(&["the", "current", "time"]))
+        || c.eat_seq(&["tell", "me", "the", "time"])
+        || c.eat_seq(&["do", "you", "have", "the", "time"]);
     asks && (c.done() || c.only(&["now", "currently"]) || {
         let mut r = c;
         r.eat_seq(&["right", "now"]) && r.done()

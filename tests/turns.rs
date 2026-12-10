@@ -67,6 +67,15 @@ fn forecast_json() -> Value {
 
 /// Starts monod with a config whose only model is `fake`.
 fn spawn(fake: &Fake, turn_timeout: f64) -> Daemon {
+    spawn_with(
+        fake,
+        turn_timeout,
+        &json!([["wpctl", "get-volume", "Volume: 0.30\n"]]),
+    )
+}
+
+/// [`spawn`] with the fake runner's scripted replies.
+fn spawn_with(fake: &Fake, turn_timeout: f64, replies: &Value) -> Daemon {
     let dir = TempDir::new().unwrap();
     let run = dir.path().join("run");
     std::fs::create_dir_all(&run).unwrap();
@@ -113,10 +122,7 @@ geocoding = "{root}"
         .env("XDG_DATA_DIRS", p.join("data-dirs"))
         .env("MONO_FAKE_RUNNER", "1")
         .env("MONO_FAKE_RUNNER_LOG", p.join("runner.log"))
-        .env(
-            "MONO_FAKE_RUNNER_REPLIES",
-            json!([["wpctl", "get-volume", "Volume: 0.30\n"]]).to_string(),
-        )
+        .env("MONO_FAKE_RUNNER_REPLIES", replies.to_string())
         .env("MONO_TEST_TOOLS", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -642,4 +648,35 @@ async fn fast_exchange_is_history_and_near_misses_go_to_the_model() {
     assert_eq!(roles, ["system", "user", "assistant", "user"], "{sent:?}");
     assert_eq!(sent[2]["content"], "Volume's at 30 percent.");
     assert!(sent[1]["content"].as_str().unwrap().ends_with("volume 30"));
+}
+
+#[tokio::test]
+async fn fast_failure_after_the_action_ends_the_turn() {
+    let fake = Fake::start(Script::text(&["unused"])).await;
+    // The read-back after set-volume is garbage, so the tool fails after it ran.
+    let d = spawn_with(&fake, 5.0, &json!([["wpctl", "get-volume", "garbage\n"]]));
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "volume up").await;
+    let msgs = c.turn().await;
+    assert_eq!(done_text(&msgs), "That didn't work.");
+    assert!(matches!(
+        msgs.last(),
+        Some(ServerMsg::Done {
+            served_by: ServedBy::Fast,
+            ..
+        })
+    ));
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| matches!(m, ServerMsg::Tool { .. }))
+            .count(),
+        1
+    );
+    assert!(fake.requests().is_empty(), "the model was called");
+    let sets = d
+        .runner_log()
+        .iter()
+        .filter(|a| a[1] == "set-volume")
+        .count();
+    assert_eq!(sets, 1, "{:?}", d.runner_log());
 }

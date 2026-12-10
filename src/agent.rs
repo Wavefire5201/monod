@@ -215,6 +215,21 @@ pub async fn run_turn(
     })
 }
 
+/// What a fast-path tool result means: the reply to speak, or `None` to hand the original text
+/// to the agent. Only errors raised before anything ran (bad arguments, nothing found) fall
+/// through; after an action ran, the turn ends so it cannot run twice.
+fn fast_outcome(r: Result<ToolOutput, ToolError>) -> Option<String> {
+    match r {
+        Ok(o) => Some(
+            o.template
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Done.".into()),
+        ),
+        Err(ToolError::BadArgs(_) | ToolError::NotFound(_)) => None,
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 fn ms(d: Duration) -> u32 {
     u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
 }
@@ -386,14 +401,9 @@ impl Run<'_> {
                 }
                 let label = t.label(&args);
                 self.tool_event(tool, &args, &label).await?;
-                match self.run_shielded(tool, args).await {
-                    Ok(ToolOutput {
-                        template: Some(t), ..
-                    }) if !t.trim().is_empty() => t,
-                    other => {
-                        tracing::debug!(tool, ok = other.is_ok(), "fast path fell through");
-                        return Ok(None);
-                    }
+                match fast_outcome(self.run_shielded(tool, args).await) {
+                    Some(reply) => reply,
+                    None => return Ok(None),
                 }
             }
         };
@@ -709,6 +719,28 @@ fn assistant_calls(said: &str, calls: &[ToolCall]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fast_outcome_falls_through_only_before_execution() {
+        let said = |r| fast_outcome(r);
+        let out = |t: Option<&str>| ToolOutput {
+            template: t.map(Into::into),
+            ..ToolOutput::default()
+        };
+        assert_eq!(said(Ok(out(Some("Paused.")))).as_deref(), Some("Paused."));
+        assert_eq!(said(Ok(out(None))).as_deref(), Some("Done."));
+        assert_eq!(said(Ok(out(Some("  ")))).as_deref(), Some("Done."));
+        assert_eq!(said(Err(ToolError::BadArgs("x".into()))), None);
+        assert_eq!(said(Err(ToolError::NotFound("an app".into()))), None);
+        for e in [
+            ToolError::Failed("x".into()),
+            ToolError::Timeout,
+            ToolError::NoPlayer,
+            ToolError::Unavailable("x".into()),
+        ] {
+            assert_eq!(said(Err(e.clone())), Some(e.to_string()));
+        }
+    }
+
     use super::*;
 
     #[test]

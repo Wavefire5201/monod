@@ -222,7 +222,8 @@ impl AppIndex {
 
     /// The one app that `query` names with confidence, for the fast path: at least
     /// [`MIN_QUERY`] characters, a score of [`FAST_SCORE`], no other app at that score, and
-    /// the query spelling out the app (a name, generic name or keyword, or most of the name),
+    /// the query spelling out the app (its name or generic name, or at least 3/4 of the name, as written; never a
+    /// keyword alone, so "the browser" does not open one),
     /// so a fragment like "fire" never opens Firefox.
     #[must_use]
     pub fn confident(&self, query: &str) -> Option<&App> {
@@ -297,14 +298,14 @@ fn squash(s: &str) -> String {
         .collect()
 }
 
-/// Whether `query` is one of the app's names or keywords, or at least 3/4 of its name's length.
+/// Whether `query` is the app's name or generic name, or at least 3/4 of its name's length.
 fn spells(app: &App, query: &str) -> bool {
     let q = squash(query);
     let exact = std::iter::once(app.name.as_str())
         .chain(app.generic.as_deref())
-        .chain(app.keywords.iter().map(String::as_str))
         .any(|f| squash(f) == q);
-    exact || q.chars().count() * 4 >= squash(&app.name).chars().count() * 3
+    let name = squash(&app.name);
+    exact || name.contains(&q) && q.chars().count() * 4 >= name.chars().count() * 3
 }
 
 /// Collapses whitespace, drops control characters and caps the length; for model-sourced text.
@@ -587,7 +588,16 @@ mod tests {
         ] {
             assert_eq!(i.confident(q).map(|a| a.id.as_str()), Some(id), "{q}");
         }
-        for q in ["fire", "sig", "ki", "", "pod bay doors", "the car"] {
+        for q in [
+            "fire",
+            "sig",
+            "ki",
+            "",
+            "pod bay doors",
+            "the car",
+            "web",
+            "browser",
+        ] {
             assert!(i.confident(q).is_none(), "{q}");
         }
     }

@@ -290,10 +290,6 @@ text = "skip the track"
 expect = { tool = "media", args = { action = "control", command = "next" } }
 
 [[case]]
-text = "skip it"
-expect = { tool = "media", args = { action = "control", command = "next" } }
-
-[[case]]
 text = "next song please"
 expect = { tool = "media", args = { action = "control", command = "next" } }
 
@@ -880,3 +876,75 @@ expect = "agent"
 [[case]]
 text = "pause and play"
 expect = "agent"
+
+[[case]]
+text = "pause for a second, I'm thinking"
+expect = "agent"
+
+[[case]]
+text = "mute the tv"
+expect = "agent"
+
+[[case]]
+text = "volume 300"
+expect = "agent"
+
+[[case]]
+text = "volume minus 5"
+expect = "agent"
+
+[[case]]
+text = "a hundred and five"
+expect = "agent"
+
+[[case]]
+text = "10:30"
+expect = "agent"
+
+[[case]]
+text = "play this"
+expect = "agent"
+
+[[case]]
+text = "play my"
+expect = "agent"
+
+[[case]]
+text = "play the"
+expect = "agent"
+
+[[case]]
+text = "what is time"
+expect = "agent"
+
+[[case]]
+text = "what's time"
+expect = "agent"
+
+[[case]]
+text = "skip it"
+expect = "agent"
+
+[[case]]
+text = "skip this"
+expect = "agent"
+
+[[case]]
+text = "open the file"
+expect = "agent"
+
+[[case]]
+text = "start the music"
+expect = "agent"
+
+[[case]]
+text = "open the browser"
+expect = "agent"
+
+[[case]]
+text = "open the web"
+expect = "agent"
+
+[[case]]
+text = "volume twenty-five"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 25 } }
