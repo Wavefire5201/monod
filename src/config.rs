@@ -68,7 +68,9 @@ pub enum ConfigError {
 pub struct Config {
     /// Model providers and their order.
     pub llm: LlmConfig,
-    /// Where the user is, for weather.
+    /// Who the user is; rendered into the system prompt.
+    pub profile: Profile,
+    /// Where the user is, for weather; defaults to `profile.home`.
     pub location: Location,
     /// File access.
     pub files: Files,
@@ -143,19 +145,88 @@ pub struct Location {
     pub lat: Option<f64>,
     /// Longitude.
     pub lon: Option<f64>,
-    /// Temperature units.
-    pub units: Units,
 }
 
-/// Temperature units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// `[profile]`: `name`, `home`, `units`, `clock`, and any other string keys as free-form facts.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Profile {
+    /// What to call the user.
+    pub name: Option<String>,
+    /// Home city.
+    pub home: Option<String>,
+    /// Measurement system.
+    pub units: Units,
+    /// Clock style.
+    pub clock: Clock,
+    /// Other `key = "value"` facts, sorted by key.
+    pub extra: BTreeMap<String, String>,
+}
+
+/// Measurement system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Units {
-    /// Degrees Celsius.
+    /// Celsius, km/h, millimetres.
     #[default]
-    Celsius,
-    /// Degrees Fahrenheit.
-    Fahrenheit,
+    Metric,
+    /// Fahrenheit, mph, inches.
+    Imperial,
+}
+
+/// Clock style for spoken and shown times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Clock {
+    /// `3:15 PM`.
+    H12,
+    /// `15:15`.
+    #[default]
+    H24,
+}
+
+impl Clock {
+    /// `strftime` pattern for a time of day in this style.
+    #[must_use]
+    pub fn time_format(self) -> &'static str {
+        match self {
+            Self::H12 => "%-I:%M %p",
+            Self::H24 => "%H:%M",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Profile {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = BTreeMap::<String, toml::Value>::deserialize(d)?;
+        let mut out = Self::default();
+        for (key, value) in raw {
+            let toml::Value::String(s) = value else {
+                return Err(de::Error::custom(format!("profile.{key} must be a string")));
+            };
+            let s = s.trim();
+            let bad = |want: &str| de::Error::custom(format!("profile.{key} must be {want}"));
+            match key.as_str() {
+                "name" => out.name = Some(s.to_owned()).filter(|s| !s.is_empty()),
+                "home" => out.home = Some(s.to_owned()).filter(|s| !s.is_empty()),
+                "units" => {
+                    out.units = match s {
+                        "imperial" => Units::Imperial,
+                        "metric" => Units::Metric,
+                        _ => return Err(bad("`imperial` or `metric`")),
+                    }
+                }
+                "clock" => {
+                    out.clock = match s {
+                        "12h" => Clock::H12,
+                        "24h" => Clock::H24,
+                        _ => return Err(bad("`12h` or `24h`")),
+                    }
+                }
+                _ => {
+                    out.extra.insert(key, s.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// `[files]`.
@@ -406,6 +477,10 @@ impl Config {
         for a in &mut cfg.files.allow {
             *a = expand(a, home.as_deref())?;
         }
+        let loc = &mut cfg.location;
+        if loc.name.is_none() && loc.lat.is_none() && loc.lon.is_none() {
+            loc.name.clone_from(&cfg.profile.home);
+        }
         Ok(cfg)
     }
 }
@@ -582,6 +657,72 @@ mod tests {
     }
 
     #[test]
+    fn profile_defaults_and_extras() {
+        let c = Config::load(None).unwrap();
+        assert_eq!(c.profile, Profile::default());
+        assert_eq!(c.profile.units, Units::Metric);
+        assert_eq!(c.profile.clock, Clock::H24);
+        let c = load_str(
+            "[profile]\nname = \"Sam\"\nhome = \"Austin\"\nunits = \"imperial\"\n\
+             clock = \"12h\"\npets = \"a cat\"\ndiet = \"vegetarian\"\n",
+        )
+        .unwrap();
+        let p = &c.profile;
+        assert_eq!(p.name.as_deref(), Some("Sam"));
+        assert_eq!(p.home.as_deref(), Some("Austin"));
+        assert_eq!((p.units, p.clock), (Units::Imperial, Clock::H12));
+        let extra: Vec<_> = p
+            .extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(extra, [("diet", "vegetarian"), ("pets", "a cat")]);
+        let c =
+            load_str("[profile]\nunits = \"metric\"\nclock = \"24h\"\nname = \"  \"\n").unwrap();
+        assert_eq!(
+            (c.profile.units, c.profile.clock),
+            (Units::Metric, Clock::H24)
+        );
+        assert_eq!(c.profile.name, None);
+    }
+
+    #[test]
+    fn profile_rejects_bad_units_clock_and_non_strings() {
+        let e = load_str("[profile]\nunits = \"kelvin\"\n").unwrap_err();
+        let shown = e.to_string();
+        assert!(
+            shown.contains("profile.units must be `imperial` or `metric`"),
+            "{shown}"
+        );
+        assert!(!shown.contains("kelvin"), "{shown}");
+        let e = load_str("[profile]\nclock = \"am/pm\"\n").unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("profile.clock must be `12h` or `24h`"),
+            "{e}"
+        );
+        let e = load_str("[profile]\nage = 30\n").unwrap_err();
+        assert!(
+            e.to_string().contains("profile.age must be a string"),
+            "{e}"
+        );
+        // Units moved to [profile].
+        assert!(load_str("[location]\nunits = \"fahrenheit\"\n").is_err());
+    }
+
+    #[test]
+    fn location_defaults_to_profile_home() {
+        let c = load_str("[profile]\nhome = \"Austin\"\n").unwrap();
+        assert_eq!(c.location.name.as_deref(), Some("Austin"));
+        let c = load_str("[profile]\nhome = \"Austin\"\n[location]\nname = \"Lisbon\"\n").unwrap();
+        assert_eq!(c.location.name.as_deref(), Some("Lisbon"));
+        let c =
+            load_str("[profile]\nhome = \"Austin\"\n[location]\nlat = 1.0\nlon = 2.0\n").unwrap();
+        assert_eq!(c.location.name, None);
+        assert_eq!(Config::load(None).unwrap().location.name, None);
+    }
+
+    #[test]
     fn defaults_without_file() {
         let c = Config::load(None).unwrap();
         assert_eq!(c.llm.order, ["local", "cpa"]);
@@ -592,7 +733,6 @@ mod tests {
         assert!(c.llm.providers["local"].slots);
         assert!(!c.llm.providers["cpa"].slots);
         assert_eq!(c.memory.embedder, "potion-base-8M");
-        assert_eq!(c.location.units, Units::Celsius);
     }
 
     #[test]
@@ -842,7 +982,9 @@ key_file = \"{}\"
             "[llm]\nreserve_slots = \"sk-test-secret\"\n",
             "[llm.local]\nfirst_token_timeout = \"sk-test-secret\"\n",
             "[llm.local]\nslots = \"sk-test-secret\"\n",
-            "[location]\nunits = \"sk-test-secret\"\n",
+            "[profile]\nunits = \"sk-test-secret\"\n",
+            "[profile]\nclock = \"sk-test-secret\"\n",
+            "[profile]\nname = 7\n",
             "[llm.cpa]\nurl = \"sk-test-secret\"\n",
             "[llm]\norder = \"sk-test-secret\"\n",
         ] {

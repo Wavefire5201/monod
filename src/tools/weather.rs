@@ -289,9 +289,10 @@ impl Weather {
                     "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
                 )
                 .append_pair("forecast_days", &days.to_string());
-            if ctx.config.location.units == Units::Fahrenheit {
+            if ctx.config.profile.units == Units::Imperial {
                 q.append_pair("temperature_unit", "fahrenheit")
-                    .append_pair("wind_speed_unit", "mph");
+                    .append_pair("wind_speed_unit", "mph")
+                    .append_pair("precipitation_unit", "inch");
             }
         }
         let f: Forecast = fetch(ctx, url).await?;
@@ -308,8 +309,8 @@ impl Weather {
 /// Compact text for the model.
 fn render(name: &str, call: Call, fc: &Forecast, units: Units) -> String {
     let (t, w) = match units {
-        Units::Celsius => ("°C", "km/h"),
-        Units::Fahrenheit => ("°F", "mph"),
+        Units::Metric => ("°C", "km/h"),
+        Units::Imperial => ("°F", "mph"),
     };
     let d = &fc.daily;
     let at = |v: &[Option<f64>], i: usize| v.get(i).copied().flatten();
@@ -390,7 +391,7 @@ impl Tool for Weather {
             let (name, geo) = self.locate(place.as_deref(), ctx).await?;
             let f = self.forecast(geo, call, ctx).await?;
             Ok(ToolOutput {
-                text: render(&name, call, &f, ctx.config.location.units),
+                text: render(&name, call, &f, ctx.config.profile.units),
                 ..ToolOutput::default()
             })
         })
@@ -401,7 +402,7 @@ impl Tool for Weather {
 #[allow(clippy::many_single_char_names)]
 mod tests {
     use super::*;
-    use crate::config::{Config, Location, Paths};
+    use crate::config::{Config, Location, Paths, Profile};
     use crate::tools::FakeRunner;
     use axum::Router;
     use axum::extract::{Query, State};
@@ -496,7 +497,6 @@ mod tests {
             name: Some("Lisbon".into()),
             lat: Some(38.72),
             lon: Some(-9.14),
-            ..Location::default()
         }
     }
 
@@ -541,26 +541,40 @@ mod tests {
             q["daily"],
             "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"
         );
-        assert!(!q.contains_key("temperature_unit") && !q.contains_key("wind_speed_unit"));
+        for k in ["temperature_unit", "wind_speed_unit", "precipitation_unit"] {
+            assert!(!q.contains_key(k), "{k}");
+        }
     }
 
     #[tokio::test]
-    async fn fahrenheit_adds_both_unit_params() {
+    async fn imperial_profile_asks_and_renders_imperial() {
         let (f, u) = serve().await;
-        let loc = Location {
-            units: Units::Fahrenheit,
-            ..lisbon()
-        };
-        let t = go(&Weather::default(), &ctx(&u, loc), json!({"action":"now"}))
-            .await
-            .unwrap();
-        assert!(
-            t.contains("°F") && t.contains("mph") && !t.contains("°C"),
-            "{t}"
+        let mut c = ctx(&u, lisbon());
+        c.config = Rc::new(Config {
+            location: lisbon(),
+            profile: Profile {
+                units: Units::Imperial,
+                ..Profile::default()
+            },
+            ..Config::default()
+        });
+        let w = Weather::default();
+        let t = go(&w, &c, json!({"action":"now"})).await.unwrap();
+        assert_eq!(
+            t,
+            "Lisbon now: 14°F, feels 12°F, light rain, wind 18 mph. Today 11-15°F, rain 80%."
         );
         let q = f.reqs.lock().unwrap()[0].1.clone();
         assert_eq!(q["temperature_unit"], "fahrenheit");
         assert_eq!(q["wind_speed_unit"], "mph");
+        assert_eq!(q["precipitation_unit"], "inch");
+        let t = go(&w, &c, json!({"action":"forecast","days":3}))
+            .await
+            .unwrap();
+        assert!(
+            t.contains("Thursday: 11-15°F, light rain") && !t.contains("°C"),
+            "{t}"
+        );
     }
 
     #[tokio::test]

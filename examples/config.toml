@@ -21,5 +21,11 @@ allow = ["~/Downloads", "~/Documents", "~/Pictures", "~/Videos", "~/Music", "~/D
 [search]
 searxng_url = ""                        # empty: DuckDuckGo HTML
 
+[profile]
+home = "Lisbon"                         # also the weather location when [location] is unset
+units = "metric"                        # or "imperial"
+clock = "24h"                           # or "12h"
+# name = "Sam"; any other key = "value" is a fact about the user
+
 [location]
 name = "Lisbon"                         # or lat/lon; used by weather
