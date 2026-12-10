@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
-from chat import endpoint, plain
+from chat import Gateway, plain
 
 DESKTOP = re.compile(
     r"\b(volume|louder|quieter|softer|mute|unmute|pause|unpause|resume|skip|next (song|track)|previous (song|track)"
@@ -159,15 +159,14 @@ RUN = {"system_status": system_status, "set_volume": set_volume, "mute": mute, "
 class FastLane:
     def __init__(self, model, provider="go"):
         self.model = model
-        self.url, self.key, _ = endpoint(provider)
+        self.gw = Gateway(provider, model)
 
     def _stream(self, messages, session, cancel, on_delta, must_use_tool=False):
         """One model call; returns (text, tool_calls)."""
-        req = urllib.request.Request(self.url, json.dumps({
-            "model": self.model, "stream": True, "max_tokens": 300, "tools": TOOLS, "messages": messages,
+        req = self.gw.request({
+            "stream": True, "max_tokens": 300, "tools": TOOLS, "messages": messages,
             "tool_choice": "required" if must_use_tool else "auto",
-        }).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}",
-                      "User-Agent": "hermes-wake/0.1", "x-opencode-session": session})
+        }, session)
         raw, calls = "", {}
         with urllib.request.urlopen(req, timeout=30) as r:
             for line in r:
@@ -193,7 +192,7 @@ class FastLane:
 
     def run(self, text, history, session, cancel, on_delta, on_tool):
         """Blocking. Returns the answer, or None when the request belongs to Hermes. Raises on network errors."""
-        if not self.key:
+        if not self.gw.key:
             return None
         now = time.strftime("%A, %B %-d %Y, %-I:%M %p")
         # Earlier turns go in as a transcript: replayed as chat turns without their tool calls, some models
@@ -280,7 +279,7 @@ class Router:
     def ask(self, text, on_delta, on_done, on_error):
         self.cancel = threading.Event()
         self.hermes.on_tool, self.hermes.on_approval = self.on_tool, self.on_approval
-        if DESKTOP.search(text) and self.fast.key:
+        if DESKTOP.search(text) and self.fast.gw.key:
             threading.Thread(target=self._fast, args=(text, self.cancel, on_delta, on_done, on_error), daemon=True).start()
         else:
             self._hermes(text, on_delta, on_done, on_error)

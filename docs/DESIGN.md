@@ -244,8 +244,13 @@ What the numbers showed:
 - The local CLIProxyAPI (ChatGPT/Codex and Copilot logins) works for both the fast lane and plain chat, and every
   model picked the right fast-lane tool, but it is slower: first token 0.85-1 s against Go's 0.5 s, a tool pick
   1.1-1.5 s against 0.65 s, at any reasoning effort (`minimal` is refused). Speech end to first spoken word for
-  a RAM lookup: 2.7 s against 2.0 s. It is `--llm cpa`; Go stays the default.
-- A local model on the GPU would answer in about 0.2 s, but it would hold most of the 16 GB of VRAM all the time.
+  a RAM lookup: 2.7 s against 2.0 s. It is `--llm cpa`.
+- The local Qwen4-35B-A3B on the Strata server (already running for other agents, so no extra VRAM) with
+  thinking off: first token 0.13 s, a tool pick 0.47 s, 5/5 tools right, whole short answers in 0.3-0.6 s.
+  Speech end to first spoken word for a RAM lookup: 1.0 s. It has one slot, so each call checks `/slots`
+  (4 ms) and goes to Go while it is busy (measured: 1.8 s) or down. This is the default (`--llm local`).
+- A dedicated local model would hold most of the 16 GB of VRAM all the time; sharing the Qwen4 server that runs
+  anyway costs nothing.
 
 ## Voice
 

@@ -1,6 +1,7 @@
 """Fast lane without network or desktop side effects: routing, hand-off to Hermes, Hermes being told about
 fast-lane turns, a model that goes quiet after acting, and the tools with the shell stubbed out.
 Run: .venv/bin/python tests/fastlane_test.py"""
+import json
 import sys
 import threading
 from pathlib import Path
@@ -60,7 +61,7 @@ fastlane.RUN = {"system_status": lambda: ran.append("status") or {"ram_used_gib"
                 "set_volume": lambda percent=None, change=None: ran.append(("vol", percent)) or {"volume_percent": percent}}
 hermes = FakeHermes()
 r = fastlane.Router(hermes, "m")
-r.fast.key = "k"
+r.fast.gw.key = "k"
 tools = []
 r.on_tool = lambda label, detail: tools.append(label)
 
@@ -121,5 +122,15 @@ for text, want in [("How much RAM am I using?", True), ("turn it up louder", Tru
                    ("set a timer for ten minutes", True), ("what's the weather", False), ("tell me a joke", False)]:
     check(f"desktop? {text!r} = {want}", bool(fastlane.DESKTOP.search(text)) == want)
 
+# --llm local: qwen4 with thinking off while the Strata slot is free, else Go with the fast model
+import chat  # noqa: E402
+gw = chat.Gateway("local", "claude-haiku-5-5")
+for free, url, model in [(True, chat.LOCAL_URL, "qwen4"), (False, chat.URL, "claude-haiku-5-5")]:
+    chat.local_free = lambda free=free: free
+    req = gw.request({"messages": []}, "s")
+    body = json.loads(req.data)
+    check(f"local gateway, slot {'free' if free else 'busy'} -> {model}", req.full_url.startswith(url)
+          and body["model"] == model and ("chat_template_kwargs" in body) == free and gw.last == ("local" if free else "go"))
+chat.local_free = lambda timeout=0.3: False
 print("FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)

@@ -606,13 +606,15 @@ def parse_args(argv=None):
     ap.add_argument("--brain", choices=["auto", "hermes", "opencode"], default="auto",
                     help="hermes: the Hermes Agent API (tools, memory) from ~/.config/hermes-wake/hermes.env; "
                          "opencode: plain chat with --chat-model; auto: hermes when configured")
-    ap.add_argument("--llm", choices=PROVIDERS, default="go",
-                    help="gateway for the fast lane and --brain opencode: go (OpenCode Go, fastest) or cpa (the local "
-                         "CLIProxyAPI on :8317, ChatGPT/Copilot logins, ~0.4 s slower per call). Hermes picks its own.")
+    ap.add_argument("--llm", choices=PROVIDERS, default="local",
+                    help="gateway for the fast lane and --brain opencode: go (OpenCode Go); local (the Qwen4 Strata server "
+                         "on :8095, ~4x faster first token, Go whenever its one slot is busy); cpa (the local CLIProxyAPI "
+                         "on :8317, ChatGPT/Copilot logins, ~0.4 s slower per call). Hermes picks its own.")
     ap.add_argument("--chat-model", default="gpt-5.6-luna",
                     help="OpenCode Go model for --brain opencode and the fast lane (free option: subq-savant-1.4-free)")
     ap.add_argument("--fast-model", default=None,
-                    help="model for the fast lane (default: claude-haiku-5-5 on go, gpt-5.6-luna on cpa, which has no Claude)")
+                    help="model for the fast lane (default: claude-haiku-5-5 on go and as local's fallback; gpt-5.6-luna on "
+                         "cpa, which has no Claude)")
     ap.add_argument("--no-fast-lane", dest="fast_lane", action="store_false",
                     help="send desktop requests (volume, media, RAM, timers) to Hermes too")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
