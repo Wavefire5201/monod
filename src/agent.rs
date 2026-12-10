@@ -476,7 +476,7 @@ impl Run<'_> {
                 let act = args
                     .get("action")
                     .and_then(Value::as_str)
-                    .is_some_and(|a| t.tier(a) == Some(Tier::Act));
+                    .is_some_and(|a| crate::safety::fast_allowed(t.tier(a)));
                 if !act {
                     return Ok(None);
                 }
@@ -761,7 +761,7 @@ impl Run<'_> {
                 }
                 let template = out
                     .template
-                    .filter(|t| tier == Tier::Act && !t.trim().is_empty());
+                    .filter(|t| matches!(tier, Tier::Act | Tier::Read) && !t.trim().is_empty());
                 Ok(CallResult { content, template })
             }
             Err(ToolError::BadArgs(r)) => Ok(CallResult::reply(bad_args(&r))),

@@ -980,3 +980,61 @@ async fn doctor_without_monod_fails_the_socket_line() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stdout).contains("socket: fail (monod isn't running)"));
 }
+
+#[tokio::test]
+async fn fast_disk_question_skips_the_model_and_is_history() {
+    let fake = Fake::start(Script::text(&["Fine."])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "how much disk space do I have left").await;
+    let msgs = c.turn().await;
+    match msgs.last().unwrap() {
+        ServerMsg::Done {
+            text,
+            served_by,
+            timings,
+            ..
+        } => {
+            assert!(
+                text.starts_with("You have ") && text.contains("on the main drive"),
+                "{text}"
+            );
+            assert_eq!(*served_by, ServedBy::Fast);
+            assert_eq!(timings.rounds, 0);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(fake.requests().is_empty(), "the model was called");
+    c.ask("c1", "tell me a joke about spheres").await;
+    let _ = c.turn().await;
+    let sent = fake.requests()[0]["messages"].as_array().unwrap().clone();
+    let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "assistant", "user"],
+        "{sent:?}"
+    );
+    let call = &sent[2]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "system");
+    let a: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(a, json!({"action": "status", "what": "disk"}));
+    assert_eq!(sent[3]["tool_call_id"], call["id"]);
+    assert!(
+        sent[3]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("You have ")
+    );
+}
+
+#[tokio::test]
+async fn read_tool_template_skips_the_final_round() {
+    let call = json!({"action": "status", "what": "disk"});
+    let fake = Fake::start(Script::tool("system", &args(&call))).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "disk please").await;
+    let text = done_text(&c.turn().await);
+    assert!(text.starts_with("You have "), "{text}");
+    assert_eq!(fake.requests().len(), 1);
+}
