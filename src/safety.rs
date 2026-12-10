@@ -44,14 +44,14 @@ pub enum Promotion {
 pub fn web_url(s: &str) -> Result<Url, ToolError> {
     let bad = || ToolError::BadArgs("not a web address".into());
     let s = s.trim();
-    let url = if s.contains("://") || has_scheme(s) {
+    let url = if has_scheme(s) {
         Url::parse(s)
     } else {
         Url::parse(&format!("https://{s}"))
     }
     .map_err(|_| bad())?;
     let host_ok = match url.host() {
-        Some(Host::Domain(d)) => d.contains('.'),
+        Some(Host::Domain(d)) => d.trim_end_matches('.').contains('.'),
         Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
         None => false,
     };
@@ -62,7 +62,8 @@ pub fn web_url(s: &str) -> Result<Url, ToolError> {
     Ok(url)
 }
 
-/// Whether `s` starts with a scheme (`mailto:`, `javascript:`) rather than `host:port`.
+/// Whether `s` starts with a scheme (`https:`, `javascript:`) rather than `host:port` or a
+/// bare host whose query holds a URL.
 fn has_scheme(s: &str) -> bool {
     let Some((scheme, rest)) = s.split_once(':') else {
         return false;
@@ -308,6 +309,11 @@ mod tests {
         assert_eq!(ok(" http://x.org/p "), "http://x.org/p");
         assert_eq!(ok("93.184.215.14"), "https://93.184.215.14/");
         assert_eq!(ok("http://[2606:4700::1]/"), "http://[2606:4700::1]/");
+        assert_eq!(
+            ok("example.com/r?u=https://x.org"),
+            "https://example.com/r?u=https://x.org"
+        );
+        assert_eq!(ok("https://example.com."), "https://example.com./");
     }
 
     #[test]
@@ -319,6 +325,10 @@ mod tests {
             "http://u@x.org",
             "localhost",
             "localhost:8080",
+            "localhost.",
+            "foo.",
+            "http://foo./",
+            "https://.",
             "",
             "file:///etc/passwd",
             "mailto:a@b.org",
