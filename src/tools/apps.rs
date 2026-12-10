@@ -712,13 +712,26 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let i = AppIndex::load(&[dir.path().to_path_buf()], None);
-        // The big file is cut at the cap but its head still parses; the FIFO never blocks.
-        assert_eq!(ids(&i), ["big", "ok"]);
-        let len = read_bounded(&dir.path().join("big.desktop")).unwrap().len();
-        assert_eq!(u64::try_from(len).unwrap(), MAX_FILE);
-        assert!(read_bounded(&fifo).is_none());
-        assert!(read_bounded(dir.path()).is_none());
+        std::os::unix::fs::symlink(&fifo, dir.path().join("link.desktop")).unwrap();
+        let root = dir.path().to_path_buf();
+        // A regressed guard would block in `open`; fail instead of hanging the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let i = AppIndex::load(std::slice::from_ref(&root), None);
+            let ids: Vec<String> = i.apps.iter().map(|a| a.id.clone()).collect();
+            let big = read_bounded(&root.join("big.desktop")).map(|t| t.len());
+            let blocked = [root.join("fifo.desktop"), root.join("link.desktop"), root]
+                .iter()
+                .all(|p| read_bounded(p).is_none());
+            let _ = tx.send((ids, big, blocked));
+        });
+        let (ids, big, blocked) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("load/read hung on a FIFO");
+        // The big file is cut at the cap but its head still parses.
+        assert_eq!(ids, ["big", "ok"]);
+        assert_eq!(big.and_then(|n| u64::try_from(n).ok()), Some(MAX_FILE));
+        assert!(blocked, "FIFO, FIFO symlink or dir was read");
     }
 
     #[tokio::test]
