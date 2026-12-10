@@ -60,6 +60,37 @@ with tempfile.TemporaryDirectory() as d:
         check("mismatch refused", False)
     except speaker.VoiceprintMismatch:
         check("mismatch refused", True)
+    bad = Path(d) / "bad"
+    for name, make in {
+        "wrong dim": lambda f: np.savez(f, embedding=np.ones(10, np.float32), model=speaker.DEFAULT_MODEL),
+        "missing key": lambda f: np.savez(f, model=speaker.DEFAULT_MODEL),
+        "NaN embedding": lambda f: np.savez(f, embedding=np.full(sc.ex.dim, np.nan, np.float32), model=speaker.DEFAULT_MODEL),
+        "corrupt": lambda f: open(f, "wb").write(b"not an npz"),
+        "truncated": lambda f: open(f, "wb").write((tmp / "vp.npz").read_bytes()[:100]),
+    }.items():
+        bad.mkdir(exist_ok=True)
+        f = bad / "vp.npz"
+        make(f if name in ("corrupt", "truncated") else str(f))
+        try:
+            speaker.SpeakerCheck(path=f)
+            check(f"{name} refused", False)
+        except speaker.VoiceprintMismatch:
+            check(f"{name} refused", True)
+    for name, clips in {"all-zero clips": [np.zeros(16000, np.float32)] * 2, "too short": [np.zeros(100, np.float32)]}.items():
+        try:
+            speaker.SpeakerCheck(path=Path(d) / "z/vp.npz").enroll(clips)
+            check(f"enrol {name} refused", False)
+        except ValueError:
+            check(f"enrol {name} refused", not (Path(d) / "z/vp.npz").exists())
+    nan = speaker.SpeakerCheck(path=tmp / "vp.npz")
+    nan.embed = lambda x: np.full(nan.ex.dim, np.nan, np.float32)
+    try:
+        nan.enroll(a[:2])
+        check("enrol NaN refused", False)
+    except ValueError:
+        check("enrol NaN refused", True)
+    check("NaN score can't tell", nan.score(a[5]) is None and nan.accepts(a[5]))
+    check("atomic: no temp left", [p.name for p in tmp.iterdir()] == ["vp.npz"])
     sc.score(a[5])  # warm-up
     ts = []
     for _ in range(5):

@@ -35,29 +35,35 @@ VOICEPRINT = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser
 
 
 class VoiceprintMismatch(Exception):
-    """The saved voiceprint was made with another model; its embeddings aren't comparable."""
+    """The saved voiceprint is unusable: made with another model, wrong size, missing keys, or corrupt."""
 
 
 class SpeakerCheck:
     def __init__(self, model=DEFAULT_MODEL, threshold=DEFAULT_THRESHOLD, path=VOICEPRINT):
         self.model, self.threshold, self.path = model, threshold, Path(path)
         self.print = None
-        if self.path.exists():
-            d = np.load(self.path)
-            if str(d["model"]) != model:
-                raise VoiceprintMismatch(f"{self.path} was made with {d['model']}, not {model}")
-            self.print = d["embedding"].astype(np.float32)
         self.ex = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(
             model=str(ROOT / "models/speaker" / MODELS[model]), num_threads=1))
+        if self.path.exists():
+            try:
+                with np.load(self.path, allow_pickle=False) as d:
+                    saved, emb = str(d["model"]), np.asarray(d["embedding"], np.float32)
+            except Exception as e:
+                raise VoiceprintMismatch(f"{self.path} is unreadable: {e}") from e
+            if saved != model:
+                raise VoiceprintMismatch(f"{self.path} was made with {saved}, not {model}")
+            if emb.ndim != 1 or len(emb) != self.ex.dim or not np.isfinite(emb).all():
+                raise VoiceprintMismatch(f"{self.path} holds a bad embedding (shape {emb.shape}, expected {self.ex.dim})")
+            self.print = emb
 
     @property
     def loaded(self):
         return self.print is not None
 
     def embed(self, samples):
-        """Unit-norm embedding, or None for audio under 0.5 s."""
-        if len(samples) < MIN_SAMPLES:
-            return None
+        """Unit-norm embedding, or None for audio under 0.5 s or silent audio."""
+        if len(samples) < MIN_SAMPLES or not float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) > 1e-4:
+            return None  # too short, silent, or NaN: nothing to embed
         s = self.ex.create_stream()
         s.accept_waveform(SR, np.asarray(samples, np.float32))
         s.input_finished()
@@ -65,28 +71,39 @@ class SpeakerCheck:
         return e / (np.linalg.norm(e) + 1e-9)
 
     def score(self, samples):
-        """Cosine against the voiceprint; None means can't tell (no voiceprint, or too little audio)."""
+        """Cosine against the voiceprint; None means can't tell (no voiceprint, too little audio, bad result)."""
         if self.print is None:
             return None
         e = self.embed(samples)
-        return None if e is None else float(e @ self.print)
+        if e is None:
+            return None
+        v = float(e @ self.print)
+        return v if np.isfinite(v) else None
 
     def accepts(self, samples):
         s = self.score(samples)
         return s is None or s >= self.threshold
 
     def enroll(self, clips):
-        """Voiceprint = renormalised mean of the clips' embeddings; saved 0600. Returns the clips used."""
-        es = [e for e in map(self.embed, clips) if e is not None]
+        """Voiceprint = renormalised mean of the clips' embeddings; saved 0600 atomically. Returns the clips used."""
+        es = [e for e in map(self.embed, clips) if e is not None and np.isfinite(e).all()]
         if not es:
             raise ValueError("no clip long enough to enrol")
         m = np.mean(es, 0)
-        self.print = (m / np.linalg.norm(m)).astype(np.float32)
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        n = np.linalg.norm(m)
+        if not np.isfinite(n) or n < 1e-3:
+            raise ValueError("clips give a degenerate voiceprint (silence?)")
+        print_ = (m / n).astype(np.float32)
+        d = self.path.parent
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        d.chmod(0o700)
+        tmp = d / (self.path.name + ".tmp.npz")  # np.savez appends .npz to other names
         old = os.umask(0o077)
         try:
-            np.savez(self.path, embedding=self.print, model=self.model, n=len(es))
+            np.savez(tmp, embedding=print_, model=self.model, n=len(es))
         finally:
             os.umask(old)
-        self.path.chmod(0o600)
+        tmp.chmod(0o600)
+        os.replace(tmp, self.path)
+        self.print = print_
         return len(es)
