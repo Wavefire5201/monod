@@ -391,7 +391,6 @@ enum Action {
     List,
 }
 
-/// Flat arguments as the model sends them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Args {
