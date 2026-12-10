@@ -27,12 +27,23 @@ The unit is bound to `graphical-session.target`, and `monod` needs the session's
 (`WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`) in the user manager. uwsm imports it; elsewhere run
 `systemctl --user import-environment WAYLAND_DISPLAY` from the compositor's startup.
 
-The unit caps memory at 150 MB and sandboxes the daemon (`ProtectSystem=strict`, read-only home,
-private `/tmp`). Apps launched by the `apps` tool and timers run in their own transient user units,
-outside that cgroup and sandbox.
-
 Requires `playerctl`, `wpctl`, `notify-send` and `systemd-run`; `uwsm` is used to launch apps when
 present, otherwise `gtk-launch`. `monoctl doctor` checks all of them.
+
+## Sandbox
+
+The unit caps memory at 150 MB (`MemoryMax`) and sandboxes the daemon: `ProtectSystem=strict`,
+read-only home, private `/tmp`, `MemoryDenyWriteExecute`. Writable paths are `%t/mono`, `%S/mono`,
+`%C/mono` and `~/Documents/Mono` (for `files.write`; a changed `[files] write` needs the same
+`ReadWritePaths` edit, and the `ExecStartPre=+` mkdir creates the directory because a missing `-`
+path stays read-only under `ProtectHome=read-only`).
+
+Children inherit the sandbox. GUI and browser children (Brave's JIT needs writable-executable
+memory, and a browser would blow the cgroup cap) go through `systemd-run --user`, so they run in
+their own transient units outside monod's cgroup and sandbox, as do apps and timers.
+
+`scripts/sandbox-run.sh <argv...>` runs a command under the unit's sandbox lines and exits with its
+status; use it to check whether a program works inside monod's sandbox.
 
 ## Configure
 
