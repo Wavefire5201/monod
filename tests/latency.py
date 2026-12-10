@@ -49,7 +49,7 @@ def run(argv, name):
     out = Stamp()
     real = sys.stdout
     sys.stdout = out
-    eng = engine.Engine(engine.parse_args(argv))
+    eng = engine.Engine(engine.parse_args(["--speaker", "any", *argv]))
     t0 = time.monotonic()
     try:
         for i in range(0, len(audio), engine.BLOCK):

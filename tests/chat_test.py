@@ -29,7 +29,7 @@ if "--clip" in argv:
     clip_name = argv[i + 1]
     del argv[i:i + 2]
 buf = io.StringIO()
-eng = engine.Engine(engine.parse_args(argv))
+eng = engine.Engine(engine.parse_args(["--speaker", "any", *argv]))
 hermes = not isinstance(eng.chat, engine.Chat)
 # Only small talk against an agent with real tools: "pos" asks for a reminder, and Hermes will set one.
 clip_name = clip_name or ("neg_chat" if hermes else "pos")

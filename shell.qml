@@ -13,6 +13,7 @@ import Quickshell.Hyprland
 //      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always),
 //      HERMES_LLM (local: the Qwen4 server, Go while busy, default; go: OpenCode Go; cpa: CLIProxyAPI) for the fast lane and opencode brain,
 //      HERMES_WAKE (hermes: "Hey Hermes", default; mono: "Hey Mono"),
+//      HERMES_SPEAKER (me: only the voice enrolled with tests/enroll.py wakes it, default; any: everyone),
 //      HERMES_VOICE (Phonon voice that speaks replies, default Hadley; off for text only)
 ShellRoot {
     id: shell
@@ -159,6 +160,9 @@ ShellRoot {
             const wake = Quickshell.env("HERMES_WAKE");       // hermes (default) | mono
             if (wake)
                 c.push("--wake", wake);
+            const speaker = Quickshell.env("HERMES_SPEAKER");  // me (default: only your enrolled voice) | any
+            if (speaker)
+                c.push("--speaker", speaker);
             const voice = Quickshell.env("HERMES_VOICE");     // a Phonon voice, or off
             if (voice)
                 c.push("--voice", voice);

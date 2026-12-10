@@ -3,16 +3,22 @@ Same-voice clips are synthesized here (LibriTTS-R, two fixed speaker ids) into a
 Run: .venv/bin/python tests/speaker_test.py"""
 import os
 import sys
+import functools
 import tempfile
+import types
 import time
+import wave
 from pathlib import Path
 
 import numpy as np
 import sherpa_onnx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine  # noqa: E402
 import speaker  # noqa: E402
+import wake  # noqa: E402
 from wake_clips import ipa, resample  # noqa: E402
 
 fails = 0
@@ -98,4 +104,165 @@ with tempfile.TemporaryDirectory() as d:
         sc.score(a[0][:24000])
         ts.append(time.perf_counter() - t)
     check("<= 30 ms (median of 5, 1.5 s clip)", np.median(ts) <= 0.030, f"{np.median(ts) * 1000:.1f} ms")
+
+
+# --- engine gate: --speaker me|any, with a stub for the speaker check ---
+def wav(name):
+    with wave.open(str(ROOT / f"tests/wavs/{name}.wav")) as w:
+        rate = w.getframerate()
+        x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
+    return np.interp(np.arange(0, len(x), rate / engine.SR), np.arange(len(x)), x).astype(np.float32)
+
+
+class Stub:
+    """Speaker check stand-in: accepts() answers `ok` (or raises), and counts calls."""
+    def __init__(self, ok, boom=False):
+        self.ok, self.boom, self.calls = ok, boom, 0
+
+    def accepts(self, audio):
+        self.calls += 1
+        if self.boom:
+            raise RuntimeError("model fell over")
+        return self.ok
+
+    def score(self, audio):
+        return 0.123456
+
+
+class Chat:
+    history = [1]
+
+    def __init__(self):
+        self.asked, self.stopped = [], False
+
+    def reset(self):
+        pass
+
+    def stop(self, wait=False):
+        self.stopped = True
+
+    def ask(self, text, *cbs):
+        self.asked.append(text)
+
+
+class OneShot:
+    """Wake detector that fires on the first block."""
+    def __init__(self, w):
+        self.w, self.done = w, False
+
+    def feed(self, block):
+        if self.done:
+            return None
+        self.done = True
+        return self.w
+
+    def reset(self):
+        pass
+
+
+def make(*extra, ok=True):
+    events = []
+    engine.emit = lambda kind, **d: events.append((kind, d))
+    eng = engine.Engine(engine.parse_args(["--no-chat", "--wake", "mono", *extra]))
+    eng.chat = Chat()
+    eng.voice_id = Stub(ok)
+    return eng, events
+
+
+clip = wav("pos_mono")
+blk = np.zeros(engine.BLOCK, np.float32)
+W = wake.Wake("hey_mono", clip, "Hey Mono, call mom", "speech")
+for ok in (False, True):
+    tag = "accepting" if ok else "rejecting"
+    eng, ev = make("--speaker", "any", ok=ok)
+    eng.wake_det = OneShot(W)
+    eng.feed(blk)
+    rej = [d for k, d in ev if k == "rejected"]
+    if ok:
+        check(f"{tag}: idle wake starts a turn", eng.mode == "listening" and not rej)
+    else:
+        check(f"{tag}: idle wake stays idle, rejected(wake) with a 3-digit score",
+              eng.mode == "idle" and rej == [{"where": "wake", "score": 0.123}] and not any(k == "wake" for k, _ in ev), ev)
+
+    eng, ev = make("--speaker", "any", ok=ok)
+    eng.speaker = types.SimpleNamespace(stop=lambda: None, speaking=False)
+    eng.mode, eng.wake_det = "replying", OneShot(W)
+    hit = []
+    eng.barge_in = hit.append
+    eng.feed(blk)
+    rej = [d for k, d in ev if k == "rejected"]
+    check(f"{tag}: barge-in {'happens' if ok else 'is refused, rejected(barge_in)'}",
+          bool(hit) == ok and (not rej if ok else rej[0]["where"] == "barge_in"), ev)
+
+    eng, ev = make("--speaker", "any", ok=ok)
+    eng.mode, eng.followup_left = "listening", 4.0
+    eng.tx.through_wake, eng.heard_speech, eng.utt = False, True, [clip]
+    eng.finish(text="what time is it")
+    kinds = [k for k, _ in ev]
+    if ok:
+        check(f"{tag}: follow-up is asked", eng.chat.asked == ["what time is it"] and "rejected" not in kinds)
+    else:
+        check(f"{tag}: follow-up not asked, back to followup with the window left, no final",
+              not eng.chat.asked and eng.mode == "followup" and abs(eng.followup_left - 4.0) < 0.01
+              and "final" not in kinds and [d["where"] for k, d in ev if k == "rejected"] == ["followup"], ev)
+
+    eng, ev = make("--speaker", "any", ok=ok)  # a wake turn's own follow-through isn't re-checked
+    eng.mode, eng.tx.through_wake, eng.heard_speech, eng.utt = "listening", True, True, [clip]
+    eng.finish(text="call mom")
+    check(f"{tag}: the wake turn's request isn't checked again", eng.chat.asked == ["call mom"] and eng.voice_id.calls == 0)
+
+# typed ask and trigger skip the check
+eng, ev = make("--speaker", "any", ok=False)
+eng.command("trigger")
+eng.mode = "followup"
+eng.command("ask what time is it")
+check("trigger and typed ask skip the check", eng.chat.asked == ["what time is it"] and eng.voice_id.calls == 0)
+
+# the spotter-only path (hex down: transcribe gives None) is gated too
+for ok in (False, True):
+    eng, ev = make("--speaker", "any", ok=ok)
+    eng.wake_det = wake.WakeDetector(lambda s: None, eng.vad, wake.PHRASES["mono"])
+    seen = []
+    x = np.concatenate([np.zeros(engine.SR // 2, np.float32), clip, np.zeros(engine.SR * 2, np.float32)])
+    for i in range(0, len(x), engine.BLOCK):
+        eng.feed(x[i:i + engine.BLOCK])
+        if eng.mode != "idle" or any(k == "rejected" for k, _ in ev):
+            break
+    rej = [d for k, d in ev if k == "rejected"]
+    check(f"strict path {'wakes when accepted' if ok else 'is rejected'}",
+          (eng.mode == "listening" and eng.voice_id.calls == 1 and not rej) if ok
+          else (eng.mode == "idle" and rej and rej[0]["where"] == "wake"), f"{eng.mode} {ev[-3:]}")
+
+# an exception in the check: logged, accepted
+eng, ev = make("--speaker", "any")
+eng.voice_id = Stub(False, boom=True)
+eng.wake_det = OneShot(W)
+eng.feed(blk)
+check("check raising counts as accept", eng.mode == "listening" and not any(k == "rejected" for k, _ in ev))
+
+# --speaker me: no voiceprint / unusable voiceprint -> one speakable error, runs as any
+real = speaker.SpeakerCheck
+with tempfile.TemporaryDirectory() as d:
+    for name, prep in {"missing": lambda f: None,
+                       "other model": lambda f: real(model="campplus", path=f).enroll(a[:3])}.items():
+        f = Path(d) / name / "vp.npz"
+        prep(f)
+        speaker.SpeakerCheck = functools.partial(real, path=f)
+        events = []
+        engine.emit = lambda kind, **dd: events.append((kind, dd))
+        eng = engine.Engine(engine.parse_args(["--no-chat", "--wake", "mono"]))
+        errs = [dd["message"] for k, dd in events if k == "error"]
+        check(f"--speaker me, {name} voiceprint: one error naming enroll.py, runs as any",
+              len(errs) == 1 and "enroll.py" in errs[0] and eng.voice_id is None and eng.voice_ok(clip, "wake"), errs)
+    f = Path(d) / "ok" / "vp.npz"
+    real(path=f).enroll(a[:5])
+    speaker.SpeakerCheck = functools.partial(real, path=f)
+    events = []
+    engine.emit = lambda kind, **dd: events.append((kind, dd))
+    eng = engine.Engine(engine.parse_args(["--no-chat", "--wake", "mono"]))
+    check("--speaker me with a voiceprint loads it, no error", eng.voice_id is not None and not events)
+    eng = engine.Engine(engine.parse_args(["--no-chat", "--wake", "mono", "--speaker", "any"]))
+    check("--speaker any loads nothing", eng.voice_id is None and not events)
+    speaker.SpeakerCheck = real
+
 sys.exit(1 if fails else 0)

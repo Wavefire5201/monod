@@ -16,7 +16,7 @@ import engine  # noqa: E402
 
 
 def turn(name, early):
-    eng = engine.Engine(engine.parse_args(["--no-chat", "--early-silence", str(early)]))
+    eng = engine.Engine(engine.parse_args(["--no-chat", "--speaker", "any", "--early-silence", str(early)]))
     with wave.open(str(ROOT / f"tests/wavs/{name}.wav")) as w:
         rate = w.getframerate()
         clip = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768

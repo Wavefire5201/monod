@@ -44,7 +44,7 @@ import json, subprocess, types  # noqa: E402
 import numpy as np  # noqa: E402
 
 check("--wake defaults to hermes", engine.parse_args(["--no-chat"]).wake == "hermes")
-a = engine.parse_args(["--wake", "mono", "--no-chat"])
+a = engine.parse_args(["--wake", "mono", "--no-chat", "--speaker", "any"])
 check("--wake mono parsed", a.wake == "mono")
 eng = engine.Engine(a)
 check("detector phrase", eng.wake_det.phrase.name == "mono")

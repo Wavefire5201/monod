@@ -4,7 +4,8 @@ Events: ready, wake {keyword}, listen (a follow-up turn started without the wake
 state {idle|listening|finishing|thinking|replying|followup, window?}, level {rms},
 partial {text}, final {text, cancelled}, reply {text} (streamed, full text so far),
 reply_end {text}, reply_error {message}, tool {label, detail} (Hermes started a tool),
-approval {text} (Hermes asks permission; the next utterance answers yes or no), end (conversation over), error {message}.
+approval {text} (Hermes asks permission; the next utterance answers yes or no), end (conversation over), error {message},
+rejected {where: wake|barge_in|followup, score} (the speaker check turned a voice away; --speaker me).
 Stdin commands: "trigger" (fake a wake), "cancel", "ask <text>" (type instead of speak).
 """
 
@@ -240,6 +241,7 @@ class Engine:
         # Without confirmation the keyword spotter decides alone, as before (and misses ~half of varied voices).
         self.wake_det = WakeDetector(self.tx.wake_check if args.confirm else (lambda _s: None), self.vad,
                                    self.tx.phrase)
+        self.voice_id = self.load_voice_id(args)
         self.chat, self.brain_label = self.make_brain(args)
         self.approving = False  # Hermes asked for permission; the next utterance answers it
         self.cmds = queue.Queue()
@@ -256,6 +258,37 @@ class Engine:
         self.reset_listen()
         self.mode = "idle"
         self.followup_left = 0.0
+
+    def load_voice_id(self, args):
+        """The speaker check for --speaker me, or None (= everyone) with one speakable error if it can't load.
+        A gate on waking, barge-in and follow-ups only; it never authorizes anything. Called from the feed thread."""
+        if args.speaker != "me":
+            return None
+        try:
+            from speaker import SpeakerCheck
+            sc = SpeakerCheck()
+            if sc.loaded:
+                return sc
+            why = "No voiceprint yet"
+        except Exception as e:
+            why = f"Voiceprint unusable ({e})"
+        emit("error", message=f"{why}, so anyone can wake me. Run tests/enroll.py to enrol your voice.")
+        return None
+
+    def voice_ok(self, audio, where):
+        """Whether the enrolled voice said it. Always True without a voiceprint (--speaker any, or none enrolled)
+        or when the check can't tell or fails: the user is never locked out."""
+        if self.voice_id is None:
+            return True
+        try:
+            if self.voice_id.accepts(audio):
+                return True
+            score = self.voice_id.score(audio)
+        except Exception as e:
+            print(f"speaker check failed, accepting: {e!r}", file=sys.stderr, flush=True)
+            return True
+        emit("rejected", where=where, score=None if score is None else round(float(score), 3))
+        return False
 
     def make_brain(self, args):
         brain = args.brain if args.chat else "none"
@@ -325,6 +358,9 @@ class Engine:
     def finish(self, cancelled=False, text=None):
         self.set_mode("finishing")
         audio = np.concatenate(self.utt) if self.utt else np.zeros(0, np.float32)
+        if not cancelled and self.heard_speech and not self.tx.through_wake and not self.voice_ok(audio, "followup"):
+            self.start_followup(0, window=max(self.followup_left, 1.0))  # someone else: keep the window that was left
+            return
         if text is None:
             text = "" if cancelled or not self.heard_speech else self.tx.final(audio)
         emit("final", text=text, cancelled=cancelled or not text)
@@ -478,7 +514,7 @@ class Engine:
 
         if self.mode == "idle":
             heard = self.wake_det.feed(block)
-            if heard:
+            if heard and self.voice_ok(heard.audio, "wake"):
                 self.wake(heard.keyword, heard)
             return
 
@@ -504,7 +540,8 @@ class Engine:
 
         if self.mode in ("thinking", "replying") and self.speaker:
             heard = self.wake_det.feed(block)
-            if heard and not self.echoes(strip_wake(heard.text, self.tx.phrase) or heard.text):
+            if (heard and not self.echoes(strip_wake(heard.text, self.tx.phrase) or heard.text)
+                    and self.voice_ok(heard.audio, "barge_in")):
                 self.barge_in(heard)
             return
 
@@ -594,6 +631,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-confirm", dest="confirm", action="store_false",
                     help="wake on the keyword spotter alone (old behaviour) instead of confirming candidates with hex")
     ap.add_argument("--wake", choices=sorted(PHRASES), default="hermes", help="wake phrase: hey hermes or hey mono")
+    ap.add_argument("--speaker", choices=["me", "any"], default="me",
+                    help="me: only the enrolled voice (tests/enroll.py) wakes, barges in or continues; any: everyone")
     ap.add_argument("--device", default=None, help="input device name or index")
     ap.add_argument("--model", default=None, help="hex model id (default: hex's selected model)")
     ap.add_argument("--end-silence", type=float, default=1.3)

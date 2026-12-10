@@ -111,7 +111,7 @@ def load(name):
 def run(reply, audio=None, seconds=20.0, until=None):
     events = []
     engine.emit = lambda kind, **d: events.append((time.monotonic(), kind, d))
-    eng = engine.Engine(engine.parse_args(["--no-chat"]))
+    eng = engine.Engine(engine.parse_args(["--no-chat", "--speaker", "any"]))
     eng.chat = FakeChat(reply)
     eng.speaker = speech.Speaker(sink=Sink)
     eng.speaker.on_done = lambda: eng.cmds.put("_spoken")
