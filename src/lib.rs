@@ -1,0 +1,4 @@
+//! mono: local voice-first desktop agent library.
+
+/// Crate version string, as reported by both binaries.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

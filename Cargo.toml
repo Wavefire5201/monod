@@ -1,0 +1,39 @@
+[package]
+name = "mono"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Local voice-first desktop agent daemon"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mono"
+path = "src/lib.rs"
+
+[[bin]]
+name = "monod"
+path = "src/bin/monod.rs"
+
+[[bin]]
+name = "monoctl"
+path = "src/bin/monoctl.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+module_name_repetitions = "allow"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

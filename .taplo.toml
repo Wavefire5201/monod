@@ -1,0 +1,5 @@
+include = ["Cargo.toml", "*.toml", ".github/**/*.toml"]
+exclude = ["target/**", ".superpowers/**"]
+
+[formatting]
+column_width = 100
