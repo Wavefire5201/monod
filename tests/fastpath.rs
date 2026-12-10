@@ -160,7 +160,14 @@ async fn tool_cases_validate_in_the_real_tools() {
         };
         let t = registry.get(&tool).unwrap();
         let action = args["action"].as_str().unwrap();
-        assert_eq!(t.tier(action), Some(mono::tools::Tier::Act), "{}", c.text);
+        assert!(
+            matches!(
+                t.tier(action),
+                Some(mono::tools::Tier::Act | mono::tools::Tier::Read)
+            ),
+            "{}",
+            c.text
+        );
         let r = t.call(args, &ctx).await;
         assert!(
             !matches!(r, Err(ToolError::BadArgs(_))),

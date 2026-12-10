@@ -948,3 +948,129 @@ expect = "agent"
 [[case]]
 text = "volume twenty-five"
 expect = { tool = "media", args = { action = "volume", op = "set", level = 25 } }
+
+# system.status
+
+[[case]]
+text = "how much space do I have left"
+expect = { tool = "system", args = { action = "status", what = "disk" } }
+
+[[case]]
+text = "how much disk space is free"
+expect = { tool = "system", args = { action = "status", what = "disk" } }
+
+[[case]]
+text = "How much disk space do I have left?"
+expect = { tool = "system", args = { action = "status", what = "disk" } }
+
+[[case]]
+text = "how much free space do I have"
+expect = { tool = "system", args = { action = "status", what = "disk" } }
+
+[[case]]
+text = "how much storage is left"
+expect = { tool = "system", args = { action = "status", what = "disk" } }
+
+[[case]]
+text = "how much RAM am I using"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "how much memory is free"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "how much memory am I using"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "what's my RAM usage"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "what is the memory usage"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "what's my GPU usage"
+expect = { tool = "system", args = { action = "status", what = "gpu" } }
+
+[[case]]
+text = "how much VRAM is used"
+expect = { tool = "system", args = { action = "status", what = "gpu" } }
+
+[[case]]
+text = "how much VRAM am I using"
+expect = { tool = "system", args = { action = "status", what = "gpu" } }
+
+[[case]]
+text = "how busy is the GPU"
+expect = { tool = "system", args = { action = "status", what = "gpu" } }
+
+[[case]]
+text = "what's my GPU utilization"
+expect = { tool = "system", args = { action = "status", what = "gpu" } }
+
+[[case]]
+text = "system status"
+expect = { tool = "system", args = { action = "status" } }
+
+[[case]]
+text = "what's the system status"
+expect = { tool = "system", args = { action = "status" } }
+
+[[case]]
+text = "show me the system status"
+expect = { tool = "system", args = { action = "status" } }
+
+[[case]]
+text = "how much space is in a football field"
+expect = "agent"
+
+[[case]]
+text = "how much space do I have"
+expect = "agent"
+
+[[case]]
+text = "how much memory does a goldfish have"
+expect = "agent"
+
+[[case]]
+text = "how much RAM does a PS5 have"
+expect = "agent"
+
+[[case]]
+text = "how much RAM do I need for gaming"
+expect = "agent"
+
+[[case]]
+text = "what's the memory of an elephant"
+expect = "agent"
+
+[[case]]
+text = "how much disk space does windows need"
+expect = "agent"
+
+[[case]]
+text = "how much free time do I have left"
+expect = "agent"
+
+[[case]]
+text = "what's the system status of the server"
+expect = "agent"
+
+[[case]]
+text = "what is a gpu"
+expect = "agent"
+
+[[case]]
+text = "how much does a GPU cost"
+expect = "agent"
+
+[[case]]
+text = "how much space is left in the shuttle"
+expect = "agent"
+
+[[case]]
+text = "system"
+expect = "agent"

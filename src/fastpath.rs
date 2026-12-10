@@ -77,6 +77,9 @@ pub fn parse_with(
     if let Some(c) = volume(core).or_else(|| media(Cur(words))) {
         return Some(c);
     }
+    if let Some(c) = system(core) {
+        return Some(c);
+    }
     if is_time(Cur(words)) {
         return Some(FastCall::Answer(spoken_time(&now(), style)));
     }
@@ -364,6 +367,85 @@ fn media(core: Cur) -> Option<FastCall> {
         "previous" if c.only(&["song", "track"]) => Some(control("previous")),
         _ => None,
     }
+}
+
+fn system_status(what: Option<&str>) -> FastCall {
+    let mut a = json!({"action": "status"});
+    if let Some(w) = what {
+        a["what"] = json!(w);
+    }
+    tool("system", a)
+}
+
+/// Questions about disk space, memory, the GPU and "system status".
+fn system(core: Cur) -> Option<FastCall> {
+    const FREE: &[&str] = &["left", "free", "available", "remaining", "spare"];
+    const ASK: &[&[&str]] = &[
+        &["whats"],
+        &["what", "is"],
+        &["show", "me"],
+        &["show"],
+        &["give", "me"],
+        &["tell", "me"],
+    ];
+    // "how much [free] [disk] space [do i have | is there | is] [left|free]".
+    let mut c = core;
+    if c.eat_seq(&["how", "much"]) {
+        let pre = c.eat_any(FREE).is_some();
+        let disk = c.eat_any(&["disk", "storage", "drive", "hard"]).is_some();
+        c.eat("drive");
+        if c.eat("space") || disk {
+            let _ = c.eat_seq(&["do", "i", "have"]) || c.eat_seq(&["is", "there"]) || c.eat("is");
+            if (c.eat_any(FREE).is_some() || pre) && c.done() {
+                return Some(system_status(Some("disk")));
+            }
+            return None;
+        }
+        // "how much ram|memory|vram|video memory am i using | is used | is free ...".
+        let mut m = core;
+        m.eat_seq(&["how", "much"]);
+        let gpu = m.eat("vram") || m.eat_seq(&["video", "memory"]) || m.eat_seq(&["gpu", "memory"]);
+        if !gpu && m.eat_any(&["ram", "memory"]).is_none() {
+            return None;
+        }
+        let said = m.eat_seq(&["am", "i", "using"])
+            || m.eat_seq(&["is", "being", "used"])
+            || m.eat_seq(&["is", "in", "use"])
+            || m.eat_seq(&["is", "used"])
+            || m.eat_seq(&["do", "i", "have"])
+            || m.eat("is") && m.eat_any(FREE).is_some();
+        if !said {
+            return None;
+        }
+        // "do i have" only with a free word ("do i have left"), never bare.
+        let bare_have = core.0.ends_with(&["do", "i", "have"]);
+        m.eat_any(FREE);
+        return (m.done() && !bare_have)
+            .then(|| system_status(Some(if gpu { "gpu" } else { "ram" })));
+    }
+    // "how busy is the gpu".
+    let mut c = core;
+    if c.eat_seq(&["how", "busy", "is"]) && c.eat("gpu") && c.done() {
+        return Some(system_status(Some("gpu")));
+    }
+    // "[whats | what is | show me] [the] gpu|ram|memory usage" and "system status".
+    let mut c = core;
+    let _ = ASK.iter().any(|p| c.eat_seq(p));
+    if c.eat("system") {
+        return (c.eat_any(&["status", "stats"]).is_some() && c.done())
+            .then(|| system_status(None));
+    }
+    let what = if c.eat_any(&["gpu", "vram"]).is_some() {
+        "gpu"
+    } else if c.eat_any(&["ram", "memory"]).is_some() {
+        "ram"
+    } else {
+        return None;
+    };
+    (c.eat_any(&["usage", "utilization", "load", "status"])
+        .is_some()
+        && c.done())
+    .then(|| system_status(Some(what)))
 }
 
 fn is_time(core: Cur) -> bool {
