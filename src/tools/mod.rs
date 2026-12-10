@@ -4,6 +4,7 @@ mod apps;
 mod desktop_entry;
 mod media;
 mod runner;
+mod timer;
 mod weather;
 
 use std::future::Future;
@@ -241,6 +242,7 @@ impl Registry {
             Box::new(media::Media),
             Box::new(apps::Apps::from_env()),
             Box::new(weather::Weather::default()),
+            Box::new(timer::Timer::from_env()),
         ])
     }
 

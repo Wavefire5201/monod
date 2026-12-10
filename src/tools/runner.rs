@@ -133,6 +133,8 @@ impl CommandRunner for RealRunner {
 #[derive(Debug, Default)]
 pub struct FakeRunner {
     scripts: RefCell<HashMap<String, CmdOutput>>,
+    /// `(program, argv element)` replies; win over `scripts` when the element is present.
+    when: RefCell<Vec<(String, String, CmdOutput)>>,
     calls: RefCell<Vec<Vec<String>>>,
     extra_exists: RefCell<Vec<String>>,
 }
@@ -147,6 +149,14 @@ impl FakeRunner {
     /// Sets the reply for `program`; also makes it exist.
     pub fn script(&self, program: &str, out: CmdOutput) -> &Self {
         self.scripts.borrow_mut().insert(program.into(), out);
+        self
+    }
+
+    /// Replies to `program` calls whose argv contains `needle`; also makes it exist.
+    pub fn script_when(&self, program: &str, needle: &str, out: CmdOutput) -> &Self {
+        self.when
+            .borrow_mut()
+            .push((program.into(), needle.into(), out));
         self
     }
 
@@ -170,6 +180,15 @@ impl CommandRunner for FakeRunner {
                 .first()
                 .ok_or_else(|| ToolError::BadArgs("empty command".into()))?;
             self.calls.borrow_mut().push(argv.to_vec());
+            let special = self
+                .when
+                .borrow()
+                .iter()
+                .find(|(p, n, _)| p == prog && argv.contains(n))
+                .map(|(_, _, o)| o.clone());
+            if let Some(o) = special {
+                return Ok(o);
+            }
             self.scripts
                 .borrow()
                 .get(prog)
@@ -180,6 +199,7 @@ impl CommandRunner for FakeRunner {
 
     fn exists(&self, program: &str) -> bool {
         self.scripts.borrow().contains_key(program)
+            || self.when.borrow().iter().any(|(p, _, _)| p == program)
             || self.extra_exists.borrow().iter().any(|p| p == program)
     }
 }

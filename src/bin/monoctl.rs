@@ -17,8 +17,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("status") => status(),
+        Some("announce") => announce(std::env::args().skip(2).collect()),
         _ => {
-            eprintln!("usage: monoctl status | --version");
+            eprintln!("usage: monoctl status | announce [--notify TITLE] TEXT | --version");
             ExitCode::from(2)
         }
     }
@@ -37,16 +38,65 @@ fn status() -> ExitCode {
     }
 }
 
-fn fetch_status() -> Result<StatusInfo, String> {
+/// `announce [--notify TITLE] TEXT...`: have the voice engine say TEXT. With `--notify`, a
+/// critical desktop notification is shown first (so a timer still shows when monod is down).
+fn announce(mut args: Vec<String>) -> ExitCode {
+    let title =
+        (args.first().map(String::as_str) == Some("--notify") && args.len() > 1).then(|| {
+            args.remove(0);
+            args.remove(0)
+        });
+    let text = args.join(" ");
+    if text.trim().is_empty() {
+        eprintln!("usage: monoctl announce [--notify TITLE] TEXT");
+        return ExitCode::from(2);
+    }
+    if let Some(title) = title {
+        let shown = std::process::Command::new("notify-send")
+            .args(["-u", "critical", "-a", "mono", "--", &title, &text])
+            .status();
+        if !shown.is_ok_and(|s| s.success()) {
+            eprintln!("monoctl: notify-send failed");
+        }
+    }
+    match send_announce(&text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("monoctl: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn send_announce(text: &str) -> Result<(), String> {
+    let mut stream = connect()?;
+    let io = |e: std::io::Error| format!("talking to monod: {e}");
+    let hello = ClientMsg::Hello {
+        client: "monoctl".into(),
+    };
+    let msg = ClientMsg::Announce { text: text.into() };
+    for m in [hello, msg] {
+        writeln!(stream, "{}", encode_client(&m)).map_err(io)?;
+    }
+    stream.flush().map_err(io)
+}
+
+fn connect() -> Result<UnixStream, String> {
     let paths = Paths::from_env().map_err(|e| e.to_string())?;
     let sock = paths.runtime.join("mono.sock");
-    let mut stream = UnixStream::connect(&sock).map_err(|e| match e.kind() {
+    let stream = UnixStream::connect(&sock).map_err(|e| match e.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => "monod isn't running".to_string(),
         _ => format!("connecting to {}: {e}", sock.display()),
     })?;
     let io = |e: std::io::Error| format!("talking to monod: {e}");
     stream.set_read_timeout(Some(TIMEOUT)).map_err(io)?;
     stream.set_write_timeout(Some(TIMEOUT)).map_err(io)?;
+    Ok(stream)
+}
+
+fn fetch_status() -> Result<StatusInfo, String> {
+    let mut stream = connect()?;
+    let io = |e: std::io::Error| format!("talking to monod: {e}");
     let hello = ClientMsg::Hello {
         client: "monoctl".into(),
     };

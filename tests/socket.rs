@@ -265,6 +265,31 @@ fn monoctl_status() {
 }
 
 #[test]
+fn monoctl_announce_reaches_clients() {
+    let d = spawn();
+    let mut c = Client::connect(&sock(d.dir.path()));
+    c.send(&ClientMsg::Status);
+    assert!(matches!(c.recv(), ServerMsg::Status(_)));
+    let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), d.dir.path())
+        .args(["announce", "hi"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(c.recv(), ServerMsg::Announce { text: "hi".into() });
+}
+
+#[test]
+fn monoctl_announce_without_daemon() {
+    let dir = prepare();
+    let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), dir.path())
+        .args(["announce", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("monod isn't running"));
+}
+
+#[test]
 fn monoctl_status_without_daemon() {
     let dir = prepare();
     let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), dir.path())
