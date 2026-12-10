@@ -86,7 +86,9 @@ impl Client {
         Ok(Self { http })
     }
 
-    pub(crate) fn http(&self) -> &reqwest::Client {
+    /// The underlying `reqwest` client (cheap to clone).
+    #[must_use]
+    pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
 
