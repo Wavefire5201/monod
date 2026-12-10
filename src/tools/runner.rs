@@ -14,7 +14,7 @@ use tokio::process::Command;
 
 use super::ToolError;
 
-/// Per-stream capture cap; the rest is discarded.
+/// Per-stream capture cap of [`CommandRunner::run`]; the rest is discarded.
 const CAP: usize = 64 * 1024;
 
 /// Captured result of a finished command.
@@ -33,8 +33,14 @@ pub type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<CmdOutput, ToolError
 
 /// Runs argv-only commands; never through a shell.
 pub trait CommandRunner {
-    /// Runs `argv` (program first) and waits at most `timeout`.
-    fn run<'a>(&'a self, argv: &'a [String], timeout: Duration) -> RunFuture<'a>;
+    /// Runs `argv` (program first) and waits at most `timeout`, keeping at most 64 KiB of
+    /// each stream.
+    fn run<'a>(&'a self, argv: &'a [String], timeout: Duration) -> RunFuture<'a> {
+        self.run_capped(argv, timeout, CAP)
+    }
+    /// [`CommandRunner::run`] keeping at most `cap` bytes of each stream.
+    fn run_capped<'a>(&'a self, argv: &'a [String], timeout: Duration, cap: usize)
+    -> RunFuture<'a>;
     /// Whether `program` can be found.
     fn exists(&self, program: &str) -> bool;
 }
@@ -43,8 +49,8 @@ pub trait CommandRunner {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RealRunner;
 
-/// Reads `r` to EOF into `buf`, keeping at most `CAP` bytes.
-async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: &RefCell<Vec<u8>>) {
+/// Reads `r` to EOF into `buf`, keeping at most `cap` bytes.
+async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: &RefCell<Vec<u8>>, cap: usize) {
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk).await {
@@ -52,7 +58,7 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: &RefCell<Vec<u8>>
             // Keep draining past the cap so the child never blocks on a full pipe.
             Ok(n) => {
                 let mut b = buf.borrow_mut();
-                let room = CAP.saturating_sub(b.len());
+                let room = cap.saturating_sub(b.len());
                 b.extend_from_slice(&chunk[..n.min(room)]);
             }
         }
@@ -63,7 +69,12 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: &RefCell<Vec<u8>>
 const GRACE: Duration = Duration::from_millis(100);
 
 impl CommandRunner for RealRunner {
-    fn run<'a>(&'a self, argv: &'a [String], timeout: Duration) -> RunFuture<'a> {
+    fn run_capped<'a>(
+        &'a self,
+        argv: &'a [String],
+        timeout: Duration,
+        cap: usize,
+    ) -> RunFuture<'a> {
         Box::pin(async move {
             let (program, rest) = argv
                 .split_first()
@@ -88,7 +99,7 @@ impl CommandRunner for RealRunner {
             let (so, se) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
             let done = Cell::new(false);
             let readers = async {
-                tokio::join!(drain(out, &so), drain(err, &se));
+                tokio::join!(drain(out, &so, cap), drain(err, &se, cap));
                 done.set(true);
             };
             tokio::pin!(readers);
@@ -139,6 +150,8 @@ pub struct FakeRunner {
     /// `(program, argv element)` reply sequences, one per call; the last one repeats. Win
     /// over `when` and `scripts`.
     seq: RefCell<Vec<(String, String, VecDeque<CmdOutput>)>>,
+    /// `(program, argv element)` calls that never finish: they wait out the timeout.
+    hang: RefCell<Vec<(String, String)>>,
     calls: RefCell<Vec<Vec<String>>>,
     extra_exists: RefCell<Vec<String>>,
     /// Logging mode: argv lines appended here, unscripted programs succeed and exist.
@@ -185,6 +198,14 @@ impl FakeRunner {
         self
     }
 
+    /// Makes `program` calls whose argv contains `needle` sleep for their timeout, then fail
+    /// with [`ToolError::Timeout`]; works with a paused clock. Also makes it exist. Wins over
+    /// every other script.
+    pub fn script_hang(&self, program: &str, needle: &str) -> &Self {
+        self.hang.borrow_mut().push((program.into(), needle.into()));
+        self
+    }
+
     /// Makes `program` exist without scripting a reply.
     pub fn set_exists(&self, program: &str) -> &Self {
         self.extra_exists.borrow_mut().push(program.into());
@@ -198,52 +219,32 @@ impl FakeRunner {
     }
 }
 
+/// `s` cut to at most `cap` bytes, on a character boundary.
+fn cap_str(mut s: String, cap: usize) -> String {
+    if s.len() > cap {
+        let mut end = cap;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 impl CommandRunner for FakeRunner {
-    fn run<'a>(&'a self, argv: &'a [String], _timeout: Duration) -> RunFuture<'a> {
+    fn run_capped<'a>(
+        &'a self,
+        argv: &'a [String],
+        timeout: Duration,
+        cap: usize,
+    ) -> RunFuture<'a> {
         Box::pin(async move {
-            let prog = argv
-                .first()
-                .ok_or_else(|| ToolError::BadArgs("empty command".into()))?;
-            self.calls.borrow_mut().push(argv.to_vec());
-            if let Some(path) = &self.log {
-                // Test-only and tiny; a blocking append is fine here.
-                let line = serde_json::to_string(argv).unwrap_or_default();
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .and_then(|mut f| writeln!(f, "{line}"));
-            }
-            let next = self
-                .seq
-                .borrow_mut()
-                .iter_mut()
-                .find(|(p, n, _)| p == prog && argv.contains(n))
-                .and_then(|(_, _, q)| {
-                    if q.len() > 1 {
-                        q.pop_front()
-                    } else {
-                        q.front().cloned()
-                    }
-                });
-            if let Some(o) = next {
-                return Ok(o);
-            }
-            let special = self
-                .when
-                .borrow()
-                .iter()
-                .find(|(p, n, _)| p == prog && argv.contains(n))
-                .map(|(_, _, o)| o.clone());
-            if let Some(o) = special {
-                return Ok(o);
-            }
-            let scripted = self.scripts.borrow().get(prog).cloned();
-            match scripted {
-                Some(o) => Ok(o),
-                None if self.log.is_some() => Ok(CmdOutput::default()),
-                None => Err(ToolError::Unavailable(prog.clone())),
-            }
+            let o = self.reply(argv, timeout).await?;
+            Ok(CmdOutput {
+                status: o.status,
+                stdout: cap_str(o.stdout, cap),
+                stderr: cap_str(o.stderr, cap),
+            })
         })
     }
 
@@ -252,7 +253,66 @@ impl CommandRunner for FakeRunner {
             || self.scripts.borrow().contains_key(program)
             || self.when.borrow().iter().any(|(p, _, _)| p == program)
             || self.seq.borrow().iter().any(|(p, _, _)| p == program)
+            || self.hang.borrow().iter().any(|(p, _)| p == program)
             || self.extra_exists.borrow().iter().any(|p| p == program)
+    }
+}
+
+impl FakeRunner {
+    /// Records `argv` and returns its scripted reply, uncapped.
+    async fn reply(&self, argv: &[String], timeout: Duration) -> Result<CmdOutput, ToolError> {
+        let prog = argv
+            .first()
+            .ok_or_else(|| ToolError::BadArgs("empty command".into()))?;
+        self.calls.borrow_mut().push(argv.to_vec());
+        if let Some(path) = &self.log {
+            // Test-only and tiny; a blocking append is fine here.
+            let line = serde_json::to_string(argv).unwrap_or_default();
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| writeln!(f, "{line}"));
+        }
+        let hangs = self
+            .hang
+            .borrow()
+            .iter()
+            .any(|(p, n)| p == prog && argv.contains(n));
+        if hangs {
+            tokio::time::sleep(timeout).await;
+            return Err(ToolError::Timeout);
+        }
+        let next = self
+            .seq
+            .borrow_mut()
+            .iter_mut()
+            .find(|(p, n, _)| p == prog && argv.contains(n))
+            .and_then(|(_, _, q)| {
+                if q.len() > 1 {
+                    q.pop_front()
+                } else {
+                    q.front().cloned()
+                }
+            });
+        if let Some(o) = next {
+            return Ok(o);
+        }
+        let special = self
+            .when
+            .borrow()
+            .iter()
+            .find(|(p, n, _)| p == prog && argv.contains(n))
+            .map(|(_, _, o)| o.clone());
+        if let Some(o) = special {
+            return Ok(o);
+        }
+        let scripted = self.scripts.borrow().get(prog).cloned();
+        match scripted {
+            Some(o) => Ok(o),
+            None if self.log.is_some() => Ok(CmdOutput::default()),
+            None => Err(ToolError::Unavailable(prog.clone())),
+        }
     }
 }
 
@@ -313,6 +373,54 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             "[\"echo\",\"hi\"]\n[\"wpctl\",\"get-volume\"]\n"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn script_hang_times_out() {
+        let f = FakeRunner::new();
+        f.script_hang("grim", "-o");
+        assert!(f.exists("grim"));
+        let t0 = tokio::time::Instant::now();
+        let r = f
+            .run(&argv(&["grim", "-o", "DP-1"]), Duration::from_secs(5))
+            .await;
+        assert_eq!(r, Err(ToolError::Timeout));
+        assert_eq!(t0.elapsed(), Duration::from_secs(5));
+        assert_eq!(f.calls().len(), 1);
+        f.script("grim", CmdOutput::default());
+        let r = f.run(&argv(&["grim", "-"]), Duration::from_secs(5)).await;
+        assert_eq!(r, Ok(CmdOutput::default()));
+    }
+
+    #[tokio::test]
+    async fn run_capped_cap() {
+        const BIG: usize = 200 * 1024;
+        const MIB: usize = 1024 * 1024;
+        let a = argv(&["sh", "-c", "head -c 204800 /dev/zero | tr '\\0' a"]);
+        let t = Duration::from_secs(5);
+        assert_eq!(
+            RealRunner
+                .run_capped(&a, t, MIB)
+                .await
+                .unwrap()
+                .stdout
+                .len(),
+            BIG
+        );
+        assert_eq!(RealRunner.run(&a, t).await.unwrap().stdout.len(), CAP);
+        let f = FakeRunner::new();
+        f.script(
+            "x",
+            CmdOutput {
+                stdout: "é".repeat(BIG / 2),
+                ..CmdOutput::default()
+            },
+        );
+        let x = argv(&["x"]);
+        assert_eq!(f.run_capped(&x, t, MIB).await.unwrap().stdout.len(), BIG);
+        assert_eq!(f.run(&x, t).await.unwrap().stdout.len(), CAP);
+        // A cut never splits a character.
+        assert_eq!(f.run_capped(&x, t, 5).await.unwrap().stdout, "éé");
     }
 
     #[tokio::test]
