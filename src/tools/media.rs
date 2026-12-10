@@ -351,6 +351,10 @@ impl Tool for Media {
         "Control the media player (play, pause, skip, what's playing) and the system volume."
     }
 
+    fn capability(&self) -> &'static str {
+        "play, pause, skip and check music, and change the volume"
+    }
+
     fn schema(&self) -> Value {
         args_schema::<Args>()
     }

@@ -38,6 +38,10 @@ impl Tool for EchoConfirm {
         "Test tool: echoes text after the user confirms."
     }
 
+    fn capability(&self) -> &'static str {
+        "echo text back after the user confirms (a test tool)"
+    }
+
     fn schema(&self) -> Value {
         args_schema::<Args>()
     }

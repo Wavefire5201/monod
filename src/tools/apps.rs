@@ -547,6 +547,10 @@ impl Tool for Apps {
         "Open an installed desktop app by name, list the apps the user opens most, or find installed apps by kind (browser, music)."
     }
 
+    fn capability(&self) -> &'static str {
+        "open installed apps, find them by kind and list the ones the user opens most"
+    }
+
     fn schema(&self) -> Value {
         args_schema::<Args>()
     }

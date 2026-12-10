@@ -367,6 +367,10 @@ impl Tool for Weather {
         "Current weather and a short forecast for the user's location or a named place."
     }
 
+    fn capability(&self) -> &'static str {
+        "check the current weather and forecast here or anywhere else"
+    }
+
     fn schema(&self) -> Value {
         args_schema::<Args>()
     }

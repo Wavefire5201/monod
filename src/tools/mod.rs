@@ -212,8 +212,11 @@ impl ToolCtx {
 pub trait Tool {
     /// Function name shown to the model.
     fn name(&self) -> &'static str;
-    /// One-line description for the prompt.
+    /// One-line description for the tool schema.
     fn description(&self) -> &'static str;
+    /// What the tool lets the assistant do, as a lowercase verb phrase with no final period
+    /// ("set, list and cancel timers"); the system prompt joins these into its "You can:" line.
+    fn capability(&self) -> &'static str;
     /// JSON schema of the (flat) argument object.
     fn schema(&self) -> Value;
     /// Every action the tool offers.
@@ -293,6 +296,12 @@ impl Registry {
             .collect()
     }
 
+    /// Each tool's [`Tool::capability`], in prompt order.
+    #[must_use]
+    pub fn capabilities(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|t| t.capability()).collect()
+    }
+
     /// Every `(tool, action)` pair.
     #[must_use]
     pub fn all_actions(&self) -> Vec<(&str, &str)> {
@@ -316,6 +325,9 @@ mod tests {
         }
         fn description(&self) -> &'static str {
             "A test tool."
+        }
+        fn capability(&self) -> &'static str {
+            "poke things"
         }
         fn schema(&self) -> Value {
             json!({"type": "object", "properties": {"action": {"type": "string"}}})
@@ -347,6 +359,9 @@ mod tests {
         }
         fn description(&self) -> &'static str {
             "Another."
+        }
+        fn capability(&self) -> &'static str {
+            "go places"
         }
         fn schema(&self) -> Value {
             json!({"type": "object"})
@@ -438,6 +453,26 @@ mod tests {
         let mut r = Registry::new(Vec::new());
         r.register(Box::new(Dummy));
         assert_eq!(r.schemas().len(), 1);
+    }
+
+    #[test]
+    fn capabilities_follow_registration() {
+        assert_eq!(reg().capabilities(), ["poke things", "go places"]);
+        let mut r = Registry::new(vec![Box::new(Other)]);
+        assert_eq!(r.capabilities(), ["go places"]);
+        r.register(Box::new(Dummy));
+        assert_eq!(r.capabilities(), ["go places", "poke things"]);
+        assert!(Registry::new(Vec::new()).capabilities().is_empty());
+        let v1 = Registry::default_v1();
+        let caps = v1.capabilities();
+        assert_eq!(caps.len(), v1.schemas().len());
+        for c in caps {
+            assert!(
+                !c.is_empty() && !c.ends_with('.') && !c.contains(';'),
+                "{c:?}"
+            );
+            assert_eq!(c, c.trim());
+        }
     }
 
     #[test]

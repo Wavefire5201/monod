@@ -547,6 +547,10 @@ impl Tool for Timer {
         "Set, list or cancel timers and reminders; a timer speaks up when it is done."
     }
 
+    fn capability(&self) -> &'static str {
+        "set, list and cancel timers and reminders"
+    }
+
     fn schema(&self) -> Value {
         args_schema::<Args>()
     }
