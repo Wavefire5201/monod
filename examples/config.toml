@@ -17,6 +17,7 @@ embedder = "potion-base-8M"             # or "embeddinggemma-300m"
 
 [files]
 allow = ["~/Downloads", "~/Documents", "~/Pictures", "~/Videos", "~/Music", "~/Desktop"]
+write = ["~/Documents/Mono"]            # the only place mono creates or appends files
 
 [search]
 searxng_url = ""                        # empty: DuckDuckGo HTML

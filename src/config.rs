@@ -242,8 +242,10 @@ impl<'de> Deserialize<'de> for Profile {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Files {
-    /// Directories file tools may touch.
+    /// Directories file tools may read.
     pub allow: Vec<PathBuf>,
+    /// Directories `files.write` may create or append in; created on demand.
+    pub write: Vec<PathBuf>,
 }
 
 /// `[search]`.
@@ -308,6 +310,7 @@ impl Default for Files {
                 .iter()
                 .map(|d| PathBuf::from(format!("~/{d}")))
                 .collect(),
+            write: vec![PathBuf::from("~/Documents/Mono")],
         }
     }
 }
@@ -483,7 +486,7 @@ impl Config {
                 p.key_file = Some(expand(f, home.as_deref())?);
             }
         }
-        for a in &mut cfg.files.allow {
+        for a in cfg.files.allow.iter_mut().chain(&mut cfg.files.write) {
             *a = expand(a, home.as_deref())?;
         }
         let loc = &mut cfg.location;
@@ -868,6 +871,7 @@ model = \"other\"
 key_file = \"~/k\"
 [files]
 allow = [\"~/a\"]
+write = [\"~/w\"]
 ",
         )
         .unwrap();
@@ -877,6 +881,7 @@ allow = [\"~/a\"]
             Some(Path::new(&format!("{home}/k")))
         );
         assert_eq!(c.files.allow, [PathBuf::from(format!("{home}/a"))]);
+        assert_eq!(c.files.write, [PathBuf::from(format!("{home}/w"))]);
     }
 
     #[test]
@@ -888,6 +893,12 @@ allow = [\"~/a\"]
         .unwrap();
         assert_eq!(c.location.name.as_deref(), Some("Lisbon"));
         assert_eq!(c.files.allow.len(), 6);
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            c.files.write,
+            [PathBuf::from(format!("{home}/Documents/Mono"))]
+        );
+        assert_eq!(Files::default().write, [PathBuf::from("~/Documents/Mono")]);
         assert!(c.search.searxng_url.is_none());
     }
 
