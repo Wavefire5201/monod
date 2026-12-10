@@ -15,14 +15,28 @@ use mono::tools::{
     CmdOutput, CommandRunner, EchoConfirm, FakeRunner, RealRunner, Registry, ToolCtx,
 };
 
+const USAGE: &str = "usage: monod [--version | --help]\n\
+    Runs the mono daemon on $XDG_RUNTIME_DIR/mono/mono.sock (config: $XDG_CONFIG_HOME/mono/config.toml).";
+
 /// How long shutdown waits for actions already running.
 const DRAIN: Duration = Duration::from_secs(5);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("monod {}", mono::VERSION);
-        return ExitCode::SUCCESS;
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--version") => {
+            println!("monod {}", mono::VERSION);
+            return ExitCode::SUCCESS;
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Some(_) => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
     }
     mono::telemetry::init();
     let paths = match Paths::from_env() {
