@@ -165,7 +165,7 @@ expression: pretty
             "type": "string"
           },
           "label": {
-            "description": "For set: what it is for (\"tea\"), at most 60 characters.",
+            "description": "For set: what the timer is for; omit when no purpose was given; never the duration or the word timer. At most 60 characters.",
             "type": "string"
           },
           "seconds": {

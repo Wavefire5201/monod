@@ -45,7 +45,11 @@ struct Args {
     seconds: Option<u32>,
     /// For set: clock time today or tomorrow, 24-hour "HH:MM". Give this or `seconds`.
     at: Option<String>,
-    /// For set: what it is for ("tea"), at most 60 characters.
+    // One line: a doc comment's line break would reach the schema.
+    #[schemars(
+        description = "For set: what the timer is for; omit when no purpose was given; never the \
+                       duration or the word timer. At most 60 characters."
+    )]
     label: Option<String>,
     /// For cancel: the timer's label or unit name; optional when only one exists.
     id: Option<String>,
@@ -1096,5 +1100,10 @@ mod tests {
         assert_eq!(t.tier("list"), Some(Tier::Read));
         assert_eq!(t.tier("nope"), None);
         assert!(t.schema().get("properties").is_some());
+        assert_eq!(
+            t.schema()["properties"]["label"]["description"],
+            "For set: what the timer is for; omit when no purpose was given; never the duration \
+             or the word timer. At most 60 characters."
+        );
     }
 }
