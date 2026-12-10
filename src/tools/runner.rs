@@ -1,6 +1,6 @@
 //! Command execution behind a trait: real processes and a scripted fake.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
@@ -42,21 +42,24 @@ pub trait CommandRunner {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RealRunner;
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> String {
-    let mut buf = Vec::new();
+/// Reads `r` to EOF into `buf`, keeping at most `CAP` bytes.
+async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R, buf: &RefCell<Vec<u8>>) {
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             // Keep draining past the cap so the child never blocks on a full pipe.
             Ok(n) => {
-                let room = CAP.saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..n.min(room)]);
+                let mut b = buf.borrow_mut();
+                let room = CAP.saturating_sub(b.len());
+                b.extend_from_slice(&chunk[..n.min(room)]);
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
 }
+
+/// How long to keep reading after the child exits; a background grandchild may hold the pipes.
+const GRACE: Duration = Duration::from_millis(100);
 
 impl CommandRunner for RealRunner {
     fn run<'a>(&'a self, argv: &'a [String], timeout: Duration) -> RunFuture<'a> {
@@ -81,25 +84,39 @@ impl CommandRunner for RealRunner {
             let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
                 return Err(ToolError::Failed("no pipes".into()));
             };
-            let work = async {
-                let (so, se, st) = tokio::join!(read_capped(out), read_capped(err), child.wait());
-                (so, se, st)
+            let (so, se) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+            let done = Cell::new(false);
+            let readers = async {
+                tokio::join!(drain(out, &so), drain(err, &se));
+                done.set(true);
             };
-            if let Ok((stdout, stderr, st)) = Box::pin(tokio::time::timeout(timeout, work)).await {
-                let status = st
-                    .map_err(|e| ToolError::Failed(format!("wait {program}: {e}")))?
-                    .code()
-                    .unwrap_or(-1);
-                Ok(CmdOutput {
-                    status,
-                    stdout,
-                    stderr,
-                })
-            } else {
-                // `work` was dropped, releasing the borrow; kill and reap.
+            tokio::pin!(readers);
+            let exit = async {
+                loop {
+                    tokio::select! {
+                        st = child.wait() => return st,
+                        () = &mut readers, if !done.get() => {}
+                    }
+                }
+            };
+            let Ok(st) = tokio::time::timeout(timeout, exit).await else {
                 let _ = child.kill().await;
-                Err(ToolError::Timeout)
+                return Err(ToolError::Timeout);
+            };
+            let status = st
+                .map_err(|e| ToolError::Failed(format!("wait {program}: {e}")))?
+                .code()
+                .unwrap_or(-1);
+            // Exited: take what is buffered, waiting only briefly for stragglers.
+            if !done.get() {
+                let _ = tokio::time::timeout(GRACE, &mut readers).await;
             }
+            let text = |b: &RefCell<Vec<u8>>| String::from_utf8_lossy(&b.borrow()).into_owned();
+            Ok(CmdOutput {
+                status,
+                stdout: text(&so),
+                stderr: text(&se),
+            })
         })
     }
 
@@ -213,7 +230,15 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let mut pid = String::new();
+        for _ in 0..50 {
+            pid = std::fs::read_to_string(&pidfile).unwrap_or_default();
+            if !pid.trim().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!pid.trim().is_empty(), "pidfile never written");
         let proc = format!("/proc/{}", pid.trim());
         // Reaped, so the entry vanishes rather than lingering as a zombie.
         let deadline = Instant::now() + Duration::from_millis(300);
@@ -221,6 +246,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!Path::new(&proc).exists(), "child still present");
+    }
+
+    #[tokio::test]
+    async fn real_runner_background_holder() {
+        let t = Instant::now();
+        let out = RealRunner
+            .run(
+                &argv(&["sh", "-c", "sleep 5 & echo hi"]),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.status, out.stdout.as_str()), (0, "hi\n"));
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[tokio::test]
