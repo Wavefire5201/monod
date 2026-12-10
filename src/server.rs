@@ -13,13 +13,15 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Paths;
-use crate::protocol::{ClientMsg, ProtocolError, ServerMsg, decode, encode};
+use crate::protocol::{ClientMsg, ServerMsg, decode, encode};
 use crate::state::State;
 
 /// Longest accepted line, newline excluded.
 const MAX_LINE: usize = 64 * 1024;
 /// Per-client outgoing queue length.
 const QUEUE: usize = 64;
+/// Said for a line that is not a valid message.
+const BAD_REQUEST: &str = "I didn't understand that request.";
 
 /// Server errors.
 #[derive(Debug, Error)]
@@ -249,11 +251,9 @@ async fn client_task(id: ClientId, stream: UnixStream, state: Rc<State>, handler
             Ok(Line::Text(line)) => match decode(&line) {
                 Ok(msg) => handler.on_msg(id, msg, tx.clone()),
                 Err(e) => {
+                    // The detail is for the log; the client gets something speakable.
                     debug!(id = id.0, error = %e, "bad line");
-                    let msg = match e {
-                        ProtocolError::Version(_) | ProtocolError::Malformed(_) => e.to_string(),
-                    };
-                    if tx.send(error_msg(msg)).await.is_err() {
+                    if tx.send(error_msg(BAD_REQUEST.into())).await.is_err() {
                         break;
                     }
                 }

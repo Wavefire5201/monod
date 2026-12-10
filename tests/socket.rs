@@ -173,16 +173,15 @@ fn second_instance_refused() {
 fn bad_version() {
     let d = spawn();
     let mut c = Client::connect(&sock(d.dir.path()));
+    // Speakable, with the detail only in the log.
+    let said = ServerMsg::Error {
+        conv: None,
+        message: "I didn't understand that request.".into(),
+    };
     c.send_raw(r#"{"v":2,"type":"status"}"#);
-    match c.recv() {
-        ServerMsg::Error { conv, message } => {
-            assert_eq!(conv, None);
-            assert!(message.contains('2'), "{message}");
-        }
-        other => panic!("expected error, got {other:?}"),
-    }
+    assert_eq!(c.recv(), said);
     c.send_raw("not json");
-    assert!(matches!(c.recv(), ServerMsg::Error { .. }));
+    assert_eq!(c.recv(), said);
     c.send(&ClientMsg::Status);
     assert!(matches!(c.recv(), ServerMsg::Status(_)));
 }
@@ -521,4 +520,102 @@ fn doctor_setup_refuses_a_symlinked_key_file() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
     let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
+}
+
+/// Runs `bin` with `args` in `dir`'s environment; kills it after 5 s (a daemon that started).
+fn run_briefly(bin: &str, dir: &Path, args: &[&str], path: Option<&str>) -> std::process::Output {
+    let mut cmd = env_cmd(bin, dir);
+    if let Some(p) = path {
+        cmd.env("PATH", p);
+    }
+    let child = cmd
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    let watchdog = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+    });
+    let out = child.wait_with_output().unwrap();
+    drop(watchdog);
+    out
+}
+
+#[test]
+fn monod_help_and_unknown_args() {
+    let dir = prepare();
+    let out = run_briefly(env!("CARGO_BIN_EXE_monod"), dir.path(), &["--help"], None);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: monod"));
+    let out = run_briefly(env!("CARGO_BIN_EXE_monod"), dir.path(), &["--bogus"], None);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage: monod"));
+    assert!(!sock(dir.path()).exists(), "monod started");
+}
+
+/// A `notify-send` that sleeps `delay` seconds, then records its argv in `dir/notified`.
+fn fake_notify(dir: &Path, delay: u32) -> String {
+    let bin = dir.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("notify-send");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep {delay}\necho \"$@\" >> '{}'\n",
+            dir.join("notified").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[test]
+fn monoctl_announce_notify_announces_first() {
+    let d = spawn();
+    let path = fake_notify(d.dir.path(), 2);
+    let mut c = Client::connect(&sock(d.dir.path()));
+    c.send(&ClientMsg::Status);
+    assert!(matches!(c.recv(), ServerMsg::Status(_)));
+    let t = Instant::now();
+    let child = env_cmd(env!("CARGO_BIN_EXE_monoctl"), d.dir.path())
+        .env("PATH", &path)
+        .args(["announce", "--notify", "tea", "Tea is done."])
+        .spawn()
+        .unwrap();
+    assert_eq!(
+        c.recv(),
+        ServerMsg::Announce {
+            text: "Tea is done.".into()
+        }
+    );
+    // A slow notification daemon does not hold up the spoken announce.
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let notified = std::fs::read_to_string(d.dir.path().join("notified")).unwrap();
+    assert!(notified.contains("tea Tea is done."), "{notified}");
+}
+
+#[test]
+fn monoctl_announce_notify_without_daemon_still_notifies() {
+    let dir = prepare();
+    let path = fake_notify(dir.path(), 0);
+    let out = run_briefly(
+        env!("CARGO_BIN_EXE_monoctl"),
+        dir.path(),
+        &["announce", "--notify", "tea", "Tea is done."],
+        Some(&path),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("monod isn't running"));
+    let notified = std::fs::read_to_string(dir.path().join("notified")).unwrap();
+    assert!(notified.contains("Tea is done."), "{notified}");
 }
