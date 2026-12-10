@@ -60,6 +60,17 @@ pub enum LlmError {
     Cancelled,
 }
 
+/// Installs rustls' ring provider once; every `reqwest` client needs it first.
+pub fn install_crypto() {
+    static PROVIDER: Once = Once::new();
+    // Err means another provider is already installed, which is fine. The
+    // ring provider lacks post-quantum key exchange, acceptable here.
+    PROVIDER.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// HTTP client for OpenAI-compatible `chat/completions` streams.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -72,13 +83,7 @@ impl Client {
     /// # Errors
     /// The TLS backend failed to initialise.
     pub fn new() -> Result<Self, LlmError> {
-        static PROVIDER: Once = Once::new();
-        // Err means another provider is already installed, which is fine. The
-        // ring provider lacks post-quantum key exchange, acceptable here.
-        PROVIDER.call_once(|| {
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        install_crypto();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .build()
