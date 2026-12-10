@@ -36,9 +36,11 @@ impl Router {
 
     /// Streams one model turn into `tx`; returns the provider that answered.
     ///
-    /// No first delta (text or tool-call fragment) within the provider's `first_token_timeout`, or an error
-    /// before the first event, drops that request and retries once on the next
-    /// usable provider in `order`. Errors after the first event are returned.
+    /// No first delta (text, reasoning or tool-call fragment) within the provider's
+    /// `first_token_timeout`, or an error before the first event, drops that request and
+    /// retries once on the next usable provider in `order`. The last attempt has nothing to
+    /// fall back to, so it waits until the caller's turn timeout instead. Errors after the
+    /// first event are returned.
     ///
     /// # Errors
     /// The last provider's error, [`LlmError::NoProvider`] when none is usable,
@@ -51,7 +53,7 @@ impl Router {
     ) -> Result<String, LlmError> {
         let mut from = 0;
         let mut last = LlmError::NoProvider;
-        for _ in 0..MAX_ATTEMPTS {
+        for n in 0..MAX_ATTEMPTS {
             let picked = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(LlmError::Cancelled),
@@ -62,7 +64,8 @@ impl Router {
             let Some(p) = self.cfg.providers.get(&name) else {
                 break;
             };
-            match self.attempt(p, body.clone(), &tx, &cancel).await {
+            let last_try = n + 1 == MAX_ATTEMPTS || !self.has_provider_after(from);
+            match self.attempt(p, body.clone(), &tx, &cancel, last_try).await {
                 Ok(()) => return Ok(name),
                 Err(Failure::Fatal(e)) => return Err(e),
                 Err(Failure::Retry(e)) => {
@@ -72,6 +75,15 @@ impl Router {
             }
         }
         Err(last)
+    }
+
+    /// Whether any configured provider sits at or after position `from` in `order`.
+    fn has_provider_after(&self, from: usize) -> bool {
+        self.cfg
+            .order
+            .iter()
+            .skip(from)
+            .any(|n| self.cfg.providers.contains_key(n))
     }
 
     /// First usable provider at or after position `from` in `order`.
@@ -112,13 +124,14 @@ impl Router {
     }
 
     /// One request; the in-flight future is dropped (closing the connection)
-    /// on every early return.
+    /// on every early return. `last_try` disables the first-token deadline.
     async fn attempt(
         &self,
         p: &Provider,
         body: Value,
         tx: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
+        last_try: bool,
     ) -> Result<(), Failure> {
         let key = p.key().map_err(|e| {
             tracing::warn!(error = %e, "model key unavailable");
@@ -146,7 +159,7 @@ impl Router {
                 }
                 // Any parsed delta counts: a tool-call-only reply emits nothing until complete.
                 () = progress.notified(), if !alive => alive = true,
-                () = sleep_until(deadline), if !alive => {
+                () = sleep_until(deadline), if !alive && !last_try => {
                     return Err(Failure::Retry(LlmError::Timeout));
                 }
             }

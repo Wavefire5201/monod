@@ -374,3 +374,35 @@ async fn tool_call_fragments_count_as_first_token() {
     );
     assert!(c.requests().is_empty(), "must not fall back");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn last_provider_waits_past_first_token_timeout() {
+    // Local is busy, so CPA is the last attempt: a slow first token must not fail the turn.
+    let l = Fake::start(Script::default().slots(busy())).await;
+    let mut script = Script::text(&["late"]);
+    script.chunks[0].0 = Duration::from_millis(600);
+    let c = Fake::start(script).await;
+    let cp = provider(&c, "gpt-5.6-luna", false, Duration::from_millis(200));
+    let (res, evs) = turn(&router(local(&l), cp, 0)).await;
+    assert_eq!(res.unwrap(), "cpa");
+    assert_eq!(evs[0], text("late"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reasoning_deltas_count_as_first_token() {
+    // Reasoning arrives at once, the answer only after the first-token timeout.
+    let reasoning = format!(
+        "data: {}\n\n",
+        json!({"choices": [{"delta": {"reasoning_content": "thinking"}}]})
+    );
+    let mut script = Script::text(&["answer"]);
+    script.chunks.insert(0, (Duration::ZERO, reasoning));
+    script.chunks[1].0 = Duration::from_millis(600);
+    let l = Fake::start(script).await;
+    let c = Fake::start(Script::text(&["cloud"])).await;
+    let lp = provider(&l, "qwen4", true, Duration::from_millis(300));
+    let (res, evs) = turn(&router(lp, cpa(&c), 0)).await;
+    assert_eq!(res.unwrap(), "local");
+    assert_eq!(evs[0], text("answer"), "reasoning is never text: {evs:?}");
+    assert!(c.requests().is_empty(), "must not fall back");
+}

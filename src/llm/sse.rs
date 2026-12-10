@@ -84,13 +84,14 @@ impl SseParser {
             return;
         };
         let delta = choice.get("delta");
-        // A role-only first chunk (`content: null` or `""`) is not progress.
+        // A role-only first chunk (`content: null` or `""`) is not progress; reasoning is
+        // progress but never text.
         let real = |k: &str| match delta.and_then(|d| d.get(k)) {
             Some(Value::String(s)) => !s.is_empty(),
             Some(Value::Array(a)) => !a.is_empty(),
             _ => false,
         };
-        if real("content") || real("tool_calls") {
+        if real("content") || real("tool_calls") || real("reasoning_content") || real("reasoning") {
             self.progress = true;
         }
         if let Some(t) = delta
@@ -205,6 +206,18 @@ mod tests {
         assert!(evs.is_empty());
         assert!(p.take_progress());
         assert!(!p.take_progress());
+    }
+
+    #[test]
+    fn reasoning_is_progress_never_text() {
+        let mut p = SseParser::default();
+        for raw in [
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"hmm\"}}]}\n",
+        ] {
+            assert!(p.feed(raw.as_bytes()).is_empty(), "{raw}");
+            assert!(p.take_progress(), "{raw}");
+        }
     }
 
     #[test]
