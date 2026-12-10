@@ -14,6 +14,20 @@ Tools: `media` (playerctl, wpctl), `apps`, `weather` (Open-Meteo), `timer` (syst
 cargo build --release   # target/release/{monod,monoctl}
 ```
 
+## Requirements
+
+- `playerctl`, `wpctl`, `notify-send` and `systemd-run`. `uwsm` launches apps when present,
+  otherwise `gtk-launch`.
+- `/usr/bin/brave` for the browser tool's headless agent profile (`[browser] engine`).
+- [agent-browser](https://github.com/vercel-labs/agent-browser) 0.45.0 on `PATH`
+  (`[browser] agent_browser`). Either install `agent-browser-bin` from the AUR, or, without root, download the
+  release binary `agent-browser-linux-x64`. Check its sha256 against
+  `5eff2baaabb337ec728e4571ccfb228ad1fb6babce529fcaf7a6062fcdec6087`, then
+  `install -m 755` it to `~/.local/lib/agent-browser/agent-browser` and symlink it from
+  `~/.local/bin`. Don't run `agent-browser install`: mono uses Brave, not a downloaded Chrome.
+
+`monoctl doctor` checks the tools in the first item.
+
 ## Install
 
 ```sh
@@ -26,9 +40,6 @@ systemctl --user enable --now mono.service
 The unit is bound to `graphical-session.target`, and `monod` needs the session's environment
 (`WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`) in the user manager. uwsm imports it; elsewhere run
 `systemctl --user import-environment WAYLAND_DISPLAY` from the compositor's startup.
-
-Requires `playerctl`, `wpctl`, `notify-send` and `systemd-run`; `uwsm` is used to launch apps when
-present, otherwise `gtk-launch`. `monoctl doctor` checks all of them.
 
 ## Sandbox
 
