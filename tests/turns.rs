@@ -645,9 +645,133 @@ async fn fast_exchange_is_history_and_near_misses_go_to_the_model() {
     ));
     let sent = fake.requests()[0]["messages"].as_array().unwrap().clone();
     let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["system", "user", "assistant", "user"], "{sent:?}");
-    assert_eq!(sent[2]["content"], "Volume's at 30 percent.");
+    // Stored like an agent turn, so the model sees that actions come from tool calls.
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "assistant", "user"],
+        "{sent:?}"
+    );
     assert!(sent[1]["content"].as_str().unwrap().ends_with("volume 30"));
+    let call = &sent[2]["tool_calls"][0];
+    let id = call["id"].as_str().unwrap();
+    assert!(id.starts_with("fast-"), "{call}");
+    assert_eq!(call["type"], "function");
+    assert_eq!(call["function"]["name"], "media");
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args, json!({"action": "volume", "op": "set", "level": 30}));
+    assert_eq!(sent[3]["tool_call_id"], id);
+    assert_eq!(sent[3]["content"], "Volume's at 30 percent.");
+    assert_eq!(sent[4]["content"], "Volume's at 30 percent.");
+}
+
+#[tokio::test]
+async fn compound_request_skips_the_template() {
+    let fake = Fake::start_seq(vec![
+        Script::tool(
+            "media",
+            &args(&json!({"action": "volume", "op": "set", "level": 100})),
+        ),
+        Script::text(&["Volume's at 100, and it's 3 PM."]),
+    ])
+    .await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask(
+        "c1",
+        "now put the volume back to 100 and tell me what time it is",
+    )
+    .await;
+    let msgs = c.turn().await;
+    assert_eq!(done_text(&msgs), "Volume's at 100, and it's 3 PM.");
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn single_request_keeps_the_template() {
+    let fake = Fake::start(Script::tool(
+        "media",
+        &args(&json!({"action": "control", "command": "pause"})),
+    ))
+    .await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "hold the music please").await;
+    let msgs = c.turn().await;
+    assert_eq!(done_text(&msgs), "Paused.");
+    assert!(matches!(
+        msgs.last(),
+        Some(ServerMsg::Done {
+            served_by: ServedBy::Local,
+            ..
+        })
+    ));
+    assert_eq!(fake.requests().len(), 1);
+}
+
+/// A reply cut off by `max_tokens`.
+fn cut_off(text: &str) -> Script {
+    Script {
+        chunks: vec![
+            (Duration::ZERO, sse_text(text)),
+            (Duration::ZERO, fake_llm::sse_finish("length")),
+            (Duration::ZERO, "data: [DONE]\n\n".into()),
+        ],
+        ..Script::default()
+    }
+}
+
+#[tokio::test]
+async fn cut_off_reply_ends_at_the_last_sentence() {
+    let fake = Fake::start_seq(vec![
+        cut_off("A transformer reads all words at once. Each layer weighs the"),
+        cut_off("no sentence end here"),
+        Script::text(&["ok"]),
+    ])
+    .await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "explain transformers").await;
+    assert_eq!(
+        done_text(&c.turn().await),
+        "A transformer reads all words at once."
+    );
+    c.ask("c1", "again").await;
+    assert_eq!(done_text(&c.turn().await), "no sentence end here");
+    c.ask("c1", "thanks").await;
+    c.turn().await;
+    let sent = fake.requests()[2]["messages"].as_array().unwrap().clone();
+    assert_eq!(sent[2]["content"], "A transformer reads all words at once.");
+}
+
+#[tokio::test]
+async fn empty_reply_is_spoken_as_a_fallback() {
+    let fake = Fake::start(Script::text(&[])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "hm").await;
+    let msgs = c.turn().await;
+    assert_eq!(done_text(&msgs), "Sorry, I didn't get an answer.");
+    assert_eq!(deltas(&msgs), ["Sorry, I didn't get an answer."]);
+}
+
+#[tokio::test]
+async fn status_reports_the_last_slot_probe() {
+    let fake = Fake::start(Script::text(&["Hi."])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.send(&ClientMsg::Status).await;
+    match c.recv().await {
+        ServerMsg::Status(s) => assert!(!s.slot_free, "no probe yet"),
+        other => panic!("{other:?}"),
+    }
+    c.ask("c1", "hi").await;
+    c.turn().await;
+    c.send(&ClientMsg::Status).await;
+    match c.recv().await {
+        ServerMsg::Status(s) => assert!(s.slot_free),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

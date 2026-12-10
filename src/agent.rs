@@ -30,6 +30,8 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Error reasons fed back to the model are cut to this many characters.
 const REASON_MAX: usize = 200;
+/// Said when the model's reply has no words.
+const EMPTY_REPLY: &str = "Sorry, I didn't get an answer.";
 
 /// Why a turn ended without `done`. `Display` is the speakable message.
 #[derive(Debug, thiserror::Error)]
@@ -123,6 +125,8 @@ pub struct AgentCtx {
     pub turn_timeout: Duration,
     /// Running act and confirm-tier calls.
     pub inflight: Rc<Inflight>,
+    /// Last synthetic tool-call id given to a fast-path turn.
+    fast_ids: Cell<u64>,
 }
 
 impl AgentCtx {
@@ -146,6 +150,7 @@ impl AgentCtx {
             confirm_timeout: TestOverrides::secs(t.confirm_timeout, CONFIRM_TIMEOUT),
             turn_timeout: TestOverrides::secs(t.turn_timeout, TURN_TIMEOUT),
             inflight: Rc::default(),
+            fast_ids: Cell::new(0),
         }
     }
 }
@@ -215,23 +220,80 @@ pub async fn run_turn(
     })
 }
 
-/// What a fast-path tool result means: the reply to speak, or `None` to hand the original text
-/// to the agent. Only errors raised before anything ran (bad arguments, nothing found) fall
-/// through; after an action ran, the turn ends so it cannot run twice.
-fn fast_outcome(r: Result<ToolOutput, ToolError>) -> Option<String> {
+/// What a fast-path tool result means: the reply to speak and the tool message for history,
+/// or `None` to hand the original text to the agent. Only errors raised before anything ran
+/// (bad arguments, nothing found) fall through; after an action ran, the turn ends so it
+/// cannot run twice.
+fn fast_outcome(r: Result<ToolOutput, ToolError>) -> Option<(String, String)> {
     match r {
-        Ok(o) => Some(
-            o.template
+        Ok(o) => {
+            let content = tool_content(&o);
+            let said = o
+                .template
                 .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "Done.".into()),
-        ),
+                .unwrap_or_else(|| "Done.".into());
+            Some((said, content))
+        }
         Err(ToolError::BadArgs(_) | ToolError::NotFound(_)) => None,
-        Err(e) => Some(e.to_string()),
+        Err(e) => Some((e.to_string(), format!("error: {e}"))),
     }
+}
+
+/// The tool message for a successful call: its text, wrapped when it carries outside text.
+fn tool_content(out: &ToolOutput) -> String {
+    let text = if out.text.is_empty() {
+        "done"
+    } else {
+        out.text.as_str()
+    };
+    match &out.untrusted {
+        Some(src) => wrap_untrusted(src, text),
+        None => text.to_owned(),
+    }
+}
+
+/// Whether `text` asks for more than one thing or asks a question, so a tool's template
+/// cannot be the whole answer.
+fn wants_more(text: &str) -> bool {
+    const JOINERS: &[&str] = &["and", "then", "also", "plus"];
+    const QUESTION: &[&str] = &[
+        "what", "when", "where", "who", "why", "how", "which", "are", "do", "does", "can", "could",
+        "will",
+    ];
+    if text.contains('?') {
+        return true;
+    }
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words
+        .iter()
+        .any(|w| JOINERS.contains(&w.as_str()) || QUESTION.contains(&w.as_str()))
+        || words.windows(2).any(|p| p[0] == "is" && p[1] == "it")
+}
+
+/// `text` up to its last complete sentence, or all of it when it has none.
+fn last_sentence(text: &str) -> &str {
+    let mut end = None;
+    let mut it = text.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if matches!(c, '.' | '!' | '?') && it.peek().is_none_or(|(_, n)| n.is_whitespace()) {
+            end = Some(i + c.len_utf8());
+        }
+    }
+    end.map_or(text, |e| &text[..e])
 }
 
 fn ms(d: Duration) -> u32 {
     u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// A tool call the fast path ran, and its tool message.
+struct FastRan {
+    call: ToolCall,
+    content: String,
 }
 
 /// What to do with one tool call after validation.
@@ -321,17 +383,34 @@ impl Run<'_> {
         let block = context_block(&now, ctx.location.as_deref(), None, &[]);
         tracing::debug!(conv = self.conv, text, "ask");
         let mut msgs = vec![json!({"role": "user", "content": user_message(&block, text)})];
-        if let Some(reply) = self.fast(text).await? {
-            // A plain exchange, so "a bit louder" next turn has context.
+        if let Some((reply, call)) = self.fast(text).await? {
+            // Stored like an agent turn: a plain "Timer set." would teach the model to claim
+            // actions without calling a tool.
+            if let Some(c) = call {
+                msgs.push(assistant_calls("", std::slice::from_ref(&c.call)));
+                msgs.push(json!({"role": "tool", "tool_call_id": c.call.id, "content": c.content}));
+            }
             msgs.push(json!({"role": "assistant", "content": reply}));
             return Ok((msgs, FAST.to_owned()));
         }
         let mut provider = String::new();
         for round in 1..=MAX_ROUNDS {
             self.rounds = round;
-            let (said, calls, p) = self.stream(self.body(history, &msgs)).await?;
+            let (mut said, calls, p, finish) = self.stream(self.body(history, &msgs)).await?;
             provider = p;
             if calls.is_empty() {
+                if finish == "length" {
+                    // Cut off by `max_tokens`: end on the last whole sentence.
+                    let cut = said.len() - last_sentence(&said).len();
+                    if cut > 0 {
+                        said.truncate(said.len() - cut);
+                        self.spoken.truncate(self.spoken.len() - cut);
+                    }
+                }
+                if plain(&said).trim().is_empty() {
+                    self.say(EMPTY_REPLY).await?;
+                    EMPTY_REPLY.clone_into(&mut said);
+                }
                 msgs.push(json!({"role": "assistant", "content": said}));
                 return Ok((msgs, provider));
             }
@@ -350,7 +429,7 @@ impl Run<'_> {
             for (c, r) in calls.iter().zip(&results) {
                 msgs.push(json!({"role": "tool", "tool_call_id": c.id, "content": r.content}));
             }
-            if results.iter().all(|r| r.template.is_some()) {
+            if !wants_more(text) && results.iter().all(|r| r.template.is_some()) {
                 let t: Vec<&str> = results
                     .iter()
                     .filter_map(|r| r.template.as_deref())
@@ -367,10 +446,10 @@ impl Run<'_> {
         Ok((msgs, provider))
     }
 
-    /// The fast path (spec §9): the spoken reply when a deterministic command ran with no
-    /// model. A tool that fails or has nothing to say returns `None`, so the agent loop takes
-    /// the original text.
-    async fn fast(&mut self, text: &str) -> Result<Option<String>, TurnError> {
+    /// The fast path (spec §9): the spoken reply, and the call that ran if any, when a
+    /// deterministic command ran with no model. A tool that fails before acting returns
+    /// `None`, so the agent loop takes the original text.
+    async fn fast(&mut self, text: &str) -> Result<Option<(String, Option<FastRan>)>, TurnError> {
         let ctx = self.ctx;
         let index = match ctx.tools.apps() {
             Some(apps) if fastpath::wants_apps(text) => apps.index().await.ok(),
@@ -386,8 +465,8 @@ impl Run<'_> {
         let Some(call) = fastpath::parse_with(text, index, || (ctx.tool_ctx.clock)()) else {
             return Ok(None);
         };
-        let reply = match call {
-            FastCall::Answer(a) => a,
+        let (reply, ran) = match call {
+            FastCall::Answer(a) => (a, None),
             FastCall::Tool { tool, args } => {
                 let Some(t) = ctx.tools.get(tool) else {
                     return Ok(None);
@@ -401,14 +480,24 @@ impl Run<'_> {
                 }
                 let label = t.label(&args);
                 self.tool_event(tool, &args, &label).await?;
+                let arguments = args.to_string();
                 match fast_outcome(self.run_shielded(tool, args).await) {
-                    Some(reply) => reply,
+                    Some((reply, content)) => {
+                        let n = ctx.fast_ids.get() + 1;
+                        ctx.fast_ids.set(n);
+                        let call = ToolCall {
+                            id: format!("fast-{n}"),
+                            name: tool.to_owned(),
+                            arguments,
+                        };
+                        (reply, Some(FastRan { call, content }))
+                    }
                     None => return Ok(None),
                 }
             }
         };
         self.say(&reply).await?;
-        Ok(Some(reply))
+        Ok(Some((reply, ran)))
     }
 
     fn body(&self, history: &VecDeque<Value>, msgs: &[Value]) -> Value {
@@ -441,8 +530,11 @@ impl Run<'_> {
         self.push_spoken(text, true).await
     }
 
-    /// One model request: returns its text, tool calls and provider.
-    async fn stream(&mut self, body: Value) -> Result<(String, Vec<ToolCall>, String), TurnError> {
+    /// One model request: returns its text, tool calls, provider and finish reason.
+    async fn stream(
+        &mut self,
+        body: Value,
+    ) -> Result<(String, Vec<ToolCall>, String, String), TurnError> {
         let ctx = self.ctx;
         let (tx, mut rx) = mpsc::channel(32);
         let t0 = Instant::now();
@@ -451,6 +543,7 @@ impl Run<'_> {
         let mut result = None;
         let mut said = String::new();
         let mut calls = Vec::new();
+        let mut finish = String::new();
         loop {
             tokio::select! {
                 r = &mut fut, if result.is_none() => result = Some(r),
@@ -466,7 +559,7 @@ impl Run<'_> {
                             self.push_spoken(&t, new_part).await?;
                         }
                         Event::ToolCall(c) => calls.push(c),
-                        Event::Finish(_) => {}
+                        Event::Finish(r) => finish = r,
                     }
                 }
             }
@@ -477,7 +570,7 @@ impl Run<'_> {
         };
         self.model += t0.elapsed();
         match result {
-            Ok(provider) => Ok((said, calls, provider)),
+            Ok(provider) => Ok((said, calls, provider, finish)),
             Err(LlmError::Cancelled) => Err(TurnError::Cancelled),
             Err(e) => {
                 tracing::warn!(error = ?e, "no model answered");
@@ -651,8 +744,8 @@ impl Run<'_> {
         label: &str,
     ) -> Result<CallResult, TurnError> {
         match o {
-            Ok(out) => {
-                if let Some((kind, r)) = out.display {
+            Ok(mut out) => {
+                if let Some((kind, r)) = out.display.take() {
                     self.emit(ServerMsg::Display {
                         conv: self.conv.to_owned(),
                         kind,
@@ -660,15 +753,7 @@ impl Run<'_> {
                     })
                     .await?;
                 }
-                let text = if out.text.is_empty() {
-                    "done".to_owned()
-                } else {
-                    out.text
-                };
-                let content = match out.untrusted {
-                    Some(src) => wrap_untrusted(&src, &text),
-                    None => text,
-                };
+                let content = tool_content(&out);
                 if !self.did.iter().any(|d| d == label) {
                     self.did.push(label.to_owned());
                 }
@@ -726,9 +811,10 @@ mod tests {
             template: t.map(Into::into),
             ..ToolOutput::default()
         };
-        assert_eq!(said(Ok(out(Some("Paused.")))).as_deref(), Some("Paused."));
-        assert_eq!(said(Ok(out(None))).as_deref(), Some("Done."));
-        assert_eq!(said(Ok(out(Some("  ")))).as_deref(), Some("Done."));
+        let spoken = |r| said(r).map(|(s, _)| s);
+        assert_eq!(spoken(Ok(out(Some("Paused.")))).as_deref(), Some("Paused."));
+        assert_eq!(spoken(Ok(out(None))).as_deref(), Some("Done."));
+        assert_eq!(spoken(Ok(out(Some("  ")))).as_deref(), Some("Done."));
         assert_eq!(said(Err(ToolError::BadArgs("x".into()))), None);
         assert_eq!(said(Err(ToolError::NotFound("an app".into()))), None);
         for e in [
@@ -737,8 +823,47 @@ mod tests {
             ToolError::NoPlayer,
             ToolError::Unavailable("x".into()),
         ] {
-            assert_eq!(said(Err(e.clone())), Some(e.to_string()));
+            assert_eq!(
+                said(Err(e.clone())),
+                Some((e.to_string(), format!("error: {e}")))
+            );
         }
+    }
+
+    #[test]
+    fn wants_more_spots_compound_requests_and_questions() {
+        for t in [
+            "now put the volume back to 100 and tell me what time it is",
+            "pause the music then skip",
+            "set a timer, also turn it up",
+            "volume up plus next song",
+            "is it raining",
+            "can you pause",
+            "how loud is it",
+            "turn it up?",
+            "What's playing",
+        ] {
+            assert!(wants_more(t), "{t}");
+        }
+        for t in [
+            "pause the music",
+            "set a timer for 10 minutes for tea",
+            "volume 30",
+            "skip this song",
+            "android",
+        ] {
+            assert!(!wants_more(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn last_sentence_trims_a_cut_reply() {
+        assert_eq!(last_sentence("One. Two is cut"), "One.");
+        assert_eq!(last_sentence("Really? Yes! And then"), "Really? Yes!");
+        assert_eq!(last_sentence("It is 3.5 metres. Then"), "It is 3.5 metres.");
+        assert_eq!(last_sentence("no end here"), "no end here");
+        assert_eq!(last_sentence("Done."), "Done.");
+        assert_eq!(last_sentence(""), "");
     }
 
     use super::*;
