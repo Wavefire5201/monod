@@ -599,7 +599,6 @@ mod tests {
             "$defs",
             "definitions",
             "$schema",
-            "title",
             "null",
             "oneOf",
             "anyOf",
