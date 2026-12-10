@@ -1,8 +1,8 @@
 //! Unix-socket server: JSON lines, one task per client.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream as StdStream;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
 use thiserror::Error;
@@ -89,28 +89,52 @@ impl Handler for BasicHandler {
     }
 }
 
-/// Create the runtime dir (0700), refuse if a live monod owns the socket, replace a stale one,
-/// then bind and chmod 0600.
+/// A bound listener plus the lock that makes us the only owner of the socket path.
+pub struct Bound {
+    /// The listening socket.
+    pub listener: UnixListener,
+    /// Held for the process lifetime; dropping it releases the lock.
+    _lock: File,
+}
+
+/// Create the runtime dir (0700), take an exclusive lock on `mono.lock`, replace any socket file
+/// (stale by definition once we hold the lock), then bind and chmod 0600.
 ///
 /// # Errors
-/// [`ServerError::AlreadyRunning`] when a connect succeeds; [`ServerError::Io`] otherwise.
-/// Must be called inside a tokio runtime.
-pub fn bind(paths: &Paths) -> Result<UnixListener, ServerError> {
+/// [`ServerError::AlreadyRunning`] when another process holds the lock; [`ServerError::Io`]
+/// otherwise. Must be called inside a tokio runtime.
+pub fn bind(paths: &Paths) -> Result<Bound, ServerError> {
     let dir = &paths.runtime;
     std::fs::create_dir_all(dir).map_err(io_err("creating runtime dir"))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         .map_err(io_err("chmod runtime dir"))?;
     let path = dir.join("mono.sock");
-    if std::fs::symlink_metadata(&path).is_ok() {
-        if StdStream::connect(&path).is_ok() {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("mono.lock"))
+        .map_err(io_err("opening lock file"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
             return Err(ServerError::AlreadyRunning(path.display().to_string()));
         }
-        std::fs::remove_file(&path).map_err(io_err("removing stale socket"))?;
+        Err(TryLockError::Error(e)) => return Err(io_err("locking")(e)),
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => debug!("removed stale socket"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("removing stale socket")(e)),
     }
     let listener = UnixListener::bind(&path).map_err(io_err("bind"))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(io_err("chmod socket"))?;
-    Ok(listener)
+    Ok(Bound {
+        listener,
+        _lock: lock,
+    })
 }
 
 /// Our effective uid: the owner of `/proc/self` (no `unsafe`, no extra crate).
@@ -131,7 +155,7 @@ pub fn peer_allowed(peer_uid: u32, own_uid: u32) -> bool {
 /// # Errors
 /// Bind, signal or accept setup failures.
 pub async fn serve(state: Rc<State>, handler: Rc<dyn Handler>) -> Result<(), ServerError> {
-    let listener = bind(&state.paths)?;
+    let Bound { listener, _lock } = bind(&state.paths)?;
     let sock_path = state.paths.runtime.join("mono.sock");
     let uid = own_uid().map_err(io_err("reading own uid"))?;
     let mut term = signal(SignalKind::terminate()).map_err(io_err("signal"))?;

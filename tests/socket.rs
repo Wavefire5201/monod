@@ -290,3 +290,44 @@ fn sigterm_removes_socket() {
     assert!(status.success(), "{status:?}");
     assert!(!sock(d.dir.path()).exists());
 }
+
+#[test]
+fn concurrent_start_one_wins() {
+    let dir = prepare();
+    let mut kids: Vec<Daemon> = (0..2)
+        .map(|_| Daemon {
+            child: env_cmd(env!("CARGO_BIN_EXE_monod"), dir.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            dir: TempDir::new().unwrap(),
+        })
+        .collect();
+    let end = Instant::now() + Duration::from_secs(5);
+    let loser = loop {
+        if let Some(i) = kids
+            .iter_mut()
+            .position(|k| k.child.try_wait().unwrap().is_some())
+        {
+            break i;
+        }
+        assert!(Instant::now() < end, "neither instance exited");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let status = kids[loser].child.wait().unwrap();
+    assert!(!status.success());
+    let mut err = String::new();
+    kids[loser]
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.contains("monod is already running"), "{err}");
+    wait_for_socket(&sock(dir.path()));
+    let mut c = Client::connect(&sock(dir.path()));
+    c.send(&ClientMsg::Status);
+    assert!(matches!(c.recv(), ServerMsg::Status(_)));
+}
