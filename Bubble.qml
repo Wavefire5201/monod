@@ -28,6 +28,8 @@ Item {
     property real holdDone: 5.0      // transcript-only mode: how long the final text stays
     property real holdCancel: 1.9
     property string model: ""        // shown faintly on Hermes's cards
+    readonly property real dropCoreValue: dropCore.value
+    readonly property string agentName: model === "mono" ? "Mono" : "Hermes"
 
     // hidden | talk | closing
     property string phase: "hidden"
@@ -257,7 +259,7 @@ Item {
         closeAt = -1;
         const you = stack().find(c => c.role === "you");
         const c = spawn("hermes");
-        setLabel(c, "Hermes");
+        setLabel(c, agentName);
         c.tag = model;
         c.thinking = true;
         c.streaming = true;
@@ -334,6 +336,13 @@ Item {
         setWords(c, message, false);
         c.shake.velocity = 520;
         bot = null;
+    }
+    // The reply is complete but still being spoken: the ring shows full and holds until followupStart.
+    function followupHold() {
+        if (!shown || phase === "closing" || followup)
+            return;
+        followWindow = followLeft = 1;
+        dropCore.to(1, 0.5, 0.8);
     }
     function followupStart(window) {
         if (!shown || phase === "closing")

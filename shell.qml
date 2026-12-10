@@ -120,6 +120,8 @@ ShellRoot {
                 bubble.finishing();
             else if (ev.state === "thinking")
                 bubble.thinking();
+            else if (ev.state === "followup_pending")
+                bubble.followupHold();
             else if (ev.state === "followup")
                 bubble.followupStart(ev.window);
             break;
