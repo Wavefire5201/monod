@@ -450,7 +450,20 @@ impl Apps {
                         .chain([format!("{}.desktop", app.id)])
                         .collect()
                 } else {
-                    vec!["gtk-launch".into(), "--".into(), app.id.clone()]
+                    // A transient user unit, so the app stays out of monod's cgroup and sandbox.
+                    [
+                        "systemd-run",
+                        "--user",
+                        "--collect",
+                        "--quiet",
+                        "--",
+                        "gtk-launch",
+                        "--",
+                    ]
+                    .map(String::from)
+                    .into_iter()
+                    .chain([app.id.clone()])
+                    .collect()
                 };
                 let out = ctx.run.run(&argv, TIMEOUT).await?;
                 if out.status != 0 {
@@ -691,18 +704,30 @@ mod tests {
     #[tokio::test]
     async fn launch_via_gtk_launch_without_uwsm() {
         let f = Rc::new(FakeRunner::new());
-        f.script("gtk-launch", ok());
+        f.script("systemd-run", ok());
         tool()
             .call(json!({"action":"launch","name":"Firefox"}), &ctx(&f))
             .await
             .unwrap();
-        assert_eq!(f.calls(), vec![argv(&["gtk-launch", "--", "firefox"])]);
+        assert_eq!(
+            f.calls(),
+            vec![argv(&[
+                "systemd-run",
+                "--user",
+                "--collect",
+                "--quiet",
+                "--",
+                "gtk-launch",
+                "--",
+                "firefox"
+            ])]
+        );
     }
 
     #[tokio::test]
     async fn launch_failure_and_not_found() {
         let f = Rc::new(FakeRunner::new());
-        f.script("gtk-launch", CmdOutput { status: 3, ..ok() });
+        f.script("systemd-run", CmdOutput { status: 3, ..ok() });
         let e = tool()
             .call(json!({"action":"launch","name":"kitty"}), &ctx(&f))
             .await
