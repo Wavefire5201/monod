@@ -94,6 +94,8 @@ pub struct FileGuard {
     pub write: Vec<PathBuf>,
     /// The user's home, for `~` and the private directories.
     pub home: PathBuf,
+    /// The read roots as configured (expanded, lexically normalised), for the pre-check.
+    allow_raw: Vec<PathBuf>,
 }
 
 impl FileGuard {
@@ -101,17 +103,25 @@ impl FileGuard {
     #[must_use]
     pub fn new(cfg: &Files, home: &Path) -> Self {
         let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        let allow = cfg
+        let (allow, allow_raw) = cfg
             .allow
             .iter()
-            .filter_map(|p| fs::canonicalize(tilde(p, &home)).ok())
-            .collect();
+            .filter_map(|p| {
+                let raw = lexical(&tilde(p, &home));
+                fs::canonicalize(&raw).ok().map(|c| (c, raw))
+            })
+            .unzip();
         let write = cfg
             .write
             .iter()
             .filter_map(|p| canonical_lenient(&tilde(p, &home)))
             .collect();
-        Self { allow, write, home }
+        Self {
+            allow,
+            write,
+            home,
+            allow_raw,
+        }
     }
 
     /// Checks an existing file or directory against the read list and returns its canonical path.
@@ -119,9 +129,19 @@ impl FileGuard {
     ///
     /// # Errors
     /// `NotFound` when it doesn't exist; `Refused` outside the read list, below a dot
-    /// component, or under a private home directory.
+    /// component, or under a private home directory. A path not even spelled under a root is
+    /// refused before it is looked up, so the answer says nothing about what exists there.
     pub fn check_existing(&self, p: &Path) -> Result<PathBuf, ToolError> {
         let p = self.absolute(p, &self.allow, OUTSIDE)?;
+        let spelled = lexical(&p);
+        if !self
+            .allow
+            .iter()
+            .chain(&self.allow_raw)
+            .any(|r| spelled.starts_with(r))
+        {
+            return Err(refused(OUTSIDE));
+        }
         let canon = fs::canonicalize(&p).map_err(|_| ToolError::NotFound(name_of(&p)))?;
         let root = matched_root(&self.allow, &canon).ok_or(refused(OUTSIDE))?;
         self.screen(root, &canon)?;
@@ -210,6 +230,21 @@ fn refused(msg: &str) -> ToolError {
 fn tilde(p: &Path, home: &Path) -> PathBuf {
     p.strip_prefix("~")
         .map_or_else(|_| p.to_path_buf(), |rest| home.join(rest))
+}
+
+/// `p` with `.` and `..` resolved by spelling alone; for the pre-check, never for access.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The longest root that `canon` lies under.
@@ -364,6 +399,35 @@ mod tests {
         assert!(refused(&g.check_existing(&up.join("secret"))));
         assert_eq!(
             g.check_existing(&t.root.join("gone.txt")),
+            Err(ToolError::NotFound("gone.txt".into()))
+        );
+    }
+
+    #[test]
+    fn file_guard_no_existence_oracle_outside() {
+        let t = tree();
+        let g = guard(&t, &[&t.root], &[]);
+        let outside = Err(ToolError::Refused(OUTSIDE.into()));
+        let up = t.root.join("..").join(t.out.file_name().unwrap());
+        for p in [
+            t.out.join("secret"),
+            t.out.join("missing"),
+            up.join("secret"),
+            up.join("missing"),
+            PathBuf::from("../missing"),
+        ] {
+            assert_eq!(g.check_existing(&p), outside, "{}", p.display());
+        }
+        // A symlinked allow root still matches by its raw spelling.
+        let link = t.home.join("Linked");
+        symlink(&t.root, &link).unwrap();
+        let g = guard(&t, &[&link], &[]);
+        assert_eq!(
+            g.check_existing(&link.join("notes.txt")).unwrap(),
+            t.root.join("notes.txt")
+        );
+        assert_eq!(
+            g.check_existing(&link.join("gone.txt")),
             Err(ToolError::NotFound("gone.txt".into()))
         );
     }
