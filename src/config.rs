@@ -23,12 +23,16 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     /// The config file is not valid.
-    #[error("parsing {path}: {source}")]
+    #[error("parsing {path}:{line}:{col}: {message}")]
     Parse {
         /// File that failed.
         path: PathBuf,
-        /// Underlying error, naming the offending key.
-        source: toml::de::Error,
+        /// Error message naming the offending key; never the source text.
+        message: String,
+        /// 1-based line.
+        line: usize,
+        /// 1-based column.
+        col: usize,
     },
     /// `~` or an XDG fallback needs `$HOME`.
     #[error("HOME is not set")]
@@ -43,6 +47,12 @@ pub enum ConfigError {
         path: PathBuf,
         /// Underlying error.
         source: std::io::Error,
+    },
+    /// A provider key file is empty.
+    #[error("key file {path} is empty")]
+    KeyEmpty {
+        /// Key file.
+        path: PathBuf,
     },
     /// A provider key environment variable is unset or empty.
     #[error("key env var {name} is not set")]
@@ -272,7 +282,10 @@ impl ProviderRaw {
         Ok(Provider {
             url: self.url.or(burl).ok_or_else(|| missing("url"))?,
             model: self.model.or(bmodel).ok_or_else(|| missing("model"))?,
-            key_file: self.key_file.or(bfile),
+            // A key_env alone replaces the inherited key file.
+            key_file: self
+                .key_file
+                .or(if self.key_env.is_some() { None } else { bfile }),
             key_env: self.key_env.or(benv),
             extra: self.extra.unwrap_or(bextra),
             first_token_timeout: self.first_token_timeout.unwrap_or(btimeout),
@@ -349,10 +362,7 @@ impl Config {
         let mut cfg = match path {
             None => Self::default(),
             Some(p) => match std::fs::read_to_string(p) {
-                Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-                    path: p.to_path_buf(),
-                    source,
-                })?,
+                Ok(text) => toml::from_str(&text).map_err(|e| parse_error(p, &text, &e))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
                 Err(source) => {
                     return Err(ConfigError::Read {
@@ -375,6 +385,24 @@ impl Config {
     }
 }
 
+/// Builds a parse error without toml's source snippet, which could echo a pasted secret.
+fn parse_error(path: &Path, text: &str, e: &toml::de::Error) -> ConfigError {
+    let (line, col) = e.span().map_or((0, 0), |s| {
+        let before = &text[..s.start.min(text.len())];
+        let line = before.matches('\n').count() + 1;
+        (
+            line,
+            before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1,
+        )
+    });
+    ConfigError::Parse {
+        path: path.to_path_buf(),
+        message: e.message().to_string(),
+        line,
+        col,
+    }
+}
+
 fn expand(p: &Path, home: Option<&str>) -> Result<PathBuf, ConfigError> {
     match p.strip_prefix("~") {
         Ok(rest) => Ok(Path::new(home.ok_or(ConfigError::NoHome)?).join(rest)),
@@ -393,7 +421,11 @@ impl Provider {
                 path: path.clone(),
                 source,
             })?;
-            return Ok(Some(Secret::new(text.trim())));
+            let key = text.trim();
+            if key.is_empty() {
+                return Err(ConfigError::KeyEmpty { path: path.clone() });
+            }
+            return Ok(Some(Secret::new(key)));
         }
         match &self.key_env {
             None => Ok(None),
@@ -693,5 +725,32 @@ key_file = \"{}\"
             Paths::from_lookup(env(&[("HOME", "/h")])),
             Err(ConfigError::NoRuntimeDir)
         ));
+    }
+
+    #[test]
+    fn key_env_overrides_default_key_file() {
+        let c = load_str("[llm.cpa]\nkey_env = \"MONO_TEST_UNSET_VAR_XYZ\"\n").unwrap();
+        let p = &c.llm.providers["cpa"];
+        assert!(p.key_file.is_none());
+        assert!(matches!(p.key(), Err(ConfigError::KeyEnv { .. })));
+    }
+
+    #[test]
+    fn parse_error_does_not_echo_values() {
+        let e = load_str("[llm.cpa]\napi_key = \"sk-test-secret\"\n").unwrap_err();
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains("sk-test-secret"), "{shown}");
+        assert!(shown.contains("api_key") && shown.contains("2:"), "{shown}");
+    }
+
+    #[test]
+    fn empty_key_file_errors() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "  \n").unwrap();
+        let p = Provider {
+            key_file: Some(f.path().into()),
+            ..Config::default().llm.providers["cpa"].clone()
+        };
+        assert!(matches!(p.key(), Err(ConfigError::KeyEmpty { .. })));
     }
 }
