@@ -309,7 +309,7 @@ class Engine:
             mono = MonoBrain()
             mono.on_tool = lambda label, detail: emit("tool", label=label, detail=detail[:200])
             mono.on_approval = lambda question, _ev: self.cmds.put("_approval " + question)
-            mono.on_display = lambda kind, ref: emit("display", kind=kind, ref=ref)
+            mono.on_display = lambda kind, ref: emit("display", what=kind, ref=ref)
             mono.on_announce = lambda text: self.cmds.put("_announce " + text)
             return mono, mono.label
         if brain == "opencode":
