@@ -146,7 +146,7 @@ def main():
                 continue
             if fake:
                 break
-            sd.play(audio, SR, device=dev if isinstance(dev, int) else None)
+            sd.play(audio, SR)  # default output; --device is the mic only
             sd.wait()
             try:
                 k = input("Enter keeps, r redoes, q quits: ").strip().lower()
