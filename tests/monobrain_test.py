@@ -70,6 +70,10 @@ class Fake:
 
     def drop(self):
         for c in self.conns:
+            try:
+                c.shutdown(socket.SHUT_RDWR)  # wakes a recv blocked in another thread, as a process exit would
+            except OSError:
+                pass
             c.close()
         self.conns.clear()
 
@@ -100,12 +104,15 @@ b = monobrain.MonoBrain()
 r = Rec(b)
 b.ask("hi", *r.args)
 check("no socket -> on_error", r.errors == ["mono isn't running."], r.errors)
+b.close()
 
 fake = Fake(os.environ["MONO_SOCKET"])
 b = monobrain.MonoBrain()
 r = Rec(b)
+check("connects at construction, before any ask", until(lambda: fake.types() == ["hello"]), fake.got)
 check("history empty before a turn", not b.history)
 b.ask("what time is it", *r.args)
+check("history still empty while the first turn runs", until(lambda: len(fake.got) >= 2) and not b.history, b.history)
 check("hello is the first message", until(lambda: len(fake.got) >= 2) and fake.got[0]["type"] == "hello"
       and fake.got[0]["v"] == 1 and fake.got[1]["type"] == "ask", fake.got)
 ask = fake.got[1]
@@ -199,6 +206,34 @@ b2.ask("big", *r2.args)
 until(lambda: fake.got[-1]["type"] == "ask" and fake.got[-1]["text"] == "big")
 fake.send(None, raw=b"x" * (monobrain.MAX_LINE + 10) + b"\n")
 check("oversize line drops the connection", until(lambda: r2.errors == ["mono went away."]) and b2._sock is None, r2.errors)
+
+# a reader thread whose socket was already replaced must not touch the current turn
+b2.close()
+b.ask("current", *r.args)
+until(lambda: fake.got[-1]["type"] == "ask" and fake.got[-1]["text"] == "current")
+r.errors.clear()
+stale, other = socket.socketpair()
+other.close()
+b._read(stale)  # EOF on a socket that is not b._sock
+check("stale reader leaves the live turn alone", b._turn is not None and not r.errors and b._sock is not None, r.errors)
+fake.send({"type": "done", "conv": b.conv, "text": "still here", "served_by": "local", "timings": {}})
+check("live turn still completes", until(lambda: "still here" in r.dones), r.dones)
+
+# announces reach an idle brain after monod restarts, with no ask in between
+b.close()
+b4 = monobrain.MonoBrain()
+r4 = Rec(b4)
+check("b4 connects on its own", until(lambda: fake.types().count("hello") >= 1 and len(fake.conns) >= 1))
+path = os.environ["MONO_SOCKET"]
+fake.close()
+os.unlink(path)
+time.sleep(0.2)
+fake = Fake(path)
+check("reconnects within ~3 s of monod coming back", until(lambda: fake.types() == ["hello"], t=5), (fake.got, b4._sock))
+fake.send({"type": "announce", "text": "Tea is done."})
+check("announce after restart -> on_announce without an ask", until(lambda: r4.announces == ["Tea is done."]), r4.announces)
+b4.close()
+check("close drops the socket and stops reconnecting", b4._sock is None)
 
 # connect to a path that exists but nobody listens on
 dead = os.path.join(tmp, "dead.sock")

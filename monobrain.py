@@ -2,7 +2,8 @@
 
 Same shape as HermesAgent (reset/ask/stop/answer/history, on_tool/on_approval), plus on_display and on_announce.
 Socket: $MONO_SOCKET, else $XDG_RUNTIME_DIR/mono/mono.sock. Every message carries "v": 1 (src/protocol.rs in mono).
-The connection is made lazily on ask and again after it drops. Callbacks run on the reader thread.
+The connection is made at construction and kept up by a background thread that retries every RETRY seconds while
+monod is down, so announces (timers) arrive even when no turn has run. Callbacks run on the reader thread.
 """
 
 import json
@@ -15,6 +16,7 @@ from pathlib import Path
 VERSION = 1
 MAX_LINE = 1 << 20
 SUFFIX = "Say yes or no."
+RETRY = 3.0  # seconds between reconnect attempts while monod is down
 
 
 def socket_path():
@@ -27,7 +29,7 @@ class MonoBrain:
     label = "mono"
 
     def __init__(self):
-        self.history = []  # only for the engine's "has this conversation started" check; monod holds the real one
+        self.history = []  # only for the engine's "has this conversation started" check (truthy after the first done); monod holds the real one
         self.conv = str(uuid.uuid4())
         self.turns = 0
         self.pending = None  # confirm_id waiting for a yes/no
@@ -37,12 +39,37 @@ class MonoBrain:
         self.on_announce = lambda text: None
         self._lock = threading.RLock()
         self._sock = None
-        self._turn = None  # the live turn: {"conv", "on_delta", "on_done", "on_error"}; None when idle or cancelled
+        self._turn = None  # the live turn: {"conv", "text", "on_delta", "on_done", "on_error"}; None when idle or cancelled
+        self._closed = threading.Event()
+        self._wake = threading.Event()  # set by close() to end the reconnect thread at once
+        with self._lock:
+            self._connect()
+        threading.Thread(target=self._keep_connected, daemon=True).start()
+
+    def _keep_connected(self):
+        while not self._closed.is_set():
+            self._wake.wait(RETRY)
+            self._wake.clear()
+            if self._closed.is_set():
+                return
+            with self._lock:
+                self._connect()
+
+    def close(self):
+        """Stop reconnecting and drop the connection."""
+        self._closed.set()
+        self._wake.set()
+        with self._lock:
+            s = self._sock
+        if s:
+            self._drop(s)
 
     def _connect(self):
         """Open the socket and say hello; True when connected. Caller holds the lock."""
         if self._sock:
             return True
+        if self._closed.is_set():
+            return False
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(2)
         try:
@@ -102,8 +129,7 @@ class MonoBrain:
             if not self._connect():
                 err = "mono isn't running."
             else:
-                self._turn = {"conv": self.conv, "on_delta": on_delta, "on_done": on_done, "on_error": on_error}
-                self.history.append({"role": "user", "content": text})
+                self._turn = {"conv": self.conv, "text": text, "on_delta": on_delta, "on_done": on_done, "on_error": on_error}
                 if self._send({"type": "ask", "conv": self.conv, "text": text, "source": "voice"}):
                     return
                 self._turn = None
@@ -137,8 +163,11 @@ class MonoBrain:
                     raise OSError("oversize line")
         except OSError:
             pass
-        self._drop(s)
         with self._lock:
+            current = self._sock is s
+            self._drop(s)
+            if not current:
+                return  # a stale reader: the live connection (and its turn) are someone else's
             turn, self._turn = self._turn, None
             self.pending = None
         if turn:
@@ -166,7 +195,8 @@ class MonoBrain:
                 self.pending = None
                 if kind == "done":
                     self.turns += 1
-                    self.history.append({"role": "assistant", "content": msg.get("text", "")})
+                    self.history += [{"role": "user", "content": turn["text"]},
+                                     {"role": "assistant", "content": msg.get("text", "")}]
             if kind == "confirm" and mine:
                 self.pending = msg.get("confirm_id")
         if kind == "announce":
