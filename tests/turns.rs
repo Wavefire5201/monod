@@ -259,7 +259,7 @@ async fn direct_answer() {
     let system = msgs[0]["content"].as_str().unwrap();
     assert!(
         system.contains("You can: play, pause, skip and check music")
-            && system.ends_with("Use 24-hour time (15:15)."),
+            && system.ends_with("Say times the 24-hour way, like 15:15."),
         "{system}"
     );
     let user = msgs[1]["content"].as_str().unwrap();

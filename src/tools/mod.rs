@@ -296,10 +296,13 @@ impl Registry {
             .collect()
     }
 
-    /// Each tool's [`Tool::capability`], in prompt order.
+    /// Each tool's name and [`Tool::capability`], in prompt order.
     #[must_use]
-    pub fn capabilities(&self) -> Vec<&'static str> {
-        self.tools.iter().map(|t| t.capability()).collect()
+    pub fn capabilities(&self) -> Vec<(&'static str, &'static str)> {
+        self.tools
+            .iter()
+            .map(|t| (t.name(), t.capability()))
+            .collect()
     }
 
     /// Every `(tool, action)` pair.
@@ -457,16 +460,23 @@ mod tests {
 
     #[test]
     fn capabilities_follow_registration() {
-        assert_eq!(reg().capabilities(), ["poke things", "go places"]);
+        assert_eq!(
+            reg().capabilities(),
+            [("dummy", "poke things"), ("other", "go places")]
+        );
         let mut r = Registry::new(vec![Box::new(Other)]);
-        assert_eq!(r.capabilities(), ["go places"]);
+        assert_eq!(r.capabilities(), [("other", "go places")]);
         r.register(Box::new(Dummy));
-        assert_eq!(r.capabilities(), ["go places", "poke things"]);
+        assert_eq!(
+            r.capabilities(),
+            [("other", "go places"), ("dummy", "poke things")]
+        );
         assert!(Registry::new(Vec::new()).capabilities().is_empty());
         let v1 = Registry::default_v1();
         let caps = v1.capabilities();
         assert_eq!(caps.len(), v1.schemas().len());
-        for c in caps {
+        for (name, c) in caps {
+            assert!(v1.get(name).is_some(), "{name}");
             assert!(
                 !c.is_empty() && !c.ends_with('.') && !c.contains(';'),
                 "{c:?}"
