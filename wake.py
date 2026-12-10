@@ -33,7 +33,8 @@ END = r"(?=$|[\s.,!?;:'-])"
 EXACT = r"herm[eè]s"  # the word itself counts as a sentence's first or second word ("Yo" often comes out "You")
 # Near-misses the recognizer makes of a quick "Hermes"; only count after "hey"/"okay"/...
 FUZZY = r"herm(?:ie|y|ee|i|u)?[sz]|herm(?:y|ie|e)'s|her\s?mees|her\s?me'?s|harmes|herpes|hurries|herbie'?s|herbies|hermease"
-# hex's spellings of "mono" (tests/wake_spellings.py); "mano"/"manu" came once each. No "-" boundary ("mono-phonic"),
+# hex's spellings of "mono" (tests/wake_spellings.py); "mano"/"manu" were seen once each (short of the two-sightings
+# rule), kept because the speaker gate covers other voices saying them. No "-" boundary ("mono-phonic"),
 # and "mono audio", "Manu's", "mano a mano", "mono tasking" (hex drops the hyphen) are ordinary phrases.
 MONO = r"mono|monno|moño|moe\s?no|mo\s?no|mano|manu"
 MONO_LEAD = LEAD + "|you"  # "Yo" often comes out "You"

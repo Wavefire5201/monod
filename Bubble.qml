@@ -168,7 +168,7 @@ Item {
     function wake(kw) {
         resetAll();
         placePending = true;      // snapped in tick() once the window has a size
-        keyword = (kw || "hey_hermes").replace(/_/g, " ");
+        keyword = (kw || "hey_mono").replace(/_/g, " ");
         phase = "talk";
         closeStage = 0;
         closeAt = -1;
@@ -187,7 +187,7 @@ Item {
     // A follow-up turn: speech was heard while the droplet was listening.
     function listen() {
         if (!shown || phase === "closing") {
-            wake("hermes");
+            wake("mono");
             return;
         }
         followup = false;

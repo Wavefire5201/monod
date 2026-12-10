@@ -17,4 +17,6 @@ check pos_wait hey_hermes "calendar today"   # wake, a pause for the overlay, th
 check pos_mono hey_mono  "tomorrow at 5" mono
 check neg      ""         ""
 check neg_chat ""         ""
+check neg      ""         "" mono
+check neg_chat ""         "" mono
 exit $fail

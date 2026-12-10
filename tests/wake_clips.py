@@ -2,7 +2,7 @@
 
 pos/: the wake phrase, often followed by a request. hard/: confusable phrases that must not wake.
 Writes to $HERMES_EVAL/data (default ~/.cache/hermes-wake-eval), ~90 MB, after fetching the voice (~95 MB) there.
-Run: .venv/bin/python tests/wake_clips.py [--wake mono] [n_pos n_hard]  (mono -> data/mono/{pos,hard})     then tests/wake_eval.py
+Run: .venv/bin/python tests/wake_clips.py [--wake mono|hermes] [n_pos n_hard]  (default mono -> data/mono/{pos,hard}; hermes -> data/{pos,hard})     then tests/wake_eval.py
 """
 import json
 import os
@@ -88,7 +88,7 @@ def write(path, x):
         w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
 
 
-def main(n_pos=600, n_hard=300, wake="hermes"):
+def main(n_pos=600, n_hard=300, wake="mono"):
     pos, hard, sub = (MONO_POS, MONO_HARD, "mono/") if wake == "mono" else (POS, HARD, "")
     HERE.mkdir(parents=True, exist_ok=True)
     if not V.exists():
@@ -122,6 +122,6 @@ def main(n_pos=600, n_hard=300, wake="hermes"):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    mono = "--wake" in a and a[a.index("--wake") + 1] == "mono"
+    mono = not ("--wake" in a and a[a.index("--wake") + 1] == "hermes")
     a = [x for i, x in enumerate(a) if x != "--wake" and (i == 0 or a[i - 1] != "--wake")]
     main(*map(int, a), wake="mono" if mono else "hermes")
