@@ -1,0 +1,284 @@
+//! The daemon's [`Handler`]: conversations, turns, confirmations and cancellation.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, field};
+
+use crate::agent::{AgentCtx, TurnError, run_turn};
+use crate::conversation::{Conversation, Turn};
+use crate::protocol::{ClientMsg, ServedBy, ServerMsg};
+use crate::server::{BasicHandler, ClientId, Handler};
+use crate::state::State;
+
+/// Conversations kept; past this the least recently used idle one is dropped.
+const MAX_CONVS: usize = 32;
+
+#[derive(Default)]
+struct Inner {
+    convs: HashMap<String, Conversation>,
+    next_turn: u64,
+    next_confirm: u64,
+}
+
+impl Inner {
+    /// The conversation `conv`, if its running turn is `turn`.
+    fn turn_mut(&mut self, conv: &str, turn: u64) -> Option<&mut Turn> {
+        self.convs
+            .get_mut(conv)
+            .and_then(|c| c.turn.as_mut())
+            .filter(|t| t.id == turn)
+    }
+
+    fn evict(&mut self) {
+        if self.convs.len() < MAX_CONVS {
+            return;
+        }
+        let oldest = self
+            .convs
+            .values()
+            .filter(|c| c.turn.is_none())
+            .min_by_key(|c| c.last_used)
+            .map(|c| c.id.clone());
+        if let Some(id) = oldest {
+            self.convs.remove(&id);
+        }
+    }
+}
+
+/// Routes `ask`/`answer`/`cancel`/`end` to conversations; everything else goes to
+/// [`BasicHandler`].
+pub struct ConversationManager {
+    basic: BasicHandler,
+    state: Rc<State>,
+    agent: Rc<AgentCtx>,
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl ConversationManager {
+    /// Manager over the shared state and agent context.
+    #[must_use]
+    pub fn new(state: Rc<State>, agent: Rc<AgentCtx>) -> Self {
+        Self {
+            basic: BasicHandler::new(state.clone()),
+            state,
+            agent,
+            inner: Rc::default(),
+        }
+    }
+
+    /// Cancels every turn, then waits up to `wait` for act and confirm-tier calls already
+    /// running to finish. Call before dropping the `LocalSet`.
+    pub async fn shutdown(&self, wait: Duration) {
+        for c in self.inner.borrow_mut().convs.values_mut() {
+            c.cancel_turn();
+        }
+        if tokio::time::timeout(wait, self.agent.inflight.idle())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                running = self.agent.inflight.count(),
+                "actions still running at shutdown"
+            );
+        }
+    }
+
+    fn ask(&self, client: ClientId, conv: String, text: String, out: mpsc::Sender<ServerMsg>) {
+        let (id, cancel, history) = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.convs.contains_key(&conv) {
+                inner.evict();
+            }
+            inner.next_turn += 1;
+            let id = inner.next_turn;
+            let c = inner
+                .convs
+                .entry(conv.clone())
+                .or_insert_with(|| Conversation::new(conv.clone()));
+            // Barge-in: the old turn is cancelled before the new one exists.
+            c.cancel_turn();
+            let cancel = CancellationToken::new();
+            c.turn = Some(Turn {
+                cancel: cancel.clone(),
+                pending: None,
+                id,
+                client,
+            });
+            c.last_used = Instant::now();
+            (id, cancel, c.history.clone())
+        };
+        let task = TurnTask {
+            inner: self.inner.clone(),
+            agent: self.agent.clone(),
+            state: self.state.clone(),
+            conv,
+            id,
+        };
+        let span = tracing::info_span!(
+            "turn",
+            conv = %task.conv,
+            rounds = field::Empty,
+            served_by = field::Empty,
+            total_ms = field::Empty,
+            model_ms = field::Empty,
+            tool_ms = field::Empty,
+            overhead_ms = field::Empty,
+        );
+        tokio::task::spawn_local(task.run(text, history, out, cancel).instrument(span));
+    }
+}
+
+struct TurnTask {
+    inner: Rc<RefCell<Inner>>,
+    agent: Rc<AgentCtx>,
+    state: Rc<State>,
+    conv: String,
+    id: u64,
+}
+
+impl TurnTask {
+    /// Clears the conversation's turn slot if it still holds this turn.
+    fn release(&self) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(c) = inner.convs.get_mut(&self.conv)
+            && c.turn.as_ref().is_some_and(|t| t.id == self.id)
+        {
+            c.turn = None;
+        }
+    }
+
+    async fn run(
+        self,
+        text: String,
+        mut history: std::collections::VecDeque<serde_json::Value>,
+        out: mpsc::Sender<ServerMsg>,
+        cancel: CancellationToken,
+    ) {
+        let confirm = || {
+            let (tx, rx) = oneshot::channel();
+            let mut inner = self.inner.borrow_mut();
+            inner.next_confirm += 1;
+            let cid = inner.next_confirm;
+            // A turn already gone drops `tx`, which reads as no.
+            if let Some(t) = inner.turn_mut(&self.conv, self.id) {
+                t.pending = Some((cid, tx));
+            }
+            (cid, rx)
+        };
+        let res = run_turn(
+            &self.agent,
+            &mut history,
+            &text,
+            &out,
+            &self.conv,
+            cancel.clone(),
+            &confirm,
+        )
+        .await;
+        if matches!(res, Err(TurnError::Cancelled)) {
+            self.release();
+            return;
+        }
+        // Reserve first so the ownership check and the send happen without a yield between.
+        let Ok(permit) = out.reserve().await else {
+            self.release();
+            return;
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            if cancel.is_cancelled() || inner.turn_mut(&self.conv, self.id).is_none() {
+                return;
+            }
+            if let Some(c) = inner.convs.get_mut(&self.conv) {
+                c.turn = None;
+                if res.is_ok() {
+                    c.history = history;
+                }
+            }
+        }
+        let span = tracing::Span::current();
+        match res {
+            Ok(r) => {
+                let key = match r.served_by {
+                    ServedBy::Fast => "fast",
+                    ServedBy::Local => "local",
+                    ServedBy::Cpa => "cpa",
+                };
+                *self
+                    .state
+                    .served
+                    .borrow_mut()
+                    .entry(key.to_owned())
+                    .or_default() += 1;
+                span.record("rounds", r.timings.rounds);
+                span.record("served_by", key);
+                span.record("total_ms", r.timings.total_ms);
+                span.record("model_ms", r.model_ms);
+                span.record("tool_ms", r.tool_ms);
+                span.record("overhead_ms", r.timings.overhead_ms);
+                tracing::info!("turn done");
+                permit.send(ServerMsg::Done {
+                    conv: self.conv,
+                    text: r.text,
+                    served_by: r.served_by,
+                    timings: r.timings,
+                });
+            }
+            Err(e) => {
+                tracing::info!(error = ?e, "turn failed");
+                permit.send(ServerMsg::Error {
+                    conv: Some(self.conv),
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+}
+
+impl Handler for ConversationManager {
+    fn on_msg(&self, client: ClientId, msg: ClientMsg, out: mpsc::Sender<ServerMsg>) {
+        match msg {
+            ClientMsg::Ask { conv, text, .. } => self.ask(client, conv, text, out),
+            ClientMsg::Answer {
+                conv,
+                confirm_id,
+                yes,
+            } => {
+                let mut inner = self.inner.borrow_mut();
+                let turn = inner.convs.get_mut(&conv).and_then(|c| c.turn.as_mut());
+                if let Some(t) = turn
+                    && t.pending.as_ref().is_some_and(|(id, _)| *id == confirm_id)
+                    && let Some((_, tx)) = t.pending.take()
+                {
+                    let _ = tx.send(yes);
+                }
+            }
+            ClientMsg::Cancel { conv } => {
+                if let Some(c) = self.inner.borrow_mut().convs.get_mut(&conv) {
+                    c.cancel_turn();
+                }
+            }
+            // M3 queues the history for the memory writer here.
+            ClientMsg::End { conv } => {
+                if let Some(mut c) = self.inner.borrow_mut().convs.remove(&conv) {
+                    c.cancel_turn();
+                }
+            }
+            other => self.basic.on_msg(client, other, out),
+        }
+    }
+
+    fn on_disconnect(&self, client: ClientId) {
+        for c in self.inner.borrow_mut().convs.values_mut() {
+            if c.turn.as_ref().is_some_and(|t| t.client == client) {
+                c.cancel_turn();
+            }
+        }
+        self.basic.on_disconnect(client);
+    }
+}

@@ -3,7 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
@@ -137,6 +138,8 @@ pub struct FakeRunner {
     when: RefCell<Vec<(String, String, CmdOutput)>>,
     calls: RefCell<Vec<Vec<String>>>,
     extra_exists: RefCell<Vec<String>>,
+    /// Logging mode: argv lines appended here, unscripted programs succeed and exist.
+    log: Option<PathBuf>,
 }
 
 impl FakeRunner {
@@ -144,6 +147,16 @@ impl FakeRunner {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Runner for daemon tests (`MONO_FAKE_RUNNER=1`): every argv is appended to `log` as a
+    /// JSON array line; every program exists, and unscripted ones succeed with empty output.
+    #[must_use]
+    pub fn logging(log: PathBuf) -> Self {
+        Self {
+            log: Some(log),
+            ..Self::default()
+        }
     }
 
     /// Sets the reply for `program`; also makes it exist.
@@ -180,6 +193,15 @@ impl CommandRunner for FakeRunner {
                 .first()
                 .ok_or_else(|| ToolError::BadArgs("empty command".into()))?;
             self.calls.borrow_mut().push(argv.to_vec());
+            if let Some(path) = &self.log {
+                // Test-only and tiny; a blocking append is fine here.
+                let line = serde_json::to_string(argv).unwrap_or_default();
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut f| writeln!(f, "{line}"));
+            }
             let special = self
                 .when
                 .borrow()
@@ -189,16 +211,18 @@ impl CommandRunner for FakeRunner {
             if let Some(o) = special {
                 return Ok(o);
             }
-            self.scripts
-                .borrow()
-                .get(prog)
-                .cloned()
-                .ok_or_else(|| ToolError::Unavailable(prog.clone()))
+            let scripted = self.scripts.borrow().get(prog).cloned();
+            match scripted {
+                Some(o) => Ok(o),
+                None if self.log.is_some() => Ok(CmdOutput::default()),
+                None => Err(ToolError::Unavailable(prog.clone())),
+            }
         })
     }
 
     fn exists(&self, program: &str) -> bool {
-        self.scripts.borrow().contains_key(program)
+        self.log.is_some()
+            || self.scripts.borrow().contains_key(program)
             || self.when.borrow().iter().any(|(p, _, _)| p == program)
             || self.extra_exists.borrow().iter().any(|p| p == program)
     }
@@ -231,6 +255,36 @@ mod tests {
         assert!(f.exists("wpctl") && !f.exists("nope"));
         let r = f.run(&argv(&["nope"]), Duration::from_secs(1)).await;
         assert!(matches!(r, Err(ToolError::Unavailable(_))));
+    }
+
+    #[tokio::test]
+    async fn logging_runner_appends_and_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runner.log");
+        let f = FakeRunner::logging(log.clone());
+        f.script_when(
+            "wpctl",
+            "get-volume",
+            CmdOutput {
+                stdout: "Volume: 0.30\n".into(),
+                ..CmdOutput::default()
+            },
+        );
+        assert!(f.exists("anything"));
+        let out = f
+            .run(&argv(&["echo", "hi"]), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(out, CmdOutput::default());
+        let out = f
+            .run(&argv(&["wpctl", "get-volume"]), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "Volume: 0.30\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "[\"echo\",\"hi\"]\n[\"wpctl\",\"get-volume\"]\n"
+        );
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ mod apps;
 mod desktop_entry;
 mod media;
 mod runner;
+mod testing;
 mod timer;
 mod weather;
 
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 pub use runner::{CmdOutput, CommandRunner, FakeRunner, RealRunner, RunFuture};
+pub use testing::EchoConfirm;
 
 use crate::config::{Config, Paths};
 use crate::protocol::DisplayKind;

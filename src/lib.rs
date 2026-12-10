@@ -3,9 +3,11 @@
 /// Crate version string, as reported by both binaries.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod agent;
 pub mod config;
+pub mod conversation;
+pub mod handler;
 pub mod llm;
-
 pub mod prompt;
 pub mod protocol;
 pub mod safety;

@@ -76,6 +76,31 @@ pub struct Config {
     pub search: Search,
     /// Memory store.
     pub memory: MemoryConfig,
+    /// Test-only overrides; undocumented.
+    pub test: TestOverrides,
+}
+
+/// `[test]`: hidden overrides for the integration tests, absent from the example config.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TestOverrides {
+    /// Seconds to wait for a confirmation answer (default 15).
+    pub confirm_timeout: Option<f64>,
+    /// Whole-turn limit in seconds (default 30).
+    pub turn_timeout: Option<f64>,
+    /// Open-Meteo forecast base URL.
+    pub open_meteo: Option<Url>,
+    /// Open-Meteo geocoding base URL.
+    pub geocoding: Option<Url>,
+}
+
+impl TestOverrides {
+    /// `secs` as a duration, or `default` when unset or invalid.
+    #[must_use]
+    pub fn secs(secs: Option<f64>, default: Duration) -> Duration {
+        secs.and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .unwrap_or(default)
+    }
 }
 
 /// `[llm]`: provider order plus one table per provider.
@@ -529,6 +554,31 @@ mod tests {
         let p = dir.path().join("config.toml");
         std::fs::write(&p, s).unwrap();
         Config::load(Some(&p))
+    }
+
+    #[test]
+    fn hidden_test_overrides() {
+        let c = load_str(
+            "[test]\nconfirm_timeout = 0.3\nturn_timeout = 1\nopen_meteo = \"http://127.0.0.1:9\"\n",
+        );
+        let c = c.unwrap();
+        let d = Duration::from_secs(15);
+        assert_eq!(
+            TestOverrides::secs(c.test.confirm_timeout, d),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            TestOverrides::secs(c.test.turn_timeout, d),
+            Duration::from_secs(1)
+        );
+        assert_eq!(TestOverrides::secs(None, d), d);
+        assert_eq!(TestOverrides::secs(Some(-1.0), d), d);
+        assert!(c.test.open_meteo.is_some() && c.test.geocoding.is_none());
+        assert!(load_str("[test]\nnope = 1\n").is_err());
+        let example =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.toml"))
+                .unwrap();
+        assert!(!example.contains("[test]"));
     }
 
     #[test]

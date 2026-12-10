@@ -1,11 +1,22 @@
 //! `monod` entry point.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
+use mono::agent::AgentCtx;
 use mono::config::{Config, Paths};
-use mono::server::{BasicHandler, serve};
+use mono::handler::ConversationManager;
+use mono::llm::{Client, Router};
+use mono::server::serve;
 use mono::state::State;
+use mono::tools::{
+    CmdOutput, CommandRunner, EchoConfirm, FakeRunner, RealRunner, Registry, ToolCtx,
+};
+
+/// How long shutdown waits for actions already running.
+const DRAIN: Duration = Duration::from_secs(5);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -22,13 +33,63 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
+    let agent = match agent(&config, &paths) {
+        Ok(a) => Rc::new(a),
+        Err(e) => return fail(&e),
+    };
     let state = Rc::new(State::new(config, paths));
-    let handler = Rc::new(BasicHandler::new(state.clone()));
+    let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();
-    match local.run_until(serve(state, handler)).await {
+    let result = local.run_until(serve(state, manager.clone())).await;
+    local.run_until(manager.shutdown(DRAIN)).await;
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),
     }
+}
+
+fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::LlmError> {
+    let router = Router::new(Client::new()?, config.llm.clone());
+    let mut tools = Registry::default_v1();
+    if env_on("MONO_TEST_TOOLS") {
+        tools.register(Box::new(EchoConfirm));
+    }
+    let tool_ctx = ToolCtx::new(runner(), Rc::new(config.clone()), Rc::new(paths.clone()))?;
+    Ok(AgentCtx::new(router, tools, tool_ctx, config))
+}
+
+fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1")
+}
+
+/// The real runner, or with `MONO_FAKE_RUNNER=1` a fake that runs nothing: it logs argv to
+/// `$MONO_FAKE_RUNNER_LOG` and answers from `$MONO_FAKE_RUNNER_REPLIES`, a JSON list of
+/// `[program, argv needle, stdout]`.
+fn runner() -> Rc<dyn CommandRunner> {
+    if !env_on("MONO_FAKE_RUNNER") {
+        return Rc::new(RealRunner);
+    }
+    let log = std::env::var_os("MONO_FAKE_RUNNER_LOG").map_or_else(
+        || std::env::temp_dir().join("mono-fake-runner.log"),
+        PathBuf::from,
+    );
+    let fake = FakeRunner::logging(log);
+    let replies: Vec<(String, String, String)> = std::env::var("MONO_FAKE_RUNNER_REPLIES")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for (program, needle, stdout) in replies {
+        fake.script_when(
+            &program,
+            &needle,
+            CmdOutput {
+                stdout,
+                ..CmdOutput::default()
+            },
+        );
+    }
+    tracing::warn!("MONO_FAKE_RUNNER=1: no commands will run");
+    Rc::new(fake)
 }
 
 fn fail(e: &dyn std::fmt::Display) -> ExitCode {

@@ -1,0 +1,567 @@
+//! Agent turns end to end: the real `monod` against a scripted fake model, with a logging
+//! fake command runner (no real commands run) and the test-only `echo_confirm` tool.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "support/fake_llm.rs"]
+mod fake_llm;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use fake_llm::{Fake, Hang, Script, sse_text};
+use mono::protocol::{ClientMsg, ServedBy, ServerMsg, Source, decode_server, encode_client};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+const CONFIRM_TIMEOUT: f64 = 0.3;
+
+struct Daemon {
+    child: Child,
+    dir: TempDir,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn sock(&self) -> PathBuf {
+        self.dir.path().join("run/mono/mono.sock")
+    }
+
+    /// Every argv the fake runner saw.
+    fn runner_log(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.dir.path().join("runner.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn ran(&self, program: &str) -> bool {
+        self.runner_log().iter().any(|a| a[0] == program)
+    }
+}
+
+fn forecast_json() -> Value {
+    json!({
+        "current": {"temperature_2m": 14.2, "apparent_temperature": 12.1,
+                    "weather_code": 61, "wind_speed_10m": 18.3},
+        "daily": {
+            "time": ["2026-12-10"],
+            "temperature_2m_max": [15.4],
+            "temperature_2m_min": [10.6],
+            "precipitation_probability_max": [80],
+            "weather_code": [61],
+        }
+    })
+}
+
+/// Starts monod with a config whose only model is `fake`.
+fn spawn(fake: &Fake, turn_timeout: f64) -> Daemon {
+    let dir = TempDir::new().unwrap();
+    let run = dir.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg_dir = dir.path().join("config/mono");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            r#"
+[llm]
+order = ["local"]
+
+[llm.local]
+url = "{base}"
+model = "qwen4"
+
+[location]
+name = "Lisbon"
+lat = 38.72
+lon = -9.14
+
+[test]
+confirm_timeout = {CONFIRM_TIMEOUT}
+turn_timeout = {turn_timeout}
+open_meteo = "{root}"
+geocoding = "{root}"
+"#,
+            base = fake.base_url(),
+            root = fake.root_url(),
+        ),
+    )
+    .unwrap();
+    let p = dir.path();
+    let child = Command::new(env!("CARGO_BIN_EXE_monod"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", p.join("home"))
+        .env("XDG_RUNTIME_DIR", p.join("run"))
+        .env("XDG_CONFIG_HOME", p.join("config"))
+        .env("XDG_STATE_HOME", p.join("state"))
+        .env("XDG_CACHE_HOME", p.join("cache"))
+        .env("XDG_DATA_HOME", p.join("data"))
+        .env("XDG_DATA_DIRS", p.join("data-dirs"))
+        .env("MONO_FAKE_RUNNER", "1")
+        .env("MONO_FAKE_RUNNER_LOG", p.join("runner.log"))
+        .env(
+            "MONO_FAKE_RUNNER_REPLIES",
+            json!([["wpctl", "get-volume", "Volume: 0.30\n"]]).to_string(),
+        )
+        .env("MONO_TEST_TOOLS", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let d = Daemon { child, dir };
+    let end = Instant::now() + Duration::from_secs(5);
+    while std::os::unix::net::UnixStream::connect(d.sock()).is_err() {
+        assert!(Instant::now() < end, "socket never came up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    d
+}
+
+struct Client {
+    r: BufReader<OwnedReadHalf>,
+    w: OwnedWriteHalf,
+}
+
+impl Client {
+    async fn connect(path: &Path) -> Self {
+        let (r, w) = UnixStream::connect(path).await.unwrap().into_split();
+        Self {
+            r: BufReader::new(r),
+            w,
+        }
+    }
+
+    async fn send(&mut self, msg: &ClientMsg) {
+        let mut line = encode_client(msg);
+        line.push('\n');
+        self.w.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn ask(&mut self, conv: &str, text: &str) {
+        self.send(&ClientMsg::Ask {
+            conv: conv.into(),
+            text: text.into(),
+            source: Source::Typed,
+        })
+        .await;
+    }
+
+    /// Next message within `wait`, or `None`.
+    async fn try_recv(&mut self, wait: Duration) -> Option<ServerMsg> {
+        let mut line = String::new();
+        match tokio::time::timeout(wait, self.r.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => Some(decode_server(line.trim_end()).unwrap()),
+            _ => None,
+        }
+    }
+
+    async fn recv(&mut self) -> ServerMsg {
+        self.try_recv(Duration::from_secs(5))
+            .await
+            .expect("no message within 5 s")
+    }
+
+    /// Messages up to and including the turn's `done` or `error`.
+    async fn turn(&mut self) -> Vec<ServerMsg> {
+        let mut out = Vec::new();
+        loop {
+            let m = self.recv().await;
+            let end = matches!(m, ServerMsg::Done { .. } | ServerMsg::Error { .. });
+            out.push(m);
+            if end {
+                return out;
+            }
+        }
+    }
+}
+
+fn deltas(msgs: &[ServerMsg]) -> Vec<String> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            ServerMsg::Delta { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn done_text(msgs: &[ServerMsg]) -> String {
+    match msgs.last() {
+        Some(ServerMsg::Done { text, .. }) => text.clone(),
+        other => panic!("expected done, got {other:?} in {msgs:?}"),
+    }
+}
+
+/// Tool messages of request `i`.
+fn tool_msgs(fake: &Fake, i: usize) -> Vec<Value> {
+    fake.requests()[i]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .cloned()
+        .collect()
+}
+
+fn args(v: &Value) -> String {
+    v.to_string()
+}
+
+#[tokio::test]
+async fn direct_answer() {
+    let fake = Fake::start(Script::text(&["Mount ", "Everest."])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "What's the tallest mountain?").await;
+    let msgs = c.turn().await;
+    assert_eq!(deltas(&msgs), ["Mount ", "Mount Everest."]);
+    match msgs.last().unwrap() {
+        ServerMsg::Done {
+            conv,
+            text,
+            served_by,
+            timings,
+        } => {
+            assert_eq!(conv, "c1");
+            assert_eq!(text, "Mount Everest.");
+            assert_eq!(*served_by, ServedBy::Local);
+            assert_eq!(timings.rounds, 1);
+            assert!(timings.first_token_ms.is_some());
+            assert!(timings.overhead_ms <= timings.total_ms);
+        }
+        other => panic!("{other:?}"),
+    }
+    let req = &fake.requests()[0];
+    assert_eq!(req["max_tokens"], 400);
+    assert!(!req["tools"].as_array().unwrap().is_empty());
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "system");
+    let user = msgs[1]["content"].as_str().unwrap();
+    assert!(user.starts_with("<context>\ntime: "), "{user}");
+    assert!(user.contains("location: Lisbon\n"), "{user}");
+    assert!(
+        user.ends_with("</context>\nWhat's the tallest mountain?"),
+        "{user}"
+    );
+    c.send(&ClientMsg::Status).await;
+    match c.recv().await {
+        ServerMsg::Status(s) => assert_eq!(s.served.get("local"), Some(&1)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_round_then_answer() {
+    let fake = Fake::start_seq(vec![
+        Script::tool("weather", &args(&json!({"action": "now"}))),
+        Script::text(&["It's 14 degrees."]),
+    ])
+    .await;
+    fake.set_forecast(forecast_json());
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "weather?").await;
+    let msgs = c.turn().await;
+    assert!(
+        matches!(&msgs[0], ServerMsg::Tool { label, .. } if label == "Checking the weather"),
+        "{msgs:?}"
+    );
+    assert_eq!(done_text(&msgs), "It's 14 degrees.");
+    assert!(matches!(msgs.last(), Some(ServerMsg::Done { timings, .. }) if timings.rounds == 2));
+    assert_eq!(fake.requests().len(), 2);
+    let tools = tool_msgs(&fake, 1);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["tool_call_id"], "call_0");
+    let content = tools[0]["content"].as_str().unwrap();
+    assert!(content.starts_with("Lisbon now: 14°C"), "{content}");
+    let asst = &fake.requests()[1]["messages"][2];
+    assert_eq!(asst["role"], "assistant");
+    assert_eq!(asst["tool_calls"][0]["function"]["name"], "weather");
+}
+
+#[tokio::test]
+async fn template_shortcut() {
+    let call = json!({"action": "volume", "op": "set", "level": 30});
+    let fake = Fake::start(Script::tool("media", &args(&call))).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "volume thirty").await;
+    let msgs = c.turn().await;
+    assert_eq!(done_text(&msgs), "Volume's at 30 percent.");
+    assert_eq!(fake.requests().len(), 1);
+    assert!(
+        d.runner_log()
+            .iter()
+            .any(|a| a[0] == "wpctl" && a[1] == "set-volume"),
+        "{:?}",
+        d.runner_log()
+    );
+}
+
+async fn error_then_answer(name: &str, call: &str) -> String {
+    let fake = Fake::start_seq(vec![Script::tool(name, call), Script::text(&["Sorry."])]).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "do it").await;
+    let msgs = c.turn().await;
+    assert_eq!(done_text(&msgs), "Sorry.");
+    assert_eq!(fake.requests().len(), 2);
+    let tools = tool_msgs(&fake, 1);
+    let content = tools[0]["content"].as_str().unwrap();
+    assert!(content.starts_with("error:"), "{content}");
+    content.to_owned()
+}
+
+#[tokio::test]
+async fn bad_args() {
+    let content = error_then_answer("weather", r#"{"nope":1}"#).await;
+    assert!(content.starts_with("error: bad arguments"), "{content}");
+    let content = error_then_answer("weather", "{not json").await;
+    assert!(content.starts_with("error: bad arguments"), "{content}");
+    let huge = json!({"action": "now", "place": "x".repeat(5000)}).to_string();
+    let content = error_then_answer("media", &huge).await;
+    assert!(content.len() < 300, "{}", content.len());
+}
+
+#[tokio::test]
+async fn unknown_tool() {
+    let content = error_then_answer("hack", "{}").await;
+    assert_eq!(content, "error: unknown tool hack");
+}
+
+#[tokio::test]
+async fn round_cap() {
+    let fake = Fake::start(Script::tool("weather", &args(&json!({"action": "now"})))).await;
+    fake.set_forecast(forecast_json());
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "loop forever").await;
+    let msgs = c.turn().await;
+    assert_eq!(
+        done_text(&msgs),
+        "I couldn't finish that. I got as far as checking the weather."
+    );
+    assert!(matches!(msgs.last(), Some(ServerMsg::Done { timings, .. }) if timings.rounds == 4));
+    assert_eq!(fake.requests().len(), 4);
+}
+
+fn echo_call() -> Script {
+    Script::tool(
+        "echo_confirm",
+        &args(&json!({"action": "run", "text": "hello"})),
+    )
+}
+
+/// Reads until the `confirm` event; returns its id and question.
+async fn until_confirm(c: &mut Client) -> (u64, String) {
+    loop {
+        match c.recv().await {
+            ServerMsg::Confirm {
+                confirm_id,
+                question,
+                ..
+            } => return (confirm_id, question),
+            ServerMsg::Delta { .. } => {}
+            other => panic!("expected confirm, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn confirm_no_by_silence() {
+    let fake = Fake::start_seq(vec![echo_call(), Script::text(&["Okay, I won't."])]).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    let t = Instant::now();
+    c.ask("c1", "echo hello").await;
+    let (_, question) = until_confirm(&mut c).await;
+    assert_eq!(question, "Echo hello?");
+    let msgs = c.turn().await;
+    assert!(t.elapsed() >= Duration::from_secs_f64(CONFIRM_TIMEOUT));
+    assert_eq!(done_text(&msgs), "Okay, I won't.");
+    assert!(!d.ran("echo"), "{:?}", d.runner_log());
+    let content = tool_msgs(&fake, 1)[0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(content.starts_with("error: the user said no"), "{content}");
+}
+
+#[tokio::test]
+async fn confirm_yes() {
+    let fake = Fake::start_seq(vec![echo_call(), Script::text(&["Done."])]).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "echo hello").await;
+    let (id, _) = until_confirm(&mut c).await;
+    c.send(&ClientMsg::Answer {
+        conv: "c1".into(),
+        confirm_id: id + 1000,
+        yes: true,
+    })
+    .await;
+    c.send(&ClientMsg::Answer {
+        conv: "c1".into(),
+        confirm_id: id,
+        yes: true,
+    })
+    .await;
+    let msgs = c.turn().await;
+    assert!(matches!(&msgs[0], ServerMsg::Tool { .. }), "{msgs:?}");
+    assert_eq!(done_text(&msgs), "Done.");
+    assert_eq!(
+        d.runner_log(),
+        vec![vec!["echo".to_owned(), "hello".into()]]
+    );
+}
+
+#[tokio::test]
+async fn barge_in_cancels_pending() {
+    let fake = Fake::start_seq(vec![echo_call(), Script::text(&["New answer."])]).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "echo hello").await;
+    let (id, _) = until_confirm(&mut c).await;
+    c.ask("c1", "never mind, what's up").await;
+    let msgs = c.turn().await;
+    assert_eq!(deltas(&msgs), ["New answer."], "{msgs:?}");
+    assert_eq!(done_text(&msgs), "New answer.");
+    // A late yes for the old confirm does nothing.
+    c.send(&ClientMsg::Answer {
+        conv: "c1".into(),
+        confirm_id: id,
+        yes: true,
+    })
+    .await;
+    let late = c
+        .try_recv(Duration::from_secs_f64(CONFIRM_TIMEOUT * 2.0))
+        .await;
+    assert!(late.is_none(), "{late:?}");
+    assert!(!d.ran("echo"), "{:?}", d.runner_log());
+    // The cancelled turn left nothing in history.
+    let msgs = fake.requests()[1]["messages"].as_array().unwrap().clone();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn disconnect_cancels() {
+    let mut script = Script::text(&["a", "b"]);
+    script.chunks[1].0 = Duration::from_secs(30);
+    let fake = Fake::start(script).await;
+    let d = spawn(&fake, 60.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "talk").await;
+    assert!(matches!(c.recv().await, ServerMsg::Delta { .. }));
+    drop(c);
+    let t = Instant::now();
+    while fake.disconnects() == 0 {
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "model request still open"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The daemon is still fine.
+    let mut c = Client::connect(&d.sock()).await;
+    c.send(&ClientMsg::Status).await;
+    assert!(matches!(c.recv().await, ServerMsg::Status(_)));
+}
+
+#[tokio::test]
+async fn turn_timeout() {
+    let script = Script {
+        chunks: vec![(Duration::ZERO, sse_text("Hi"))],
+        hang: Hang::AfterHeaders,
+        ..Script::default()
+    };
+    let fake = Fake::start(script).await;
+    let d = spawn(&fake, 1.0);
+    let mut c = Client::connect(&d.sock()).await;
+    let t = Instant::now();
+    c.ask("c1", "hang").await;
+    let msgs = c.turn().await;
+    let el = t.elapsed();
+    assert!(
+        el >= Duration::from_millis(900) && el < Duration::from_secs(3),
+        "{el:?}"
+    );
+    assert_eq!(deltas(&msgs), ["Hi"]);
+    assert_eq!(
+        msgs.last(),
+        Some(&ServerMsg::Error {
+            conv: Some("c1".into()),
+            message: "That took too long, so I stopped.".into()
+        })
+    );
+    assert!(fake.wait_disconnects(1).await);
+}
+
+#[tokio::test]
+async fn brain_unreachable() {
+    let fake = Fake::start(Script::status(500)).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "hi").await;
+    assert_eq!(
+        c.turn().await.last(),
+        Some(&ServerMsg::Error {
+            conv: Some("c1".into()),
+            message: "I can't reach my brain right now.".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn history_kept() {
+    let fake = Fake::start_seq(vec![
+        Script::text(&["First."]),
+        Script::text(&["Second."]),
+        Script::text(&["Third."]),
+    ])
+    .await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "one").await;
+    assert_eq!(done_text(&c.turn().await), "First.");
+    c.ask("c1", "two").await;
+    assert_eq!(done_text(&c.turn().await), "Second.");
+    let msgs = fake.requests()[1]["messages"].as_array().unwrap().clone();
+    let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    assert!(msgs[1]["content"].as_str().unwrap().ends_with("one"));
+    assert_eq!(msgs[2]["content"], "First.");
+    // The system prompt and tool schemas are byte-identical across turns.
+    let reqs = fake.requests();
+    assert_eq!(reqs[0]["messages"][0], reqs[1]["messages"][0]);
+    assert_eq!(reqs[0]["tools"], reqs[1]["tools"]);
+    c.send(&ClientMsg::End { conv: "c1".into() }).await;
+    c.ask("c1", "three").await;
+    assert_eq!(done_text(&c.turn().await), "Third.");
+    assert_eq!(fake.requests()[2]["messages"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn markdown_stripped() {
+    let fake = Fake::start(Script::text(&["**Hi**"])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "greet").await;
+    let msgs = c.turn().await;
+    assert_eq!(deltas(&msgs), ["Hi"]);
+    assert_eq!(done_text(&msgs), "Hi");
+}

@@ -50,9 +50,20 @@ fn wait_for_socket(path: &Path) {
     panic!("socket never came up: {}", path.display());
 }
 
+/// Models on a closed port, so no test can reach a real model server.
+const CONFIG: &str = r#"
+[llm.local]
+url = "http://127.0.0.1:9/v1"
+
+[llm.cpa]
+url = "http://127.0.0.1:9/v1"
+"#;
+
 fn prepare() -> TempDir {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    std::fs::create_dir_all(dir.path().join("config/mono")).unwrap();
+    std::fs::write(dir.path().join("config/mono/config.toml"), CONFIG).unwrap();
     std::fs::set_permissions(
         dir.path().join("run"),
         std::fs::Permissions::from_mode(0o700),
@@ -198,7 +209,7 @@ fn oversized_line_closes_connection() {
 }
 
 #[test]
-fn ask_not_ready() {
+fn ask_without_model() {
     let d = spawn();
     let mut c = Client::connect(&sock(d.dir.path()));
     c.send(&ClientMsg::Ask {
@@ -209,7 +220,7 @@ fn ask_not_ready() {
     match c.recv() {
         ServerMsg::Error { conv, message } => {
             assert_eq!(conv.as_deref(), Some("c1"));
-            assert_eq!(message, "not ready");
+            assert_eq!(message, "I can't reach my brain right now.");
         }
         other => panic!("expected error, got {other:?}"),
     }
