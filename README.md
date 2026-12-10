@@ -70,11 +70,11 @@ Say "hey mono" (or "ok", "hi", "yo mono"), then talk. `--wake hermes` (`HERMES_W
 Only your voice wakes it, barges in or continues a conversation (`--speaker me`, the default). Enrol once:
 
 ```sh
-.venv/bin/python tests/enroll.py --add-user-clips   # from your hex dictations and recorded clips
-.venv/bin/python tests/record_clips.py              # record "Hey Mono" clips for the eval (uses the mic)
+.venv/bin/python tests/record_clips.py              # record "Hey Mono" clips (uses the mic)
+.venv/bin/python tests/enroll.py --add-user-clips   # voiceprint from your hex dictations and the recorded clips
 ```
 
-The voiceprint is stored in `~/.local/state/hermes-wake/voiceprint.npz` (mode 0600). Without one, the engine warns once and lets everyone in. `--speaker any` turns the check off.
+The voiceprint is stored in `~/.local/state/hermes-wake/voiceprint.npz` (mode 0600). Without one (or with an unusable one), the engine logs one error line (the overlay's console) and lets everyone in. `--speaker any` turns the check off.
 
 To use Hermes, enable its API server on the machine it runs on (in `~/.hermes/.env`: `API_SERVER_ENABLED=true`,
 `API_SERVER_KEY=…`, and `API_SERVER_HOST` set to an address this machine can reach; keep it off the open internet:
@@ -155,9 +155,9 @@ tests/engine_test.sh                    # synthetic clips through the engine (ne
 .venv/bin/python tests/fastlane_test.py # routing, hand-off, context for Hermes, tools with the shell stubbed
 .venv/bin/python tests/endpoint_test.py # early end of turn; a mid-sentence pause still waits (needs hex)
 .venv/bin/python tests/speech_test.py   # spoken replies: sentence cutting, stop, follow-up after the last word, barge-in (needs hex)
-.venv/bin/python tests/wake_clips.py    # synthesize wake eval clips (900 voices) into ~/.cache/hermes-wake-eval
+.venv/bin/python tests/wake_clips.py    # synthesize wake eval clips (900 voices; --wake mono|hermes, default mono) into ~/.cache/hermes-wake-eval
 .venv/bin/python tests/wake_eval.py     # wake recall, confusables, false wakes on your own hex dictations (needs hex);
-                                         # --wake mono|hermes, --speaker me|any (gated or ungated), sets pos hard upos uhard user libri
+                                         # --wake mono (default)|hermes, --speaker me|any (gated or ungated), sets pos hard upos uhard user libri
 .venv/bin/python tests/speaker_eval.py  # speaker models: rejects the user, accepts others, ms per check
 .venv/bin/python tests/speaker_test.py  # the speaker gate in the engine: wake, barge-in, follow-up, missing voiceprint
 .venv/bin/python tests/enroll.py        # make the voiceprint (--add-user-clips)

@@ -325,28 +325,47 @@ never wakes, and "monospace", "mono-tasking" and "mono audio" don't. `--wake her
 | false wakes, 1.54 h of LibriSpeech | 0 | 0 |
 | recall, 600 synthetic clips (reference only) | 72.7% | 0.5% (other voices, as intended) |
 
+Read these numbers with their limits. Ungated, 4/300 confusables (1.3%) woke: above the 1% bar set for this phrase
+and above Hermes's 2/300 baseline. The gated 0/300 only shows that the gate rejects synthetic voices; it says nothing
+about the user's own near-misses ("Hey Mona" in their voice), because the user's hard set is empty (`uhard`: they chose
+not to record more). The gated 19/20 on the user's clips is in-sample (those clips are in the voiceprint); the
+held-out evidence is `speaker_eval`'s 0% rejects of the user's wake clips with a voiceprint of dictations only.
+
 The synthetic recall is below Hermes's 95.3% because hex mishears the TTS "Mono" as Mona/Mana/Milo ("Yo Mono"
 worst). It is a reported aim, not a bar: the user's own voice is what counts.
 
 ### Speaker check
 
 Wakes, barge-ins and follow-ups are checked against a voiceprint of the user (`--speaker me`, the default;
-`tests/enroll.py`, stored in `~/.local/state/hermes-wake/voiceprint.npz`, mode 0600). It scores the audio hex
-already transcribed, so it adds one embedding (~17 ms). `tests/speaker_eval.py` enrols on 61 dictations and tests
+`tests/enroll.py`, stored in `~/.local/state/hermes-wake/voiceprint.npz`, mode 0600). Wake and barge-in
+audio runs from the start of the speech stretch (up to 8 s), which during a reply is mostly mono's own voice, so
+`SpeakerCheck.check` scores the first 3.5 s and, if there is more, the last 2.5 s, and passes when either does;
+follow-ups are judged on their first 3.5 s. Each window is embedded once (~10 ms per second of audio), at most 6 s
+(~60 ms) in total. `tests/speaker_eval.py` enrols on 61 dictations and tests
 on the user's other dictations and 20 wake clips against 300 synthetic voices, 262 LibriSpeech clips, 32 clips of
 the reply voice and 6 more:
 
 | model | threshold | user rejected (dictations / wake clips) | others accepted | median per check |
 |---|---|---|---|---|
-| CAM++ | 0.41 | 0.0% / 5.0% | 0.2% | 16.7 ms |
-| WeSpeaker (chosen) | 0.44 | 0.0% / 0.0% | 0.5% | 17.4 ms |
-| TitaNet | 0.35 | 0.0% / 5.0% | 0.3% | 14.7 ms |
+| CAM++ | 0.41 | 0.0% / 5.0% | 0.2% | 16.4 ms |
+| WeSpeaker (chosen) | 0.44 | 0.0% / 0.0% | 0.5% | 16.9 ms |
+| TitaNet | 0.35 | 0.0% / 5.0% | 0.3% | 14.3 ms |
 
-Targets: rejects the user at most 2%, accepts others at most 1%, at most 30 ms. Only WeSpeaker meets all three on
-the wake clips. The reply voice never passes (0 of 32), so a spoken "hey mono" can't barge in on itself. A rejected
+Targets: rejects the user at most 2%, accepts others at most 1%, at most 30 ms. All three keep others under 1%
+and the dictation rejects at 0%, but only WeSpeaker rejects none of the wake clips. None of the 32 reply-voice clips
+(6 of them mono's own voice) passes, so a spoken "hey mono" can't barge in on itself. A rejected
 wake stays idle (a `rejected` event), a rejected barge-in is ignored, and a rejected follow-up doesn't extend the
-window. Audio too short to judge counts as the user. With no voiceprint, or one made by another model, the engine
-warns once and runs as `--speaker any`.
+window (its live card is retired by an empty, cancelled `final`). Audio too short to judge counts as the user. With
+no voiceprint, or an unusable one (another model, wrong size, not unit length), the engine emits one `error` event,
+which the overlay only logs, and runs as `--speaker any`.
+
+**Known limit: overlapped speech.** `speaker_eval` mixes the 20 wake clips over the reply voice (3 s of reply, then the
+phrase with the reply still playing) at reply levels of -20, -12, -6 and 0 dB relative to the user. WeSpeaker rejects
+the user's clip in 100% of cases at every level for the full window, the tail and either (CAM++ and TitaNet likewise,
+except 85-90% for the tail at -20 dB with the 32-clip mix). That is far above the 10% bar, so with the gate on, a
+spoken barge-in over a reply of similar loudness will not work (typing, the cancel command or waiting still do).
+An ad hoc sweep of tail lengths (1-2.5 s) rejected 60-100% at -6 dB, so no window choice rescues it. The threshold was
+not tuned; fixing it needs echo cancellation or ducking the reply while the mic listens.
 
 ## The TV version
 
