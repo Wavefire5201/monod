@@ -46,7 +46,8 @@ fn status() -> ExitCode {
 }
 
 /// `announce [--notify TITLE] TEXT...`: have the voice engine say TEXT. With `--notify`, a
-/// critical desktop notification is shown first (so a timer still shows when monod is down).
+/// critical desktop notification follows (so a timer still shows when monod is down); it
+/// comes second because a missing notification daemon can stall `notify-send` for ~25 s.
 fn announce(mut args: Vec<String>) -> ExitCode {
     let title =
         (args.first().map(String::as_str) == Some("--notify") && args.len() > 1).then(|| {
@@ -58,6 +59,10 @@ fn announce(mut args: Vec<String>) -> ExitCode {
         eprintln!("usage: monoctl announce [--notify TITLE] TEXT");
         return ExitCode::from(2);
     }
+    let sent = send_announce(&text);
+    if let Err(msg) = &sent {
+        eprintln!("monoctl: {msg}");
+    }
     if let Some(title) = title {
         let shown = std::process::Command::new("notify-send")
             .args(["-u", "critical", "-a", "mono", "--", &title, &text])
@@ -66,12 +71,10 @@ fn announce(mut args: Vec<String>) -> ExitCode {
             eprintln!("monoctl: notify-send failed");
         }
     }
-    match send_announce(&text) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("monoctl: {msg}");
-            ExitCode::FAILURE
-        }
+    if sent.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
