@@ -417,7 +417,7 @@ class Engine:
         return len(words) >= 2 and sum(w in said for w in words) >= 0.6 * len(words)
 
     def barge_in(self, heard):
-        """"The wake phrase while it was answering: stop talking and take a new turn in the same conversation."""
+        """The wake phrase while it was answering: stop talking and take a new turn in the same conversation."""
         emit("reply_end", text=self.reply_text or "Stopped.")
         self.hush()
         if self.chat:
