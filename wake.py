@@ -34,9 +34,10 @@ EXACT = r"herm[eè]s"  # the word itself counts as a sentence's first or second 
 # Near-misses the recognizer makes of a quick "Hermes"; only count after "hey"/"okay"/...
 FUZZY = r"herm(?:ie|y|ee|i|u)?[sz]|herm(?:y|ie|e)'s|her\s?mees|her\s?me'?s|harmes|herpes|hurries|herbie'?s|herbies|hermease"
 # hex's spellings of "mono" (tests/wake_spellings.py); "mano"/"manu" came once each. No "-" boundary ("mono-phonic"),
-# and "mono audio" is the ordinary word.
+# and "mono audio", "Manu's", "mano a mano", "mono tasking" (hex drops the hyphen) are ordinary phrases.
 MONO = r"mono|monno|moño|moe\s?no|mo\s?no|mano|manu"
-MONO_END = r"(?=$|[\s.,!?;:'])(?!\s+audio\b)"
+MONO_LEAD = LEAD + "|you"  # "Yo" often comes out "You"
+MONO_END = r"(?=$|[\s.,!?;:'])(?!\s+audio\b|'s\b|\s+a\s+mano\b|\s+task(?:ing)?\b)"
 
 
 @dataclass(frozen=True)
@@ -65,8 +66,8 @@ PHRASES = {
         ("hey mono#0.01", "ok mono#0.01", "hey moe no#0.01", "hey mo no#0.01", "hey mano#0.01", "ok mano#0.01",
          "hey manu#0.01", "ok manu#0.01"),
         # always behind a lead word: bare "mono" is an ordinary word
-        re.compile(rf"{BREAK}(?P<lead>{LEAD})[\s,.!?]+(?P<word>{MONO}){MONO_END}", re.I),
-        re.compile(rf"^\s*(?:{LEAD})[\s,.!?]+(?:{MONO})\b[\s,.!?]*", re.I),
+        re.compile(rf"{BREAK}(?P<lead>{MONO_LEAD})[\s,.!?]+(?P<word>{MONO}){MONO_END}", re.I),
+        re.compile(rf"^\s*(?:{MONO_LEAD})[\s,.!?]+(?:{MONO})\b[\s,.!?]*", re.I),
         ("hey mono", "ok mono")),
 }
 
@@ -87,7 +88,7 @@ def strip_wake(text, phrase=PHRASES["hermes"]):
 def label(m, phrase=PHRASES["hermes"]):
     g = m.groupdict()
     lead = (g.get("lead") or g.get("lead2") or "").lower()
-    lead = {"okay": "ok", "hay": "hey"}.get(lead, lead)
+    lead = {"okay": "ok", "hay": "hey", "you": "yo"}.get(lead, lead)
     return f"{lead}_{phrase.name}" if re.fullmatch(LEAD, lead) else phrase.name
 
 

@@ -22,10 +22,12 @@ check("hey mono wakes", wake.find_wake("Hey Mono, what time is it?", M) is not N
 check("request kept", wake.strip_wake("Hey Mono, what time is it?", M) == "what time is it?")
 check("okay. mono wakes", wake.find_wake("Okay. Mono, pause.", M) is not None)
 check("bare mono doesn't", wake.find_wake("Mono, pause the music.", M) is None)
-for s in ["I use a monospace font.", "Hey, monopoly night?", "Turn on mono audio.", "No no no."]:
+for s in ["I use a monospace font.", "Hey, monopoly night?", "Turn on mono audio.", "No no no.",
+          "Hey man, oh", "Hey Manuel", "hey, manual", "Hey Manu's car", "Hey, mano a mano", "Hey, mono tasking is hard"]:
     check(f"no wake: {s}", wake.find_wake(s, M) is None)
 for w in ["mano", "manu"]:
     check(f"hex spelling: Okay, {w.title()}.", wake.find_wake(f"Okay, {w.title()}.", M) is not None)
+check("yo heard as you", wake.label(wake.find_wake("You mono, hi", M), M) == "yo_mono")
 check("no wake: hey mono-phonic", wake.find_wake("Hey mono-phonic recording.", M) is None)
 check("no wake: hi, mono audio", wake.find_wake("Hi, mono audio is on", M) is None)
 check("loose keywords tokenize", all("<unk>" not in wake.keywords_text([k], 2.0, 0.01) for k in M.loose))

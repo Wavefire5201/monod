@@ -22,6 +22,9 @@ CLIPS = {
     # latency.py: one breath, wake phrase and question together; both are safe to send to real tools
     "lat_ask": ["Hey Hermes, what is the tallest mountain on Earth?"],
     "lat_fast": ["Hey Hermes, how much RAM am I using?"],
+    "lat_ask_mono": ["Hey Mono, what is the tallest mountain on Earth?"],
+    "lat_fast_mono": ["Hey Mono, how much RAM am I using?"],
+    "pos_mono": ["Hey Mono.", "Remind me to call mom tomorrow at five, and then play some lo-fi music."],
     "neg_chat": ["I was reading about Greek mythology and the messenger gods, it was pretty interesting."],
 }
 

@@ -2,7 +2,7 @@
 
 pos/: the wake phrase, often followed by a request. hard/: confusable phrases that must not wake.
 Writes to $HERMES_EVAL/data (default ~/.cache/hermes-wake-eval), ~90 MB, after fetching the voice (~95 MB) there.
-Run: .venv/bin/python tests/wake_clips.py [n_pos n_hard]     then tests/wake_eval.py
+Run: .venv/bin/python tests/wake_clips.py [--wake mono] [n_pos n_hard]  (mono -> data/mono/{pos,hard})     then tests/wake_eval.py
 """
 import json
 import os
@@ -26,6 +26,14 @@ HARD = ["Hey there.", "Her mess was everywhere.", "Hey Herman.", "Hermione read 
         "The hermit lived alone.", "Her knees hurt.", "Hey homies.", "Pass me the thermos.", "Hermosa Beach is nice.",
         "Hey, her name is Mary.", "Harm is done.", "Hey Siri.", "Okay Google.", "The messages are here.",
         "Her mistakes were small.", "Hey, hear me out.", "Thermal paste.", "Hey Thomas.", "Okay, her memes are funny."]
+
+
+MONO_POS = ["Hey Mono.", "Okay Mono.", "Hey Mono, what time is it?", "Hey, Mono.", "Hi Mono.", "Yo Mono.",
+            "Hey Mono, are you there?", "Okay Mono, what's the weather like?",
+            "Hey Mono, how much RAM am I using?", "Hey Mono, pause the music.", "Hello Mono.", "Hey Mono, turn it down a bit."]
+MONO_HARD = ["Hey Mona.", "I use a monospace font.", "We played Monopoly.", "Turn on mono audio.", "Hey Moto.", "No no.",
+             "Hey Bono.", "Okay, more noise.", "Hey, mono-tasking is hard.", "My nose.", "Hey there.", "Hey Manuel.",
+             "Hey, no more.", "Okay, Monet painted it.", "Hey Monica.", "The monotone voice."]
 
 
 def ipa(text):
@@ -80,7 +88,8 @@ def write(path, x):
         w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
 
 
-def main(n_pos=600, n_hard=300):
+def main(n_pos=600, n_hard=300, wake="hermes"):
+    pos, hard, sub = (MONO_POS, MONO_HARD, "mono/") if wake == "mono" else (POS, HARD, "")
     HERE.mkdir(parents=True, exist_ok=True)
     if not V.exists():
         subprocess.run(f"curl -fsSL {VOICE_URL} | tar xj -C {HERE}", shell=True, check=True)
@@ -89,9 +98,9 @@ def main(n_pos=600, n_hard=300):
                                                    tokens=str(V / "tokens.txt")), num_threads=16)))
     nspk = tts.num_speakers
     rng = np.random.default_rng(7)
-    ipas = {t: ipa(t) for t in POS + HARD}
-    for kind, phrases, n in (("pos", POS, n_pos), ("hard", HARD, n_hard)):
-        out = HERE / "data" / kind
+    ipas = {t: ipa(t) for t in pos + hard}
+    for kind, phrases, n in (("pos", pos, n_pos), ("hard", hard, n_hard)):
+        out = HERE / "data" / sub / kind
         out.mkdir(parents=True, exist_ok=True)
         meta = []
         for i in range(n):
@@ -112,4 +121,7 @@ def main(n_pos=600, n_hard=300):
 
 
 if __name__ == "__main__":
-    main(*map(int, sys.argv[1:]))
+    a = sys.argv[1:]
+    mono = "--wake" in a and a[a.index("--wake") + 1] == "mono"
+    a = [x for i, x in enumerate(a) if x != "--wake" and (i == 0 or a[i - 1] != "--wake")]
+    main(*map(int, a), wake="mono" if mono else "hermes")

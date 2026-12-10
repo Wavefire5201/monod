@@ -1,12 +1,18 @@
 """Wake word accuracy: streams the eval sets through wake.WakeDetector with hex confirming, as the engine does.
 
-Sets: pos/hard from tests/wake_clips.py; "user" = your own hex dictation recordings (real voice, real mic; the
-two that say "Hermes" are left out); "libri" = LibriSpeech test-clean as .wav under $HERMES_EVAL/LibriSpeech
+Sets: pos/hard from tests/wake_clips.py (--wake mono: data/mono/); upos/uhard = the user's own pos+req / hard
+clips (record_clips.py); "user" = your own hex dictation recordings (real voice, real mic; the
+ones that say "Hermes" or "mono" are left out); "libri" = LibriSpeech test-clean as .wav under $HERMES_EVAL/LibriSpeech
 (optional: fetch https://www.openslr.org/resources/12/test-clean.tar.gz and convert the .flac to 16 kHz .wav).
 Needs the hex service. --no-confirm measures the keyword spotter alone (the old behaviour).
-Run: .venv/bin/python tests/wake_eval.py [--no-confirm] [pos hard user libri]
+Run: .venv/bin/python tests/wake_eval.py [--no-confirm] [--wake hermes|mono] [pos hard upos uhard user libri]
 2026-12-08: recall 95.3% (spotter alone: 50.5%), confusables 2/300 (21/300), 0 false wakes in 0.6 h of
 dictation and 1.5 h of LibriSpeech.
+2026-12-10 hermes re-run: recall 95.3%, confusables 1/300, 0 false wakes in 0.63 h of dictation.
+2026-12-10 --wake mono: user's clips 19/20 = 95.0% (the miss is a near-silent clip hex hears no speech in); synthetic
+recall 72.7% (hex mishears the TTS "Mono" as Mona/Mana/Milo; "Yo Mono" is the worst; the full-clip transcript alone
+matches 63%); confusables 4/300 = 1.3% (hex hears "Hey Mona/Moto/Bono" as "Hey, Mono." and "mono-tasking" as "Mono,
+to ask you this"); 0 false wakes in 0.63 h of dictation and 1.54 h of LibriSpeech. No upos hard clips exist (uhard skipped).
 """
 import json
 import os
@@ -40,17 +46,25 @@ def load(path):
     return x
 
 
-def sets():
-    hermes = {e["recording"] for e in json.loads(subprocess.run(
-        ["hex", "history", "--json", "--limit", "100000", "--grep", "hermes"], capture_output=True, text=True).stdout
+def said(word):
+    """Recordings whose hex transcript holds the word."""
+    return {e["recording"] for e in json.loads(subprocess.run(
+        ["hex", "history", "--json", "--limit", "10000", "--grep", word], capture_output=True, text=True).stdout
         or "{}").get("entries", [])}
-    return {"pos": sorted((DATA / "data/pos").glob("*.wav")), "hard": sorted((DATA / "data/hard").glob("*.wav")),
-            "user": [p for p in sorted(HEX.glob("*.wav")) if str(p) not in hermes],
+
+
+def sets(wake):
+    skip = said("hermes") | said("mono")
+    d = DATA / "data" / ("mono" if wake == "mono" else "")
+    return {"pos": sorted((d / "pos").glob("*.wav")), "hard": sorted((d / "hard").glob("*.wav")),
+            "upos": sorted((DATA / "user/pos").glob("*.wav")) + sorted((DATA / "user/req").glob("*.wav")),
+            "uhard": sorted((DATA / "user/hard").glob("*.wav")),
+            "user": [p for p in sorted(HEX.glob("*.wav")) if str(p) not in skip],
             "libri": sorted((DATA / "LibriSpeech").rglob("*.wav"))[::4]}
 
 
 def hex_tx(samples):
-    """hex transcribe, waiting out "busy" (the workers share one hex)."""
+    """hex transcribe, waiting out "busy"/"transport" (the workers share one hex)."""
     global _calls
     _calls += 1
     fd, path = tempfile.mkstemp(suffix=".wav", dir=os.environ.get("XDG_RUNTIME_DIR"))
@@ -71,7 +85,7 @@ def hex_tx(samples):
                 return r.get("text", "")
             if r.get("code") == "no-speech":
                 return ""
-            if r.get("code") != "busy":
+            if r.get("code") not in ("busy", "transport"):  # transport: hex garbles a reply under parallel load
                 return None
             time.sleep(0.02)
         return ""  # as the engine: busy is no wake
@@ -79,10 +93,10 @@ def hex_tx(samples):
         Path(path).unlink()
 
 
-def init(confirm):
+def init(confirm, name):
     global _det
     import wake
-    _det = wake.WakeDetector(hex_tx if confirm else (lambda _s: None))
+    _det = wake.WakeDetector(hex_tx if confirm else (lambda _s: None), phrase=wake.PHRASES[name])
 
 
 def run_file(path):
@@ -101,17 +115,21 @@ def run_file(path):
 def main():
     args = sys.argv[1:]
     confirm = "--no-confirm" not in args
-    want = [a for a in args if not a.startswith("--")] or ["pos", "hard", "user"]
-    with ProcessPoolExecutor(6, initializer=init, initargs=(confirm,)) as ex:
-        for k, files in sets().items():
-            if k not in want or not files:
+    name = args[args.index("--wake") + 1] if "--wake" in args else "hermes"
+    want = [a for a in args if not a.startswith("--") and a != name] or ["pos", "hard", "user"]
+    with ProcessPoolExecutor(6, initializer=init, initargs=(confirm, name)) as ex:
+        for k, files in sets(name).items():
+            if k not in want:
+                continue
+            if not files:
+                print(f"{k:6} no clips, skipped", flush=True)
                 continue
             res = list(ex.map(run_file, files, chunksize=2))
             hours = sum(r[1] for r in res) / 3600
             n_hit, n_trig = sum(bool(r[2]) for r in res), sum(len(r[2]) for r in res)
-            if k == "pos":
+            if k in ("pos", "upos"):
                 summ = f"recall {n_hit}/{len(res)} = {n_hit / len(res):.1%}"
-            elif k == "hard":
+            elif k in ("hard", "uhard"):
                 summ = f"confusables woke {n_hit}/{len(res)}: " + "; ".join(r[2][0][3] or r[2][0][2] for r in res if r[2])[:200]
             else:
                 summ = f"{n_trig} false wakes in {hours:.2f} h" + "".join(
