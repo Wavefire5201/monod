@@ -4,7 +4,6 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -16,7 +15,7 @@ use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema}
 const GIB: f64 = 1_073_741_824.0;
 const MIB: f64 = 1_048_576.0;
 /// Below this much swap in use it is not worth saying.
-const SWAP_QUIET: f64 = 0.25 * GIB;
+const SWAP_QUIET: f64 = GIB;
 
 // Plain comments on variants: doc comments would make schemars emit `oneOf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -47,7 +46,7 @@ struct Args {
     what: Option<What>,
 }
 
-/// A filesystem's size, free space and identity (to tell `/home` from `/`).
+/// A filesystem's size, free space and `f_fsid` (to tell `/home` from `/`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Space {
     total: u64,
@@ -60,7 +59,7 @@ fn statvfs(path: &Path) -> Option<Space> {
     Some(Space {
         total: s.f_blocks.checked_mul(s.f_frsize)?,
         free: s.f_bavail.checked_mul(s.f_frsize)?,
-        id: fs::metadata(path).ok()?.dev(),
+        id: s.f_fsid,
     })
 }
 
@@ -79,25 +78,44 @@ impl Default for System {
     }
 }
 
-/// `"173 gigabytes"`, `"1.8 terabytes"`, `"3.2 gigabytes"`: rounded for speech.
+/// `"173 gigabytes"`, `"1.8 terabytes"`, `"3.2 gigabytes"`: rounded for speech. Units promote
+/// before rounding could print "1000 gigabytes" or "1024 megabytes".
 #[allow(clippy::cast_precision_loss)]
 fn size(bytes: u64) -> String {
     let b = bytes as f64;
-    let (v, unit) = if b >= 1000.0 * GIB {
-        (b / (1024.0 * GIB), "terabyte")
-    } else if b >= GIB {
-        (b / GIB, "gigabyte")
-    } else {
-        ((b / MIB).max(1.0), "megabyte")
-    };
-    let n = if unit == "gigabyte" && v < 10.0 || unit == "terabyte" {
-        format!("{v:.1}")
-    } else {
-        format!("{v:.0}")
-    };
+    if b >= 1024.0 * GIB {
+        return plain(b / (1024.0 * GIB), "terabyte", 1);
+    }
+    if b >= 999.5 * GIB {
+        return "about 1 terabyte".into();
+    }
+    if b >= GIB * 0.99951 {
+        let v = b / GIB;
+        return plain(v, "gigabyte", usize::from(v < 9.95));
+    }
+    plain((b / MIB).max(1.0), "megabyte", 0)
+}
+
+fn plain(v: f64, unit: &str, decimals: usize) -> String {
+    let n = format!("{v:.decimals$}");
     let n = n.strip_suffix(".0").unwrap_or(&n);
-    let plural = if n == "1" { "" } else { "s" };
-    format!("{n} {unit}{plural}")
+    format!("{n} {unit}{}", if n == "1" { "" } else { "s" })
+}
+
+/// Whole gigabytes for RAM, snapping a total that is within 3% of a common size.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn ram_total_gib(bytes: u64) -> u64 {
+    const COMMON: [u64; 14] = [2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256];
+    let g = bytes as f64 / GIB;
+    COMMON
+        .iter()
+        .find(|c| (g - **c as f64).abs() <= 0.03 * **c as f64)
+        .copied()
+        .unwrap_or_else(|| g.round() as u64)
 }
 
 /// A count of `unit`s with the plural as needed.
@@ -123,33 +141,64 @@ impl System {
         )
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     fn ram(&self) -> Option<String> {
         let m = self.meminfo()?;
         let (total, avail) = (*m.get("MemTotal")?, *m.get("MemAvailable")?);
+        let total_g = ram_total_gib(total).max(1);
+        let used_g = (((total.saturating_sub(avail)) as f64 / GIB).round() as u64).min(total_g);
         let mut s = format!(
-            "You're using {} of {} of memory, with {} available.",
-            size(total.saturating_sub(avail)),
-            size(total),
-            size(avail)
+            "You're using {used_g} of your {} of memory, and {} are free.",
+            plain(total_g as f64, "gigabyte", 0),
+            total_g - used_g
         );
-        let swap = m
-            .get("SwapTotal")?
-            .saturating_sub(m.get("SwapFree").copied().unwrap_or(0));
-        #[allow(clippy::cast_precision_loss)]
+        let swap_total = m.get("SwapTotal").copied().unwrap_or(0);
+        let swap = swap_total.saturating_sub(m.get("SwapFree").copied().unwrap_or(0));
         if swap as f64 >= SWAP_QUIET {
-            let _ = write!(s, " {} of swap is in use.", size(swap));
+            let g = (swap as f64 / GIB).round() as u64;
+            let (verb, unit) = if g == 1 {
+                ("is", "gigabyte")
+            } else {
+                ("are", "gigabytes")
+            };
+            let _ = write!(s, " Another {g} {unit} {verb} in swap");
+            s.push_str(if swap as f64 >= 0.9 * swap_total as f64 {
+                ", and swap is nearly full."
+            } else {
+                "."
+            });
         }
         Some(s)
     }
 
+    /// Whether `/home` is a RAM-backed mount per `/proc/mounts`.
+    fn home_in_ram(&self) -> bool {
+        self.read("proc/mounts").is_some_and(|m| {
+            m.lines().any(|l| {
+                let mut f = l.split_whitespace().skip(1);
+                f.next() == Some("/home") && matches!(f.next(), Some("tmpfs" | "ramfs"))
+            })
+        })
+    }
+
     fn disk(&self) -> Option<String> {
-        let main = (self.disk)(&self.root)?;
+        let main = (self.disk)(&self.root).filter(|m| m.total > 0)?;
         let mut s = format!(
             "You have {} free of {} on the main drive.",
             size(main.free),
             size(main.total)
         );
-        if let Some(home) = (self.disk)(&self.root.join("home")).filter(|h| h.id != main.id) {
+        let home = (self.disk)(&self.root.join("home")).filter(|h| {
+            h.total > 0
+                && h.id != main.id
+                && (h.total, h.free) != (main.total, main.free)
+                && !self.home_in_ram()
+        });
+        if let Some(home) = home {
             let _ = write!(
                 s,
                 " Your home drive has {} free of {}.",
@@ -217,6 +266,11 @@ impl System {
         })
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     fn cpu(&self) -> Option<String> {
         let load: f64 = self
             .read("proc/loadavg")?
@@ -224,13 +278,9 @@ impl System {
             .next()?
             .parse()
             .ok()?;
-        Some(match self.cores() {
-            Some(n) => format!(
-                "The processor load is {load:.1} across {}.",
-                count(n, "core")
-            ),
-            None => format!("The processor load is {load:.1}."),
-        })
+        let cores = self.cores().filter(|n| *n > 0)? as f64;
+        let pct = (load / cores * 100.0).clamp(0.0, 100.0).round() as u64;
+        Some(format!("The processor is about {pct} percent busy."))
     }
 
     fn uptime(&self) -> Option<String> {
@@ -389,6 +439,15 @@ mod tests {
         (d, sys)
     }
 
+    async fn say_ram(d: &Path, s: &System, body: String) -> Result<ToolOutput, ToolError> {
+        write(d, "proc/meminfo", &body);
+        go(s, json!({"action": "status", "what": "ram"})).await
+    }
+
+    async fn say_disk(s: &System) -> Result<ToolOutput, ToolError> {
+        go(s, json!({"action": "status", "what": "disk"})).await
+    }
+
     fn ctx() -> ToolCtx {
         let paths = Paths {
             config: "/c".into(),
@@ -421,6 +480,12 @@ mod tests {
         assert_eq!(g(9.96), "10 gigabytes");
         assert_eq!(g(15.98), "16 gigabytes");
         assert_eq!(g(1843.2), "1.8 terabytes");
+        assert_eq!(g(999.6), "about 1 terabyte");
+        assert_eq!(g(1010.0), "about 1 terabyte");
+        assert_eq!(g(999.4), "999 gigabytes");
+        assert_eq!(g(1024.0), "1 terabyte");
+        assert_eq!(size(1_073_300_000), "1 gigabyte");
+        assert_eq!(size(1_073_100_000), "1023 megabytes");
         assert_eq!(g(2048.0), "2 terabytes");
         assert_eq!(size(300 << 20), "300 megabytes");
         assert_eq!(size(0), "1 megabyte");
@@ -432,7 +497,7 @@ mod tests {
         for (what, want) in [
             (
                 "ram",
-                "You're using 12 gigabytes of 31 gigabytes of memory, with 20 gigabytes available. 1 gigabyte of swap is in use.",
+                "You're using 12 of your 32 gigabytes of memory, and 20 are free. Another 1 gigabyte is in swap.",
             ),
             (
                 "disk",
@@ -442,7 +507,7 @@ mod tests {
                 "gpu",
                 "The GPU is 15 percent busy, using 3.2 gigabytes of 16 gigabytes of video memory.",
             ),
-            ("cpu", "The processor load is 1.3 across 16 cores."),
+            ("cpu", "The processor is about 8 percent busy."),
             ("uptime", "The computer has been up for 3 hours."),
         ] {
             let o = go(&s, json!({"action": "status", "what": what}))
@@ -451,6 +516,124 @@ mod tests {
             assert_eq!(o.text, want, "{what}");
             assert_eq!(o.template.as_deref(), Some(want), "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn ram_numbers_add_up_and_swap_wording() {
+        let (d, s) = fake();
+        let ram = |total_kb: u64, avail_kb: u64, swap_kb: u64, swap_free_kb: u64| {
+            format!(
+                "MemTotal: {total_kb} kB\nMemAvailable: {avail_kb} kB\nSwapTotal: {swap_kb} kB\nSwapFree: {swap_free_kb} kB\n"
+            )
+        };
+        // 31.2 GiB snaps to 32; used 14.4 -> 14; free is 32 - 14.
+        let o = say_ram(d.path(), &s, ram(32_700_000, 17_600_000, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            o.text,
+            "You're using 14 of your 32 gigabytes of memory, and 18 are free."
+        );
+        // No SwapTotal line at all still answers.
+        let o = say_ram(
+            d.path(),
+            &s,
+            "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            o.text,
+            "You're using 8 of your 16 gigabytes of memory, and 8 are free."
+        );
+        // Not near a common size: plain rounding.
+        let o = say_ram(d.path(), &s, ram(20_971_520, 10_485_760, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            o.text,
+            "You're using 10 of your 20 gigabytes of memory, and 10 are free."
+        );
+        // Swap under 1 GiB is left out; nearly full swap says so.
+        let o = say_ram(
+            d.path(),
+            &s,
+            ram(16_777_216, 8_388_608, 4_194_304, 3_670_016),
+        )
+        .await
+        .unwrap();
+        assert!(!o.text.contains("swap"), "{}", o.text);
+        let o = say_ram(
+            d.path(),
+            &s,
+            ram(16_777_216, 8_388_608, 16_777_216, 1_048_576),
+        )
+        .await
+        .unwrap();
+        assert!(
+            o.text
+                .ends_with(" Another 15 gigabytes are in swap, and swap is nearly full."),
+            "{}",
+            o.text
+        );
+        let o = say_ram(
+            d.path(),
+            &s,
+            ram(16_777_216, 8_388_608, 16_777_216, 8_388_608),
+        )
+        .await
+        .unwrap();
+        assert!(
+            o.text.ends_with(" Another 8 gigabytes are in swap."),
+            "{}",
+            o.text
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_skips_same_fsid_same_numbers_zero_and_ram_filesystems() {
+        let (d, mut s) = fake();
+        s.disk = |_| {
+            Some(Space {
+                total: 916 << 30,
+                free: 173 << 30,
+                id: 1,
+            })
+        };
+        assert!(!say_disk(&s).await.unwrap().text.contains("home"));
+        // Different ids but identical numbers is the same filesystem seen twice (btrfs subvolume).
+        s.disk = |p| {
+            Some(Space {
+                total: 916 << 30,
+                free: 173 << 30,
+                id: if p.ends_with("home") { 2 } else { 1 },
+            })
+        };
+        assert!(!say_disk(&s).await.unwrap().text.contains("home"));
+        s.disk = |p| {
+            Some(Space {
+                total: if p.ends_with("home") { 0 } else { 916 << 30 },
+                free: 0,
+                id: if p.ends_with("home") { 2 } else { 1 },
+            })
+        };
+        assert!(!say_disk(&s).await.unwrap().text.contains("home"));
+        s.disk = fake_disk;
+        assert!(say_disk(&s).await.unwrap().text.contains("home drive"));
+        write(
+            d.path(),
+            "proc/mounts",
+            "tmpfs /home tmpfs rw 0 0\n/dev/x / ext4 rw 0 0\n",
+        );
+        assert!(!say_disk(&s).await.unwrap().text.contains("home"));
+        s.disk = |_| {
+            Some(Space {
+                total: 0,
+                free: 0,
+                id: 1,
+            })
+        };
+        assert!(say_disk(&s).await.is_err());
     }
 
     #[tokio::test]
@@ -489,20 +672,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quiet_swap_is_not_mentioned() {
-        let (d, s) = fake();
-        write(
-            d.path(),
-            "proc/meminfo",
-            &MEMINFO.replace("15728640", "16777000"),
-        );
-        let o = go(&s, json!({"action": "status", "what": "ram"}))
-            .await
-            .unwrap();
-        assert!(!o.text.contains("swap"), "{}", o.text);
-    }
-
-    #[tokio::test]
     async fn uptime_units() {
         let (d, s) = fake();
         for (secs, want) in [
@@ -530,12 +699,17 @@ mod tests {
         let o = go(&s, json!({"action": "status", "what": "cpu"}))
             .await
             .unwrap();
-        assert!(o.text.ends_with("across 7 cores."), "{}", o.text);
-        write(d.path(), "sys/devices/system/cpu/online", "garbage");
+        assert_eq!(o.text, "The processor is about 18 percent busy.");
+        write(d.path(), "proc/loadavg", "30.0 1 1 1/1 1\n");
         let o = go(&s, json!({"action": "status", "what": "cpu"}))
             .await
             .unwrap();
-        assert_eq!(o.text, "The processor load is 1.3.");
+        assert_eq!(o.text, "The processor is about 100 percent busy.");
+        write(d.path(), "sys/devices/system/cpu/online", "garbage");
+        let e = go(&s, json!({"action": "status", "what": "cpu"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ToolError::Unavailable(_)), "{e:?}");
     }
 
     #[tokio::test]
