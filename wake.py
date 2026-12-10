@@ -33,37 +33,41 @@ END = r"(?=$|[\s.,!?;:'-])"
 EXACT = r"herm[eè]s"  # the word itself counts as a sentence's first or second word ("Yo" often comes out "You")
 # Near-misses the recognizer makes of a quick "Hermes"; only count after "hey"/"okay"/...
 FUZZY = r"herm(?:ie|y|ee|i|u)?[sz]|herm(?:y|ie|e)'s|her\s?mees|her\s?me'?s|harmes|herpes|hurries|herbie'?s|herbies|hermease"
-MONO = r"mono|monno|moño|moe\s?no|mo\s?no"
+# hex's spellings of "mono" (tests/wake_spellings.py); "mano"/"manu" came once each. No "-" boundary ("mono-phonic"),
+# and "mono audio" is the ordinary word.
+MONO = r"mono|monno|moño|moe\s?no|mo\s?no|mano|manu"
+MONO_END = r"(?=$|[\s.,!?;:'])(?!\s+audio\b)"
 
 
 @dataclass(frozen=True)
 class Phrase:
     name: str
-    strict: list  # fire on their own (used only when no transcriber answers)
-    loose: list   # candidates for confirmation
+    strict: tuple  # fire on their own (used only when no transcriber answers)
+    loose: tuple   # candidates for confirmation
     regex: re.Pattern  # the phrase in a transcript; group "lead"/"lead2" is the lead word
     prefix: re.Pattern  # leading phrase to drop from a follow-up turn's transcript
-    ready: list   # phrases announced in the "ready" event
+    ready: tuple  # phrases announced in the "ready" event
 
 
 PHRASES = {
     "hermes": Phrase(
         "hermes",
-        ["hey hermes", "ok hermes", "hermes#0.1"],
-        ["hey hermes#0.01", "ok hermes#0.01", "hermes#0.01", "hermies#0.01", "hermez#0.01", "her mees#0.01"],
+        ("hey hermes", "ok hermes", "hermes#0.1"),
+        ("hey hermes#0.01", "ok hermes#0.01", "hermes#0.01", "hermies#0.01", "hermez#0.01", "her mees#0.01"),
         re.compile(
             rf"{BREAK}(?:(?:(?P<lead>[\w']+)[\s,]+)?(?P<word>{EXACT})|(?P<lead2>{LEAD})[\s,]+(?P<fuzzy>{FUZZY}))"
             rf"{END}", re.I),
         re.compile(r"^\s*((hey|ok|okay|hi)[\s,]+)?hermes\b[\s,.!?]*", re.I),
-        ["hey hermes", "ok hermes", "hermes"]),
+        ("hey hermes", "ok hermes", "hermes")),
     "mono": Phrase(
         "mono",
-        ["hey mono", "ok mono"],
-        ["hey mono#0.01", "ok mono#0.01", "hey moe no#0.01", "hey mo no#0.01"],
+        ("hey mono", "ok mono"),
+        ("hey mono#0.01", "ok mono#0.01", "hey moe no#0.01", "hey mo no#0.01", "hey mano#0.01", "ok mano#0.01",
+         "hey manu#0.01", "ok manu#0.01"),
         # always behind a lead word: bare "mono" is an ordinary word
-        re.compile(rf"{BREAK}(?P<lead>{LEAD})[\s,.!?]+(?P<word>{MONO}){END}", re.I),
+        re.compile(rf"{BREAK}(?P<lead>{LEAD})[\s,.!?]+(?P<word>{MONO}){MONO_END}", re.I),
         re.compile(rf"^\s*(?:{LEAD})[\s,.!?]+(?:{MONO})\b[\s,.!?]*", re.I),
-        ["hey mono", "ok mono"]),
+        ("hey mono", "ok mono")),
 }
 
 
