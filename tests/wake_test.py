@@ -43,7 +43,7 @@ check("mono prefix", M.prefix.sub("", "Hey mono, play it").strip() == "play it")
 import json, subprocess, types  # noqa: E402
 import numpy as np  # noqa: E402
 
-check("--wake defaults to hermes", engine.parse_args(["--no-chat"]).wake == "hermes")
+check("--wake defaults to mono", engine.parse_args(["--no-chat"]).wake == "mono")
 a = engine.parse_args(["--wake", "mono", "--no-chat", "--speaker", "any"])
 check("--wake mono parsed", a.wake == "mono")
 eng = engine.Engine(a)

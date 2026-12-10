@@ -1,5 +1,5 @@
 """Spoken replies without speakers or network: sentence cutting, the Speaker's stop/restart handling, and the
-engine flow around it (follow-up opens after the last word; "Hey Hermes" over the reply cuts it off and starts a
+engine flow around it (follow-up opens after the last word; "Hey Mono" over the reply cuts it off and starts a
 new turn; the reply's own words don't). The barge-in clip goes through hex.
 Run: .venv/bin/python tests/speech_test.py"""
 
@@ -144,17 +144,17 @@ opened = next((t for t, k, d in ev if k == "state" and d.get("state") == "follow
 check("follow-up opens after the last word", opened is not None and opened >= last_audio - 0.05,
       f"opened {opened and opened - last_audio:+.2f} s vs last audio")
 
-# Its own words through the mic (no echo cancellation) must not count as "Hey Hermes".
+# Its own words through the mic (no echo cancellation) must not count as "Hey Mono".
 mount = load("neg_chat")
 eng, ev = run("Sure. " + "That's a fun question to think about. " * 4, audio=mount, seconds=10)
 check("other speech while it talks doesn't interrupt", not eng.chat.stopped,
       f"mode {eng.mode}")
 
-eng, ev = run("Here is a long answer. " * 12, audio=load("pos"), seconds=14,
+eng, ev = run("Here is a long answer. " * 12, audio=load("pos_mono"), seconds=14,
               until=lambda e, ev: any(k == "final" for _, k, _ in ev))
 kinds = [k for _, k, _ in ev]
 final = next((d.get("text") for _, k, d in ev if k == "final"), None)
-check("\"Hey Hermes\" over the reply interrupts", eng.chat.stopped and "listen" in kinds and final
+check("\"Hey Mono\" over the reply interrupts", eng.chat.stopped and "listen" in kinds and final
       and "call mom" in final.lower(), f"kinds {kinds[-8:]}, final {final!r}")
 
 print("PASS" if not fails else f"{fails} FAILED")

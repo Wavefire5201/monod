@@ -32,7 +32,7 @@ buf = io.StringIO()
 eng = engine.Engine(engine.parse_args(["--speaker", "any", *argv]))
 hermes = not isinstance(eng.chat, engine.Chat)
 # Only small talk against an agent with real tools: "pos" asks for a reminder, and Hermes will set one.
-clip_name = clip_name or ("neg_chat" if hermes else "pos")
+clip_name = clip_name or ("neg_chat" if hermes else "pos_mono" if eng.tx.phrase.name == "mono" else "pos")
 if hermes and clip_name.startswith("pos"):
     sys.exit(f"refusing to play {clip_name!r} to Hermes: it would act on it for real")
 print(f"brain: {eng.brain_label}, follow-up clip: {clip_name}")

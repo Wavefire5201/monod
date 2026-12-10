@@ -212,7 +212,7 @@ What that loop caught, in order:
 ## Latency
 
 Time from the end of speech to the first word on screen, measured with `tests/latency.py` (a one-breath
-"Hey Hermes, …" clip played in real time; every engine event stamped from the last word):
+"Hey Mono, …" small-talk clip (`lat_ask_mono`) played in real time; every engine event stamped from the last word):
 
 | Stage | First pass | 2026-12-08 (second pass) |
 |---|---|---|
@@ -310,6 +310,43 @@ is busy or down, the spotter's strict phrases decide alone, as before.
 
 Because the wake is decided on the transcript, the wake phrase and the request can be one breath: the audio from
 the start of that stretch becomes the turn, and the transcript is cut after the wake phrase.
+
+### "Hey Mono" (the default since 2026-12-10)
+
+"Hermes" collided with the agent's name and was hard to say quickly. The default is now "Hey Mono": the same two
+stages with another phrase (`wake.PHRASES`). A lead word (hey/ok/okay/hi/yo/hello) is required, so a bare "mono"
+never wakes, and "monospace", "mono-tasking" and "mono audio" don't. `--wake hermes` keeps the old phrase.
+
+| | ungated | `--speaker me` |
+|---|---|---|
+| recall, the user's clips (20) | 19/20 = 95.0% (the miss is near-silent: hex hears no speech) | 19/20 (0 rejected) |
+| confusables woke (300) | 4 (1.3%): hex hears "Hey Mona/Moto/Bono" as "Hey, Mono." | 0 (the gate rejected those 4) |
+| false wakes, 0.63 h of the user's dictations | 0 | 0 |
+| false wakes, 1.54 h of LibriSpeech | 0 | 0 |
+| recall, 600 synthetic clips (reference only) | 72.7% | 0.5% (other voices, as intended) |
+
+The synthetic recall is below Hermes's 95.3% because hex mishears the TTS "Mono" as Mona/Mana/Milo ("Yo Mono"
+worst). It is a reported aim, not a bar: the user's own voice is what counts.
+
+### Speaker check
+
+Wakes, barge-ins and follow-ups are checked against a voiceprint of the user (`--speaker me`, the default;
+`tests/enroll.py`, stored in `~/.local/state/hermes-wake/voiceprint.npz`, mode 0600). It scores the audio hex
+already transcribed, so it adds one embedding (~17 ms). `tests/speaker_eval.py` enrols on 61 dictations and tests
+on the user's other dictations and 20 wake clips against 300 synthetic voices, 262 LibriSpeech clips, 32 clips of
+the reply voice and 6 more:
+
+| model | threshold | user rejected (dictations / wake clips) | others accepted | median per check |
+|---|---|---|---|---|
+| CAM++ | 0.41 | 0.0% / 5.0% | 0.2% | 16.7 ms |
+| WeSpeaker (chosen) | 0.44 | 0.0% / 0.0% | 0.5% | 17.4 ms |
+| TitaNet | 0.35 | 0.0% / 5.0% | 0.3% | 14.7 ms |
+
+Targets: rejects the user at most 2%, accepts others at most 1%, at most 30 ms. Only WeSpeaker meets all three on
+the wake clips. The reply voice never passes (0 of 32), so a spoken "hey mono" can't barge in on itself. A rejected
+wake stays idle (a `rejected` event), a rejected barge-in is ignored, and a rejected follow-up doesn't extend the
+window. Audio too short to judge counts as the user. With no voiceprint, or one made by another model, the engine
+warns once and runs as `--speaker any`.
 
 ## The TV version
 

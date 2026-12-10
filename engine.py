@@ -189,7 +189,7 @@ class Transcriber:
         if raw:
             return text
         text = text or ""
-        # On the wake turn the clip starts before the wake phrase ("Hey Hermes, what time is it?").
+        # On the wake turn the clip starts before the wake phrase ("Hey Mono, what time is it?").
         return strip_wake(text, self.phrase) if self.through_wake else self.phrase.prefix.sub("", text).strip()
 
     def wake_check(self, samples):
@@ -245,7 +245,7 @@ class Engine:
         self.chat, self.brain_label = self.make_brain(args)
         self.approving = False  # Hermes asked for permission; the next utterance answers it
         self.cmds = queue.Queue()
-        # Replies are spoken too. The mic hears the speakers, so while it talks only "Hey Hermes" (barge-in)
+        # Replies are spoken too. The mic hears the speakers, so while it talks only the wake phrase (barge-in)
         # is listened for, and the follow-up window opens once it has finished.
         self.speaker = None
         if self.chat and args.voice != "off":
@@ -331,7 +331,7 @@ class Engine:
         if heard is not None and len(heard.audio):
             self.utt = [heard.audio]
             # Only words after the wake phrase count as the request having started. Wake confirmed after
-            # "Hey Hermes." and a pause: wait for the request (no-speech timeout), don't end the turn on silence.
+            # "Hey Mono." and a pause: wait for the request (no-speech timeout), don't end the turn on silence.
             self.heard_speech = bool(strip_wake(heard.text, self.tx.phrase))
         self.set_mode("listening")
 
@@ -417,7 +417,7 @@ class Engine:
         return len(words) >= 2 and sum(w in said for w in words) >= 0.6 * len(words)
 
     def barge_in(self, heard):
-        """"Hey Hermes" while it was answering: stop talking and take a new turn in the same conversation."""
+        """"The wake phrase while it was answering: stop talking and take a new turn in the same conversation."""
         emit("reply_end", text=self.reply_text or "Stopped.")
         self.hush()
         if self.chat:
@@ -637,7 +637,7 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-confirm", dest="confirm", action="store_false",
                     help="wake on the keyword spotter alone (old behaviour) instead of confirming candidates with hex")
-    ap.add_argument("--wake", choices=sorted(PHRASES), default="hermes", help="wake phrase: hey hermes or hey mono")
+    ap.add_argument("--wake", choices=sorted(PHRASES), default="mono", help="wake phrase: hey mono (default) or hey hermes")
     ap.add_argument("--speaker", choices=["me", "any"], default="me",
                     help="me: only the enrolled voice (tests/enroll.py) wakes, barges in or continues; any: everyone")
     ap.add_argument("--device", default=None, help="input device name or index")

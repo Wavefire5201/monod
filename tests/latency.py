@@ -1,6 +1,6 @@
-"""Where the time goes in a voice turn: a clip with the wake phrase and a question is played in real time,
+"""Where the time goes in a voice turn: a clip with the wake phrase (default "Hey Mono") and a question is played in real time,
 and every engine event is stamped relative to the moment the speech ended. Needs hex and the network.
-Run: .venv/bin/python tests/latency.py [--brain hermes|opencode] [clip ...]   (clips: lat_ask lat_fast)"""
+Run: .venv/bin/python tests/latency.py [--brain hermes|opencode] [clip ...]   (clips: lat_ask_mono lat_fast_mono; with --wake hermes: lat_ask lat_fast)"""
 import io
 import json
 import sys
@@ -77,7 +77,8 @@ def run(argv, name):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    clips = [a for a in args if a.startswith("lat_")] or ["lat_ask", "lat_fast"]
+    sfx = "" if "--wake" in args and args[args.index("--wake") + 1] == "hermes" else "_mono"  # "Hey Hermes" clips: --wake hermes
+    clips = [a for a in args if a.startswith("lat_")] or [f"lat_ask{sfx}", f"lat_fast{sfx}"]
     flags = [a for a in args if not a.startswith("lat_")]
     if "--voice-device" not in flags:  # time the voice without playing it
         import tempfile

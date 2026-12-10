@@ -2,14 +2,14 @@
 
 Prototype: always-on wake word → liquid-glass overlay → live transcript → a short spoken chat with an LLM, mirrored to the living-room TV.
 
-- **Wake word** (`wake.py`): two stages. A sherpa-onnx keyword spotter running loose, plus checkpoints early in every stretch of speech (Silero VAD), propose candidates; `hex transcribe` (~70 ms) confirms that the speech starts a sentence with "Hey/Okay/Yo Hermes" or "Hermes". On 600 synthetic clips (900 voices, quiet, noisy, reverberant) it wakes on 95% against 50% for the spotter alone, with no false wakes in 2 h of dictation and audiobooks. Say it in the same breath as the request ("Hey Hermes, what time is it?"): the audio from the wake phrase on is the first turn. ~2.5% of a core; while someone talks, a hex check every few seconds. Without hex the spotter decides alone.
+- **Wake word** (`wake.py`): two stages. A sherpa-onnx keyword spotter running loose, plus checkpoints early in every stretch of speech (Silero VAD), propose candidates; `hex transcribe` (~70 ms) confirms that the speech starts a sentence with "Hey/Okay/Hi/Yo Mono" (a bare "mono" never wakes). On the user's own clips it wakes on 19/20, with no false wakes in 0.6 h of dictation and 1.5 h of audiobooks. Only the enrolled voice wakes it (below). "Hey Hermes" is still there as `--wake hermes` (95% on 600 synthetic clips against 50% for the spotter alone). Say it in the same breath as the request ("Hey Mono, what time is it?"): the audio from the wake phrase on is the first turn. ~2.5% of a core; while someone talks, a hex check every few seconds. Without hex the spotter decides alone.
 - **End of speech**: Silero VAD (1.3 s of silence ends the utterance; 5 s with no speech cancels).
 - **Transcription**: `hex transcribe`, re-run on the growing clip every ~0.45 s for live partials, once more for the final text. Needs the hex service running (`hex start`); it answers in ~0.1 s.
 - **Overlay**: Quickshell layer-shell window on the focused monitor, click-through, no keyboard focus.
 - **Brain** (`agent.py`): the final transcript goes to [Hermes Agent](https://github.com/NousResearch/hermes-agent) through its API server, so the full agent answers: tools, memory, skills. Each conversation is one Hermes session. While Hermes runs a tool the card says what it's doing ("Searching the web…"). When it needs permission it asks in the card and you answer out loud ("yes" / "no"); anything unclear is asked again, and silence ends the conversation, which stops the run. Voice turns ask Hermes for `gpt-5.6-luna` at low reasoning effort, which starts answering ~0.9 s after the turn ends (set `HERMES_MODEL`/`HERMES_PROVIDER`/`HERMES_REASONING` in `hermes.env` to change it, or `HERMES_MODEL=` for Hermes's own default). Hermes is asked to answer from what it knows and reach for tools only when it must. Without a Hermes config, `chat.py` falls back to a plain OpenCode Go model (`gpt-5.6-luna`), no tools.
 - **Fast lane** (`fastlane.py`): Hermes's tools run where Hermes runs, so a desktop request skips it. A turn that sounds like one (volume, media, RAM/CPU/GPU/disk, timers) goes to the local Qwen4 server (or `claude-haiku-5-5` on OpenCode Go while it is busy; `--llm`) with a few local tools (`wpctl`, `playerctl`, `/proc` and sysfs, `systemd-run` + `notify-send`): one call picks the tool; an action (volume, mute, play/pause/skip, timer) is then said from a template ("Volume's at 30 percent."), anything it looked up is phrased by a second call. The first call must pick a tool or `hand_to_hermes`, so anything else lands in Hermes after one fast call. Hermes is told about fast-lane turns in its next run's instructions.
 - **Early end of turn**: after 0.2 s of silence (0.3 s after the last word) the engine transcribes what it has; if that reads as a finished sentence (final punctuation, no dangling "to"/"and"/"the"…) the turn ends there instead of after the full 1.3 s. A finished question reaches the brain ~0.4 s after you stop; `tests/latency.py` shows the whole timeline.
-- **Voice** (`speech.py`): the reply is read aloud while it streams in. [Phonon 31M](https://huggingface.co/gradium/phonon-31m-en) (Apache-2.0, CPU, `ptts`) gets each sentence as soon as it is complete (the first may end at a comma), and its first audio comes ~25 ms later: about 1.4 s after you stop talking for a question Hermes answers directly. It loads at wake (~0.4 s, in the background), takes ~150 MB, and is dropped after 5 idle minutes. The mic hears the speakers, so while it talks only "Hey Hermes" is listened for: that cuts it off and starts a new turn in the same conversation (a transcript made of the reply's own words doesn't count). `--voice off` for text only.
+- **Voice** (`speech.py`): the reply is read aloud while it streams in. [Phonon 31M](https://huggingface.co/gradium/phonon-31m-en) (Apache-2.0, CPU, `ptts`) gets each sentence as soon as it is complete (the first may end at a comma), and its first audio comes ~25 ms later: about 1.4 s after you stop talking for a question Hermes answers directly. It loads at wake (~0.4 s, in the background), takes ~150 MB, and is dropped after 5 idle minutes. The mic hears the speakers, so while it talks only the wake phrase is listened for: that cuts it off and starts a new turn in the same conversation (a transcript made of the reply's own words doesn't count). `--voice off` for text only.
 - **Follow-ups**: once the reply has been spoken (or, with the voice off, shown) the engine keeps listening without the wake word for 5–10 s (5–16 s to read it silently), so you can just answer; silence ends the conversation. Up to 12 turns of history, reset on each wake.
 - **TV mirror**: while every desktop monitor is asleep (DPMS off, checked with `hyprctl` at each turn), conversation events are also POSTed to tv-desk's `/api/hermes` (`--mirror`), which relays them over its WebSocket; `public/hermes.js` draws the same conversation over the Desk dashboard. If the screen wakes mid-conversation the TV is sent `end`.
 
@@ -65,7 +65,16 @@ uv sync                    # once
 qs -p ~/development/hermes-wake
 ```
 
-Say "hey hermes", "ok hermes" or "hermes", then talk.
+Say "hey mono" (or "ok", "hi", "yo mono"), then talk. `--wake hermes` (`HERMES_WAKE=hermes` for `qs`) listens for "hey hermes", "ok hermes" or "hermes" instead.
+
+Only your voice wakes it, barges in or continues a conversation (`--speaker me`, the default). Enrol once:
+
+```sh
+.venv/bin/python tests/enroll.py --add-user-clips   # from your hex dictations and recorded clips
+.venv/bin/python tests/record_clips.py              # record "Hey Mono" clips for the eval (uses the mic)
+```
+
+The voiceprint is stored in `~/.local/state/hermes-wake/voiceprint.npz` (mode 0600). Without one, the engine warns once and lets everyone in. `--speaker any` turns the check off.
 
 To use Hermes, enable its API server on the machine it runs on (in `~/.hermes/.env`: `API_SERVER_ENABLED=true`,
 `API_SERVER_KEY=…`, and `API_SERVER_HOST` set to an address this machine can reach; keep it off the open internet:
@@ -114,6 +123,8 @@ Environment for `qs`: `HERMES_BRAIN` (`auto`, `hermes`, `opencode`), `HERMES_VOI
 
 | flag | default | |
 |---|---|---|
+| `--wake` | mono | `mono` ("Hey Mono") or `hermes` ("Hey Hermes"); `HERMES_WAKE` from the shell |
+| `--speaker` | me | `me`: only the enrolled voice wakes, barges in or continues; `any`: everyone; `HERMES_SPEAKER` from the shell |
 | `--no-confirm` | | wake on the keyword spotter alone, without hex (catches about half as many) |
 | `--device` | PipeWire default source | name or index |
 | `--end-silence` | 1.3 s | |
@@ -145,8 +156,13 @@ tests/engine_test.sh                    # synthetic clips through the engine (ne
 .venv/bin/python tests/endpoint_test.py # early end of turn; a mid-sentence pause still waits (needs hex)
 .venv/bin/python tests/speech_test.py   # spoken replies: sentence cutting, stop, follow-up after the last word, barge-in (needs hex)
 .venv/bin/python tests/wake_clips.py    # synthesize wake eval clips (900 voices) into ~/.cache/hermes-wake-eval
-.venv/bin/python tests/wake_eval.py     # wake recall, confusables, false wakes on your own hex dictations (needs hex)
-.venv/bin/python tests/latency.py       # live: one-breath "Hey Hermes, …" in real time, every event timed from the end of speech
+.venv/bin/python tests/wake_eval.py     # wake recall, confusables, false wakes on your own hex dictations (needs hex);
+                                         # --wake mono|hermes, --speaker me|any (gated or ungated), sets pos hard upos uhard user libri
+.venv/bin/python tests/speaker_eval.py  # speaker models: rejects the user, accepts others, ms per check
+.venv/bin/python tests/speaker_test.py  # the speaker gate in the engine: wake, barge-in, follow-up, missing voiceprint
+.venv/bin/python tests/enroll.py        # make the voiceprint (--add-user-clips)
+.venv/bin/python tests/record_clips.py  # record your own wake clips (mic)
+.venv/bin/python tests/latency.py       # live: one-breath "Hey Mono, …" (small talk) in real time, every event timed from the end of speech
 .venv/bin/python tests/chat_test.py     # live: typed question, streamed reply, spoken follow-up, end (needs hex + Hermes or a Go key);
                                          # against Hermes it only plays small talk, since Hermes acts on requests for real
 tests/place.sh                          # bubble lands centred even if the overlay is 0×0 at wake
