@@ -84,7 +84,13 @@ impl SseParser {
             return;
         };
         let delta = choice.get("delta");
-        if delta.is_some_and(|d| d.get("content").is_some() || d.get("tool_calls").is_some()) {
+        // A role-only first chunk (`content: null` or `""`) is not progress.
+        let real = |k: &str| match delta.and_then(|d| d.get(k)) {
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            _ => false,
+        };
+        if real("content") || real("tool_calls") {
             self.progress = true;
         }
         if let Some(t) = delta
@@ -199,5 +205,20 @@ mod tests {
         assert!(evs.is_empty());
         assert!(p.take_progress());
         assert!(!p.take_progress());
+    }
+
+    #[test]
+    fn role_only_chunks_are_not_progress() {
+        let mut p = SseParser::default();
+        for raw in [
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[]}}]}\n",
+        ] {
+            p.feed(raw.as_bytes());
+            assert!(!p.take_progress(), "{raw}");
+        }
+        p.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n");
+        assert!(p.take_progress());
     }
 }

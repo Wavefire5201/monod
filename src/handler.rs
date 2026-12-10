@@ -18,6 +18,23 @@ use crate::state::State;
 /// Conversations kept; past this the least recently used idle one is dropped.
 const MAX_CONVS: usize = 32;
 
+/// Longest a finished turn waits for room in a client's outbound queue.
+const RESERVE_WAIT: Duration = Duration::from_secs(5);
+
+/// Room for one message in `out`; `None` when the client is gone, the turn is cancelled or
+/// the queue stays full for `wait` (a client that stopped reading).
+async fn reserve_bounded<'a>(
+    out: &'a mpsc::Sender<ServerMsg>,
+    cancel: &CancellationToken,
+    wait: Duration,
+) -> Option<mpsc::Permit<'a, ServerMsg>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        r = tokio::time::timeout(wait, out.reserve()) => r.ok().and_then(Result::ok),
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     convs: HashMap<String, Conversation>,
@@ -185,7 +202,7 @@ impl TurnTask {
             return;
         }
         // Reserve first so the ownership check and the send happen without a yield between.
-        let Ok(permit) = out.reserve().await else {
+        let Some(permit) = reserve_bounded(&out, &cancel, RESERVE_WAIT).await else {
             self.release();
             return;
         };
@@ -280,5 +297,61 @@ impl Handler for ConversationManager {
             }
         }
         self.basic.on_disconnect(client);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg() -> ServerMsg {
+        ServerMsg::Error {
+            conv: None,
+            message: "x".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reserve_gives_up_on_a_full_queue() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.send(msg()).await.unwrap();
+        let cancel = CancellationToken::new();
+        let t0 = Instant::now();
+        let got = reserve_bounded(&tx, &cancel, Duration::from_millis(50)).await;
+        assert!(got.is_none() && t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn reserve_stops_on_cancel_and_on_closed_queue() {
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(msg()).await.unwrap();
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            c.cancel();
+        });
+        let t0 = Instant::now();
+        assert!(
+            reserve_bounded(&tx, &cancel, Duration::from_secs(30))
+                .await
+                .is_none()
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        drop(rx);
+        let fresh = CancellationToken::new();
+        assert!(
+            reserve_bounded(&tx, &fresh, Duration::from_secs(30))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn reserve_succeeds_with_room() {
+        let (tx, _rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let p = reserve_bounded(&tx, &cancel, Duration::from_secs(1)).await;
+        assert!(p.is_some());
     }
 }
