@@ -1,0 +1,37 @@
+[Unit]
+Description=mono desktop agent daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/monod
+Restart=on-failure
+RestartSec=2
+
+# Directories are created by systemd before the sandbox is set up, so they may start missing.
+# Runtime is 0700 like monod's own check; the socket lives in it.
+RuntimeDirectory=mono
+RuntimeDirectoryMode=0700
+StateDirectory=mono
+CacheDirectory=mono
+ReadWritePaths=-%t/mono -%S/mono -%C/mono
+
+MemoryMax=150M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+# Read-only, so config and the provider key file stay readable but nothing else is writable.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=graphical-session.target
