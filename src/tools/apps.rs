@@ -272,7 +272,7 @@ fn stamp(dirs: &[PathBuf], usage: Option<&Path>) -> Stamp {
 }
 
 /// Collapses whitespace, drops control characters and caps the length; for model-sourced text.
-fn clean(s: &str) -> String {
+pub(super) fn clean(s: &str) -> String {
     let no_ctl: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

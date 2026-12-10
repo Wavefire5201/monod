@@ -4,6 +4,7 @@ mod apps;
 mod desktop_entry;
 mod media;
 mod runner;
+mod weather;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -64,6 +65,9 @@ pub enum ToolError {
     /// Nothing matched; the payload says what was sought ("an app called X").
     #[error("I couldn't find {0}.")]
     NotFound(String),
+    /// Weather was asked for without any place or configured location.
+    #[error("Where are you? Set a location in mono's config.")]
+    NoLocation,
 }
 
 /// Future returned by [`Tool::call`]; not `Send`, the runtime is single-threaded.
@@ -132,9 +136,9 @@ fn tidy(v: &mut Value) {
 /// Overridable service endpoints.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
-    /// Forecast API base.
+    /// Forecast API base (scheme and host; the tool appends `/v1/forecast`).
     pub open_meteo: Url,
-    /// Geocoding API base.
+    /// Geocoding API base (the tool appends `/v1/search`).
     pub geocoding: Url,
 }
 
@@ -144,8 +148,8 @@ impl Default for Endpoints {
         #[allow(clippy::expect_used)]
         let u = |s: &str| Url::parse(s).expect("valid default url");
         Self {
-            open_meteo: u("https://api.open-meteo.com/v1/forecast"),
-            geocoding: u("https://geocoding-api.open-meteo.com/v1/search"),
+            open_meteo: u("https://api.open-meteo.com"),
+            geocoding: u("https://geocoding-api.open-meteo.com"),
         }
     }
 }
@@ -236,6 +240,7 @@ impl Registry {
         Self::new(vec![
             Box::new(media::Media),
             Box::new(apps::Apps::from_env()),
+            Box::new(weather::Weather::default()),
         ])
     }
 
@@ -436,6 +441,7 @@ mod tests {
             ToolError::NoPlayer,
             ToolError::Unavailable("wpctl".into()),
             ToolError::NotFound("an app called Foo".into()),
+            ToolError::NoLocation,
         ] {
             let s = e.to_string();
             assert!(s.ends_with('.') && !s.contains("secret") && !s.contains("KEY"));
