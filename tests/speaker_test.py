@@ -34,7 +34,8 @@ V = Path(os.environ.get("HERMES_EVAL", Path.home() / ".cache/hermes-wake-eval"))
 PHRASES = ["Hey Mono, what time is it?", "Okay Mono, pause the music.", "Turn the volume down a little.",
            "What is the weather like today?", "Remind me to call the dentist.", "How much memory am I using?"]
 tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
-    vits=sherpa_onnx.OfflineTtsVitsModelConfig(model=str(V / "en_US-libritts_r-medium.onnx"), tokens=str(V / "tokens.txt")),
+    vits=sherpa_onnx.OfflineTtsVitsModelConfig(model=str(V / "en_US-libritts_r-medium.onnx"), tokens=str(V / "tokens.txt"),
+        noise_scale=0.0, noise_scale_w=0.0),  # no sampling noise: the same clips every run
     num_threads=4)))
 
 
@@ -130,6 +131,8 @@ with tempfile.TemporaryDirectory() as d:
     del sc._cosine
     check("check: <0.4 s voiced can't tell -> ok", sc.check(short) == (True, None) and sc.check(a[0][:5000]) == (True, None))
     # padding with silence or a noise floor must not change the decision (+1 s of silence took 0.70 to 0.19)
+    # clips are deterministic (noise_scale 0): measured 0.8440 -> 0.8440 / 0.8476 / 0.8451, so 0.03 is ~8x the effect.
+    # With sampled TTS the clip varied per run and one render moved 0.814 -> 0.846 (the flake this replaced).
     rng = np.random.default_rng(3)
     clipx = a[5]
     base = sc.score(clipx)
