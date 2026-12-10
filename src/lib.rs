@@ -5,10 +5,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod config;
 pub mod llm;
+
+pub mod prompt;
 pub mod protocol;
 pub mod safety;
 pub mod secret;
 pub mod server;
 pub mod state;
 pub mod telemetry;
+pub mod text;
 pub mod tools;

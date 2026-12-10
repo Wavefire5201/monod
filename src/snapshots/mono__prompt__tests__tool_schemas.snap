@@ -1,0 +1,179 @@
+---
+source: src/prompt.rs
+expression: pretty
+---
+[
+  {
+    "function": {
+      "description": "Control the media player (play, pause, skip, what's playing) and the system volume.",
+      "name": "media",
+      "parameters": {
+        "additionalProperties": false,
+        "description": "Flat arguments as the model sends them.",
+        "properties": {
+          "action": {
+            "description": "What to control: the media player or the volume.",
+            "enum": [
+              "control",
+              "volume"
+            ],
+            "type": "string"
+          },
+          "command": {
+            "description": "For action=control: what the player should do.",
+            "enum": [
+              "play",
+              "pause",
+              "toggle",
+              "next",
+              "previous",
+              "status"
+            ],
+            "type": "string"
+          },
+          "level": {
+            "description": "For op=set: target volume percent.",
+            "format": "uint8",
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "op": {
+            "description": "For action=volume: what to do to the volume.",
+            "enum": [
+              "set",
+              "up",
+              "down",
+              "mute",
+              "unmute",
+              "get"
+            ],
+            "type": "string"
+          },
+          "step": {
+            "description": "For op=up/down: percent to change by (default 5).",
+            "format": "uint8",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Open an installed desktop app by name, or list the apps the user opens most.",
+      "name": "apps",
+      "parameters": {
+        "additionalProperties": false,
+        "description": "Flat arguments as the model sends them.",
+        "properties": {
+          "action": {
+            "description": "Whether to open an app or list the usual ones.",
+            "enum": [
+              "launch",
+              "list"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "For action=launch: the app's name as the user said it. Ignored for list.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Current weather and a short forecast for the user's location or a named place.",
+      "name": "weather",
+      "parameters": {
+        "additionalProperties": false,
+        "description": "Flat arguments as the model sends them.",
+        "properties": {
+          "action": {
+            "description": "now: current conditions; forecast: the coming days.",
+            "enum": [
+              "now",
+              "forecast"
+            ],
+            "type": "string"
+          },
+          "days": {
+            "description": "For action=forecast: number of days (default 3).",
+            "format": "uint8",
+            "maximum": 7,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "place": {
+            "description": "City or place name; omit for the user's own location.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Set, list or cancel timers and reminders; a timer speaks up when it is done.",
+      "name": "timer",
+      "parameters": {
+        "additionalProperties": false,
+        "description": "Flat arguments as the model sends them.",
+        "properties": {
+          "action": {
+            "description": "set: start one; list: pending timers; cancel: stop one.",
+            "enum": [
+              "set",
+              "list",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "at": {
+            "description": "For set: clock time today or tomorrow, 24-hour \"HH:MM\". Give this or `seconds`.",
+            "type": "string"
+          },
+          "id": {
+            "description": "For cancel: the timer's label or unit name; optional when only one exists.",
+            "type": "string"
+          },
+          "label": {
+            "description": "For set: what it is for (\"tea\"), at most 60 characters.",
+            "type": "string"
+          },
+          "seconds": {
+            "description": "For set: countdown in seconds. Give this or `at`, not both.",
+            "format": "uint32",
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  }
+]
