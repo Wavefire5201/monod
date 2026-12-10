@@ -471,43 +471,45 @@ fn tool_check(names: &[&str]) -> Check {
     Check::Missing(String::new())
 }
 
-/// First `sk-` item of the `api-keys:` list under the top-level `access:` key. Other
-/// `api-keys:` lists (upstream providers) are skipped. A line scan is enough for CPA's
-/// config and avoids a YAML dependency.
+/// First `sk-` item of the `api-keys:` list that is a direct child of the top-level `access:`
+/// key. Other `api-keys:` lists (upstream providers, nested sections) are skipped. A line scan
+/// is enough for CPA's config and avoids a YAML dependency.
 fn find_cpa_key(yaml: &str) -> Option<String> {
     let indent = |l: &str| l.len() - l.trim_start().len();
+    // YAML comments start at `#` preceded by whitespace; `sk-abc#def` is a value.
+    let uncomment = |t: &str| t.split(" #").next().unwrap_or("").trim().to_owned();
     let mut in_access = false;
-    let mut list_indent = None;
+    let mut child_indent = None;
+    let mut in_list = false;
     for l in yaml.lines() {
         let t = l.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
         if indent(l) == 0 {
-            in_access = t.split('#').next().unwrap_or("").trim() == "access:";
-            list_indent = None;
+            in_access = uncomment(t) == "access:";
+            child_indent = None;
+            in_list = false;
             continue;
         }
         if !in_access {
             continue;
         }
-        if let Some(i) = list_indent {
+        let first = *child_indent.get_or_insert(indent(l));
+        if indent(l) == first {
+            in_list = uncomment(t) == "api-keys:";
+        } else if in_list && indent(l) > first {
             let Some(item) = t.strip_prefix('-') else {
-                if indent(l) <= i {
-                    list_indent = None;
-                }
                 continue;
             };
             let item = item.trim();
             let value = match item.chars().next() {
-                Some(q @ ('"' | '\'')) => item[1..].split(q).next().unwrap_or(""),
-                _ => item.split('#').next().unwrap_or("").trim(),
+                Some(q @ ('"' | '\'')) => item[1..].split(q).next().unwrap_or("").to_owned(),
+                _ => uncomment(item),
             };
             if value.starts_with("sk-") {
-                return Some(value.to_owned());
+                return Some(value);
             }
-        } else if t.split('#').next().unwrap_or("").trim() == "api-keys:" {
-            list_indent = Some(indent(l));
         }
     }
     None
@@ -601,6 +603,28 @@ mod tests {
         assert_eq!(find_cpa_key(y).as_deref(), Some("sk-single"));
         let y = "access:\n  api-keys:\n    - sk-bare # trailing\n";
         assert_eq!(find_cpa_key(y).as_deref(), Some("sk-bare"));
+    }
+
+    #[test]
+    fn nested_deeper_than_access_children_is_none() {
+        let y = "access:\n  providers:\n    api-keys:\n      - \"sk-x\"\n";
+        assert_eq!(find_cpa_key(y), None);
+    }
+
+    #[test]
+    fn sibling_key_ends_the_list_and_a_later_header_counts() {
+        let y = "access:\n  api-keys:\n    - nope\n  other:\n    - sk-wrong\n  api-keys:\n    - sk-second\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-second"));
+        let y = "access:\n  api-keys:\n    - nope\n  other: 1\n    - sk-wrong\n";
+        assert_eq!(find_cpa_key(y), None);
+    }
+
+    #[test]
+    fn hash_inside_a_value_is_kept() {
+        let y = "access:\n  api-keys:\n    - sk-abc#def\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-abc#def"));
+        let y = "access:\n  api-keys:\n    - sk-abc #def\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-abc"));
     }
 
     #[test]
