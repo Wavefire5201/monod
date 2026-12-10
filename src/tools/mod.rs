@@ -56,6 +56,33 @@ pub struct ToolOutput {
     pub display: Option<(DisplayKind, String)>,
 }
 
+impl ToolOutput {
+    /// Bulk outside content (a page, a file) from `source`. Build bulk output with this rather
+    /// than setting `bulk` by hand: bulk text without a source is a bug the agent asserts on.
+    #[must_use]
+    pub fn bulk_from(source: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            untrusted: Some(source.into()),
+            bulk: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Key under which [`Tool::prepare`] stores what it resolved; stripped from model arguments.
+pub const RESOLVED: &str = "_resolved";
+
+/// Removes [`RESOLVED`] from model-supplied arguments, so only `prepare` can set it.
+pub fn strip_resolved(args: &mut Value) {
+    if let Some(m) = args.as_object_mut() {
+        m.remove(RESOLVED);
+    }
+}
+
+/// Longest a tool's [`Tool::shutdown`] may take before it is abandoned.
+pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Why a tool call failed. `Display` is speakable and never carries argv.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ToolError {
@@ -334,6 +361,11 @@ pub trait Tool {
     }
     /// Resolves the call's target once, before its tier and question are decided; `call` then
     /// acts only on the returned arguments. An error is reported like a call error.
+    ///
+    /// Resolved data goes only under the [`RESOLVED`] key (`_resolved`), and `tier_for`,
+    /// `confirm_question`, `label` and `call` read resolved data only from there. The agent
+    /// strips `_resolved` from the model's arguments before calling this, so a model cannot
+    /// supply a target `prepare` did not resolve.
     fn prepare<'a>(&'a self, args: Value, _ctx: &'a ToolCtx) -> PrepFuture<'a> {
         Box::pin(async move { Ok(args) })
     }
@@ -422,11 +454,14 @@ impl Registry {
             .collect()
     }
 
-    /// Runs every tool's [`Tool::shutdown`] in order; failures are logged.
+    /// Runs every tool's [`Tool::shutdown`] in order, each for at most [`SHUTDOWN_TIMEOUT`];
+    /// failures and timeouts are logged.
     pub async fn shutdown(&self, ctx: &ToolCtx) {
         for t in &self.tools {
-            if let Err(e) = t.shutdown(ctx).await {
-                tracing::warn!(tool = t.name(), error = ?e, "tool shutdown failed");
+            match tokio::time::timeout(SHUTDOWN_TIMEOUT, t.shutdown(ctx)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!(tool = t.name(), error = ?e, "tool shutdown failed"),
+                Err(_) => tracing::warn!(tool = t.name(), "tool shutdown timed out"),
             }
         }
     }
@@ -704,11 +739,67 @@ mod tests {
                 log: log.clone(),
                 name,
                 fail,
+                hang: false,
             })
         };
         let r = Registry::new(vec![probe("a", true), Box::new(Dummy), probe("b", false)]);
         r.shutdown(&test_ctx(Rc::new(FakeRunner::new()))).await;
         assert_eq!(*log.borrow(), ["a", "b"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_times_out_a_hung_tool() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let probe = |name, hang| {
+            Box::new(ShutdownProbe {
+                log: log.clone(),
+                name,
+                fail: false,
+                hang,
+            })
+        };
+        let r = Registry::new(vec![probe("stuck", true), probe("next", false)]);
+        let t0 = tokio::time::Instant::now();
+        r.shutdown(&test_ctx(Rc::new(FakeRunner::new()))).await;
+        assert_eq!(t0.elapsed(), SHUTDOWN_TIMEOUT);
+        assert_eq!(SHUTDOWN_TIMEOUT, std::time::Duration::from_secs(3));
+        assert_eq!(*log.borrow(), ["stuck", "next"]);
+    }
+
+    /// Every registered confirm-tier action asks one sentence ending in `?`. Task 19 extends
+    /// the sample arguments for the M2 tools.
+    #[test]
+    fn confirm_questions_are_one_sentence() {
+        let mut r = Registry::default_v1();
+        r.register(Box::new(EchoConfirm));
+        let mut n = 0;
+        for (tool, action) in r.all_actions() {
+            let t = r.get(tool).unwrap();
+            let args = json!({"action": action, "text": "hi"});
+            if t.tier_for(action, &args) != Some(Tier::Confirm) {
+                continue;
+            }
+            let q = t.confirm_question(&args);
+            let body = &q[..q.len().saturating_sub(1)];
+            assert!(q.ends_with('?'), "{tool}.{action}: {q:?}");
+            assert!(
+                !body.contains(['?', '!', '\n']) && !body.contains(". "),
+                "{tool}.{action}: {q:?}"
+            );
+            assert!(q.chars().next().is_some_and(char::is_uppercase), "{q:?}");
+            n += 1;
+        }
+        assert!(n >= 1, "no confirm-tier action checked");
+    }
+
+    #[test]
+    fn resolved_key_is_stripped() {
+        let mut a = json!({"action": "close", "_resolved": {"address": "0xevil"}, "n": 1});
+        strip_resolved(&mut a);
+        assert_eq!(a, json!({"action": "close", "n": 1}));
+        let mut s = json!("not an object");
+        strip_resolved(&mut s);
+        assert_eq!(s, json!("not an object"));
     }
 
     #[tokio::test]

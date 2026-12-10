@@ -318,6 +318,7 @@ mod tests {
             log: log.clone(),
             name: "browser",
             fail: false,
+            hang: false,
         })]);
         let router = Router::new(Client::new().unwrap(), config.llm.clone());
         let ctx = test_ctx(Rc::new(FakeRunner::new()));

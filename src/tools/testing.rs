@@ -83,6 +83,8 @@ pub(crate) struct ShutdownProbe {
     pub log: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
     pub name: &'static str,
     pub fail: bool,
+    /// Never finishes shutting down.
+    pub hang: bool,
 }
 
 #[cfg(test)]
@@ -113,8 +115,11 @@ impl Tool for ShutdownProbe {
     }
     fn shutdown<'a>(&'a self, _: &'a ToolCtx) -> ToolFuture<'a> {
         self.log.borrow_mut().push(self.name);
-        let fail = self.fail;
+        let (fail, hang) = (self.fail, self.hang);
         Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
             if fail {
                 Err(ToolError::Failed("probe".into()))
             } else {
