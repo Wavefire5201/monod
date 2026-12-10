@@ -397,10 +397,42 @@ fn parse_error(path: &Path, text: &str, e: &toml::de::Error) -> ConfigError {
     });
     ConfigError::Parse {
         path: path.to_path_buf(),
-        message: e.message().to_string(),
+        message: redact(e.message()),
         line,
         col,
     }
+}
+
+/// Replaces quoted values in a serde/toml message with `…`, keeping key names and expectations.
+fn redact(msg: &str) -> String {
+    // Backticks quote key names in most messages but the offending value in type/variant errors.
+    let value_err = [
+        "invalid type",
+        "invalid value",
+        "invalid length",
+        "unknown variant",
+    ]
+    .iter()
+    .any(|m| msg.contains(m));
+    let head_end = msg.find(", expected").unwrap_or(msg.len());
+    let mut out = String::with_capacity(msg.len());
+    let mut chars = msg.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let redact_here = c == '"' || (c == '`' && value_err && i < head_end);
+        if redact_here {
+            for (_, d) in chars.by_ref() {
+                if d == c {
+                    break;
+                }
+            }
+            out.push(c);
+            out.push('…');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn expand(p: &Path, home: Option<&str>) -> Result<PathBuf, ConfigError> {
@@ -752,5 +784,26 @@ key_file = \"{}\"
             ..Config::default().llm.providers["cpa"].clone()
         };
         assert!(matches!(p.key(), Err(ConfigError::KeyEmpty { .. })));
+    }
+
+    #[test]
+    fn wrong_typed_secret_is_redacted() {
+        for toml in [
+            "[llm]\nreserve_slots = \"sk-test-secret\"\n",
+            "[llm.local]\nfirst_token_timeout = \"sk-test-secret\"\n",
+            "[llm.local]\nslots = \"sk-test-secret\"\n",
+            "[location]\nunits = \"sk-test-secret\"\n",
+            "[llm.cpa]\nurl = \"sk-test-secret\"\n",
+            "[llm]\norder = \"sk-test-secret\"\n",
+        ] {
+            let e = load_str(toml).unwrap_err();
+            let shown = format!("{e} {e:?}");
+            assert!(!shown.contains("sk-test-secret"), "{toml}: {shown}");
+        }
+        let e = load_str("[llm]\nreserve_slots = \"sk-x\"\n").unwrap_err();
+        assert!(
+            e.to_string().contains("reserve_slots") && e.to_string().contains("expected u32"),
+            "{e}"
+        );
     }
 }
