@@ -13,16 +13,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, TestOverrides};
 use crate::conversation::commit;
+use crate::fastpath::{self, FastCall};
 use crate::llm::{Event, LlmError, Router, ToolCall};
 use crate::prompt::{context_block, system_prompt, user_message};
 use crate::protocol::{ServedBy, ServerMsg, Timings};
 use crate::text::{plain, single_line};
-use crate::tools::{Registry, Tier, ToolCtx, ToolError, ToolOutput};
+use crate::tools::{AppIndex, Registry, Tier, ToolCtx, ToolError, ToolOutput};
 
 /// Model rounds per turn.
 pub const MAX_ROUNDS: u8 = 4;
 /// `max_tokens` per model request.
 pub const MAX_TOKENS: u32 = 400;
+/// Provider name of turns the fast path answered.
+const FAST: &str = "fast";
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Error reasons fed back to the model are cut to this many characters.
@@ -190,8 +193,9 @@ pub async fn run_turn(
     let (msgs, provider) = res?;
     commit(history, msgs);
     let total = started.elapsed();
+    let fast = provider == FAST;
     let timings = Timings {
-        fast_ms: 0,
+        fast_ms: if fast { ms(total) } else { 0 },
         recall_ms: 0,
         first_token_ms: run.first_token.map(ms),
         total_ms: ms(total),
@@ -200,10 +204,10 @@ pub async fn run_turn(
     };
     Ok(TurnReport {
         text: plain(&run.spoken).trim().to_owned(),
-        served_by: if provider == "local" {
-            ServedBy::Local
-        } else {
-            ServedBy::Cpa
+        served_by: match provider.as_str() {
+            FAST => ServedBy::Fast,
+            "local" => ServedBy::Local,
+            _ => ServedBy::Cpa,
         },
         timings,
         model_ms: ms(run.model),
@@ -302,6 +306,11 @@ impl Run<'_> {
         let block = context_block(&now, ctx.location.as_deref(), None, &[]);
         tracing::debug!(conv = self.conv, text, "ask");
         let mut msgs = vec![json!({"role": "user", "content": user_message(&block, text)})];
+        if let Some(reply) = self.fast(text).await? {
+            // A plain exchange, so "a bit louder" next turn has context.
+            msgs.push(json!({"role": "assistant", "content": reply}));
+            return Ok((msgs, FAST.to_owned()));
+        }
         let mut provider = String::new();
         for round in 1..=MAX_ROUNDS {
             self.rounds = round;
@@ -341,6 +350,55 @@ impl Run<'_> {
         self.say(&summary).await?;
         msgs.push(json!({"role": "assistant", "content": summary}));
         Ok((msgs, provider))
+    }
+
+    /// The fast path (spec §9): the spoken reply when a deterministic command ran with no
+    /// model. A tool that fails or has nothing to say returns `None`, so the agent loop takes
+    /// the original text.
+    async fn fast(&mut self, text: &str) -> Result<Option<String>, TurnError> {
+        let ctx = self.ctx;
+        let index = match ctx.tools.apps() {
+            Some(apps) if fastpath::wants_apps(text) => apps.index().await.ok(),
+            _ => None,
+        };
+        let empty;
+        let index = if let Some(i) = &index {
+            i.as_ref()
+        } else {
+            empty = AppIndex::default();
+            &empty
+        };
+        let Some(call) = fastpath::parse_with(text, index, || (ctx.tool_ctx.clock)()) else {
+            return Ok(None);
+        };
+        let reply = match call {
+            FastCall::Answer(a) => a,
+            FastCall::Tool { tool, args } => {
+                let Some(t) = ctx.tools.get(tool) else {
+                    return Ok(None);
+                };
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| t.tier(a) == Some(Tier::Act));
+                if !act {
+                    return Ok(None);
+                }
+                let label = t.label(&args);
+                self.tool_event(tool, &args, &label).await?;
+                match self.run_shielded(tool, args).await {
+                    Ok(ToolOutput {
+                        template: Some(t), ..
+                    }) if !t.trim().is_empty() => t,
+                    other => {
+                        tracing::debug!(tool, ok = other.is_ok(), "fast path fell through");
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        self.say(&reply).await?;
+        Ok(Some(reply))
     }
 
     fn body(&self, history: &VecDeque<Value>, msgs: &[Value]) -> Value {

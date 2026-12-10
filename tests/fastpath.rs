@@ -1,0 +1,182 @@
+//! Fast-path cases from `tests/data/fastpath.toml`: matches, near misses, timing, and that
+//! every tool case is accepted by the real tool.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
+
+use mono::config::{Config, Paths};
+use mono::fastpath::{FastCall, parse_with};
+use mono::tools::{AppIndex, Apps, FakeRunner, Registry, ToolCtx, ToolError};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize)]
+struct File {
+    case: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+struct Case {
+    text: String,
+    expect: Expect,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Expect {
+    Agent(String),
+    Tool { tool: String, args: Value },
+    Answer { answer: String },
+}
+
+fn data() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
+}
+
+fn apps_dirs() -> Vec<PathBuf> {
+    vec![data().join("applications")]
+}
+
+fn cases() -> Vec<Case> {
+    let text = std::fs::read_to_string(data().join("fastpath.toml")).unwrap();
+    let file: File = toml::from_str(&text).unwrap();
+    for c in &file.case {
+        if let Expect::Agent(s) = &c.expect {
+            assert_eq!(s, "agent", "{}", c.text);
+        }
+    }
+    file.case
+}
+
+fn clock() -> jiff::Zoned {
+    "2026-12-10T15:04:00[UTC]".parse().unwrap()
+}
+
+fn run(text: &str, index: &AppIndex) -> Option<FastCall> {
+    parse_with(text, index, clock)
+}
+
+#[test]
+fn every_case_matches() {
+    let index = AppIndex::load(&apps_dirs(), None);
+    let cases = cases();
+    assert!(cases.len() >= 100, "{} cases", cases.len());
+    let near = cases
+        .iter()
+        .filter(|c| matches!(c.expect, Expect::Agent(_)))
+        .count();
+    assert!(near >= 40, "{near} near misses");
+    let mut bad = Vec::new();
+    for c in &cases {
+        let got = run(&c.text, &index);
+        let ok = match (&c.expect, &got) {
+            (Expect::Agent(_), None) => true,
+            (Expect::Tool { tool, args }, Some(FastCall::Tool { tool: t, args: a })) => {
+                tool == t && args == a
+            }
+            (Expect::Answer { answer }, Some(FastCall::Answer(a))) => answer == a,
+            _ => false,
+        };
+        if !ok {
+            let want = match &c.expect {
+                Expect::Agent(_) => "agent".to_owned(),
+                Expect::Tool { tool, args } => format!("{tool} {args}"),
+                Expect::Answer { answer } => format!("answer {answer}"),
+            };
+            bad.push(format!("{:?}: want {want}, got {got:?}", c.text));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {} mismatches:\n{}",
+        bad.len(),
+        cases.len(),
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn fast_under_5ms() {
+    let index = AppIndex::load(&apps_dirs(), None);
+    let cases = cases();
+    // Warm up, then average over many passes so one scheduler hiccup cannot fail the run.
+    for c in &cases {
+        let _ = run(&c.text, &index);
+    }
+    let passes = 20;
+    let t0 = Instant::now();
+    for _ in 0..passes {
+        for c in &cases {
+            std::hint::black_box(run(std::hint::black_box(&c.text), &index));
+        }
+    }
+    let avg = t0.elapsed() / u32::try_from(passes * cases.len()).unwrap();
+    eprintln!("fast path: {avg:?} per case");
+    assert!(avg.as_millis() < 5, "average {avg:?} per case");
+}
+
+#[tokio::test]
+async fn tool_cases_validate_in_the_real_tools() {
+    let registry = Registry::v1_with(Apps::new(apps_dirs(), None));
+    let paths = Paths {
+        config: "/c".into(),
+        state: "/s".into(),
+        cache: "/k".into(),
+        runtime: "/r".into(),
+    };
+    let ctx = ToolCtx::new(
+        Rc::new(FakeRunner::new()),
+        Rc::new(Config::default()),
+        Rc::new(paths),
+    )
+    .unwrap();
+    let mut n = 0;
+    for c in cases() {
+        let Expect::Tool { tool, args } = c.expect else {
+            continue;
+        };
+        let t = registry.get(&tool).unwrap();
+        let action = args["action"].as_str().unwrap();
+        assert_eq!(t.tier(action), Some(mono::tools::Tier::Act), "{}", c.text);
+        let r = t.call(args, &ctx).await;
+        assert!(
+            !matches!(r, Err(ToolError::BadArgs(_))),
+            "{}: {r:?}",
+            c.text
+        );
+        n += 1;
+    }
+    assert!(n >= 60, "{n} tool cases");
+}
+
+#[test]
+fn odd_input_escalates_without_panicking() {
+    let index = AppIndex::load(&apps_dirs(), None);
+    let long = "volume ".repeat(5000);
+    for t in [
+        "",
+        "   ",
+        "%",
+        "please",
+        "mono",
+        "hey mono please",
+        "volume 99999999999999",
+        "set a timer for 99999999999 minutes",
+        "ünïcödé ✓ 🎵",
+        "open ✓",
+        &long,
+    ] {
+        assert_eq!(run(t, &index), None, "{t:?}");
+    }
+}
+
+#[test]
+fn app_verbs_need_the_index() {
+    use mono::fastpath::wants_apps;
+    assert!(wants_apps("open firefox") && wants_apps("Please launch the thing"));
+    assert!(!wants_apps("volume 30") && !wants_apps("set a timer for 5 minutes"));
+    // Without an index, an app request escalates.
+    assert_eq!(run("open firefox", &AppIndex::default()), None);
+}

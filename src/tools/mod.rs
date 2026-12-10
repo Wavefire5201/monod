@@ -15,6 +15,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use url::Url;
 
+pub use apps::{App, AppIndex, Apps, FAST_SCORE};
 pub use runner::{CmdOutput, CommandRunner, FakeRunner, RealRunner, RunFuture};
 pub use testing::EchoConfirm;
 
@@ -228,24 +229,39 @@ pub trait Tool {
 /// The set of available tools, in prompt order.
 pub struct Registry {
     tools: Vec<Box<dyn Tool>>,
+    apps: Option<Apps>,
 }
 
 impl Registry {
     /// Registry over `tools`.
     #[must_use]
     pub fn new(tools: Vec<Box<dyn Tool>>) -> Self {
-        Self { tools }
+        Self { tools, apps: None }
     }
 
     /// The v1 tool set; each tool task adds its tool here.
     #[must_use]
     pub fn default_v1() -> Self {
-        Self::new(vec![
+        Self::v1_with(Apps::from_env())
+    }
+
+    /// The v1 tool set over `apps`; the fast path shares its index.
+    #[must_use]
+    pub fn v1_with(apps: Apps) -> Self {
+        let mut r = Self::new(vec![
             Box::new(media::Media),
-            Box::new(apps::Apps::from_env()),
+            Box::new(apps.clone()),
             Box::new(weather::Weather::default()),
             Box::new(timer::Timer::from_env()),
-        ])
+        ]);
+        r.apps = Some(apps);
+        r
+    }
+
+    /// The apps tool's index source, when this is the v1 set.
+    #[must_use]
+    pub fn apps(&self) -> Option<&Apps> {
+        self.apps.as_ref()
     }
 
     /// Appends a tool.

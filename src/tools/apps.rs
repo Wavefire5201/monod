@@ -19,6 +19,8 @@ use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema}
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum normalised score to launch.
 const MIN_SCORE: f32 = 0.5;
+/// Score the fast path needs, with no rival at or above it.
+pub const FAST_SCORE: f32 = 0.9;
 /// Shortest name (in characters) that may launch anything; ASR fragments are not names.
 const MIN_QUERY: usize = 3;
 /// Largest `.desktop` file read.
@@ -218,6 +220,22 @@ impl AppIndex {
         (score >= MIN_SCORE && (exact || !tied)).then_some(app)
     }
 
+    /// The one app that `query` names with confidence, for the fast path: at least
+    /// [`MIN_QUERY`] characters, a score of [`FAST_SCORE`], no other app at that score, and
+    /// the query spelling out the app (a name, generic name or keyword, or most of the name),
+    /// so a fragment like "fire" never opens Firefox.
+    #[must_use]
+    pub fn confident(&self, query: &str) -> Option<&App> {
+        let query = query.trim();
+        if query.chars().count() < MIN_QUERY {
+            return None;
+        }
+        let ranked = self.ranked(query);
+        let &(app, score, _) = ranked.first()?;
+        let rival = ranked.get(1).is_some_and(|&(_, s2, _)| s2 >= FAST_SCORE);
+        (score >= FAST_SCORE && !rival && spells(app, query)).then_some(app)
+    }
+
     /// Up to `n` apps, most used first, then by name.
     #[must_use]
     pub fn top(&self, n: usize) -> Vec<&App> {
@@ -271,6 +289,24 @@ fn stamp(dirs: &[PathBuf], usage: Option<&Path>) -> Stamp {
     )
 }
 
+/// Lowercase letters and digits only.
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether `query` is one of the app's names or keywords, or at least 3/4 of its name's length.
+fn spells(app: &App, query: &str) -> bool {
+    let q = squash(query);
+    let exact = std::iter::once(app.name.as_str())
+        .chain(app.generic.as_deref())
+        .chain(app.keywords.iter().map(String::as_str))
+        .any(|f| squash(f) == q);
+    exact || q.chars().count() * 4 >= squash(&app.name).chars().count() * 3
+}
+
 /// Collapses whitespace, drops control characters and caps the length; for model-sourced text.
 pub(super) fn clean(s: &str) -> String {
     let no_ctl: String = s
@@ -286,12 +322,17 @@ pub(super) fn clean(s: &str) -> String {
         .collect()
 }
 
+/// Last scan and the stamp it was taken at.
+type Cache = Option<(Stamp, Rc<AppIndex>)>;
+
 /// The apps tool: opens installed apps by fuzzy name and lists the most used.
-#[derive(Debug)]
+///
+/// Clones share one index cache.
+#[derive(Debug, Clone)]
 pub struct Apps {
     dirs: Vec<PathBuf>,
     usage: Option<PathBuf>,
-    cache: RefCell<Option<(Stamp, Rc<AppIndex>)>>,
+    cache: Rc<RefCell<Cache>>,
 }
 
 // Plain comments on variants: doc comments would make schemars emit `oneOf`.
@@ -343,7 +384,7 @@ impl Apps {
         Self {
             dirs,
             usage,
-            cache: RefCell::new(None),
+            cache: Rc::default(),
         }
     }
 
@@ -355,7 +396,10 @@ impl Apps {
     }
 
     /// The index, rebuilt when the dirs or usage file changed since the last call.
-    async fn index(&self) -> Result<Rc<AppIndex>, ToolError> {
+    ///
+    /// # Errors
+    /// The blocking scan failed.
+    pub async fn index(&self) -> Result<Rc<AppIndex>, ToolError> {
         let seen = self.cache.borrow().as_ref().map(|(s, _)| *s);
         let (dirs, usage) = (self.dirs.clone(), self.usage.clone());
         let fresh = tokio::task::spawn_blocking(move || {
@@ -529,6 +573,23 @@ mod tests {
         let (app, s) = i.best("web browser").unwrap();
         assert_eq!((app.id.as_str(), s >= 0.5), ("firefox", true), "{s}");
         assert_eq!(i.best("music player").unwrap().0.id, "spotify");
+    }
+
+    #[test]
+    fn confident_needs_a_spelled_out_unique_match() {
+        let i = index();
+        for (q, id) in [
+            ("firefox", "firefox"),
+            ("Firefox", "firefox"),
+            ("spotify", "spotify"),
+            ("music player", "spotify"),
+            ("terminal", "kitty"),
+        ] {
+            assert_eq!(i.confident(q).map(|a| a.id.as_str()), Some(id), "{q}");
+        }
+        for q in ["fire", "sig", "ki", "", "pod bay doors", "the car"] {
+            assert!(i.confident(q).is_none(), "{q}");
+        }
     }
 
     #[test]

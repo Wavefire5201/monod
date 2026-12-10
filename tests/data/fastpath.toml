@@ -1,0 +1,882 @@
+# Fast-path cases: `expect` is a tool call, an answer, or "agent" (escalate).
+# Time cases run with the clock at 15:04.
+
+[[case]]
+text = "volume 30"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 30 } }
+
+[[case]]
+text = "volume to 30"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 30 } }
+
+[[case]]
+text = "volume 30 percent"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 30 } }
+
+[[case]]
+text = "volume 30%"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 30 } }
+
+[[case]]
+text = "set the volume to thirty"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 30 } }
+
+[[case]]
+text = "Set the volume to 45."
+expect = { tool = "media", args = { action = "volume", op = "set", level = 45 } }
+
+[[case]]
+text = "set volume 80"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 80 } }
+
+[[case]]
+text = "turn the volume to 20"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 20 } }
+
+[[case]]
+text = "make the volume fifty"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 50 } }
+
+[[case]]
+text = "volume at ninety five"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 95 } }
+
+[[case]]
+text = "volume one hundred"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 100 } }
+
+[[case]]
+text = "volume zero"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 0 } }
+
+[[case]]
+text = "please set the volume to twenty five percent"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 25 } }
+
+[[case]]
+text = "can you set the volume to 60"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 60 } }
+
+[[case]]
+text = "hey mono volume 10"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 10 } }
+
+[[case]]
+text = "volume 70 please"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 70 } }
+
+[[case]]
+text = "set the volume to seventy-five"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 75 } }
+
+[[case]]
+text = "change the volume to 15 percent"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 15 } }
+
+[[case]]
+text = "volume up"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "turn the volume up"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "turn up the volume"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "raise the volume"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "increase the volume"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "turn it up"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "louder"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "Louder!"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "a bit louder"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "a little louder"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "could you make it louder"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+
+[[case]]
+text = "volume down"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "turn the volume down"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "turn down the volume"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "lower the volume"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "decrease the volume"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "turn it down"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "quieter"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "softer"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "a bit quieter"
+expect = { tool = "media", args = { action = "volume", op = "down" } }
+
+[[case]]
+text = "volume up by 10"
+expect = { tool = "media", args = { action = "volume", op = "up", step = 10 } }
+
+[[case]]
+text = "turn the volume down by twenty percent"
+expect = { tool = "media", args = { action = "volume", op = "down", step = 20 } }
+
+[[case]]
+text = "a lot louder"
+expect = { tool = "media", args = { action = "volume", op = "up", step = 15 } }
+
+[[case]]
+text = "mute"
+expect = { tool = "media", args = { action = "volume", op = "mute" } }
+
+[[case]]
+text = "Mute."
+expect = { tool = "media", args = { action = "volume", op = "mute" } }
+
+[[case]]
+text = "mute the sound"
+expect = { tool = "media", args = { action = "volume", op = "mute" } }
+
+[[case]]
+text = "mute it"
+expect = { tool = "media", args = { action = "volume", op = "mute" } }
+
+[[case]]
+text = "mute the volume"
+expect = { tool = "media", args = { action = "volume", op = "mute" } }
+
+[[case]]
+text = "please mute"
+expect = { tool = "media", args = { action = "volume", op = "mute" } }
+
+[[case]]
+text = "unmute"
+expect = { tool = "media", args = { action = "volume", op = "unmute" } }
+
+[[case]]
+text = "unmute the sound"
+expect = { tool = "media", args = { action = "volume", op = "unmute" } }
+
+[[case]]
+text = "unmute it"
+expect = { tool = "media", args = { action = "volume", op = "unmute" } }
+
+[[case]]
+text = "pause"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "Pause."
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "pause the music"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "pause it"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "pause playback"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "pause the song"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "can you pause"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "pause please"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "play"
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "Play."
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "resume"
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "resume the music"
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "resume playback"
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "unpause"
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "please play"
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "hey mono play"
+expect = { tool = "media", args = { action = "control", command = "play" } }
+
+[[case]]
+text = "next"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "next song"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "next track"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "skip"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "skip this song"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "skip the track"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "skip it"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "next song please"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "could you skip"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "previous"
+expect = { tool = "media", args = { action = "control", command = "previous" } }
+
+[[case]]
+text = "previous song"
+expect = { tool = "media", args = { action = "control", command = "previous" } }
+
+[[case]]
+text = "previous track"
+expect = { tool = "media", args = { action = "control", command = "previous" } }
+
+[[case]]
+text = "go back a song"
+expect = { tool = "media", args = { action = "control", command = "previous" } }
+
+[[case]]
+text = "go back a track"
+expect = { tool = "media", args = { action = "control", command = "previous" } }
+
+[[case]]
+text = "timer for 10 minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 600 } }
+
+[[case]]
+text = "set a timer for 10 minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 600 } }
+
+[[case]]
+text = "set a 5 minute timer for tea"
+expect = { tool = "timer", args = { action = "set", seconds = 300, label = "tea" } }
+
+[[case]]
+text = "10 minute timer"
+expect = { tool = "timer", args = { action = "set", seconds = 600 } }
+
+[[case]]
+text = "set a timer for an hour and a half"
+expect = { tool = "timer", args = { action = "set", seconds = 5400 } }
+
+[[case]]
+text = "set a timer for half an hour"
+expect = { tool = "timer", args = { action = "set", seconds = 1800 } }
+
+[[case]]
+text = "timer for 90 seconds"
+expect = { tool = "timer", args = { action = "set", seconds = 90 } }
+
+[[case]]
+text = "start a ten minute timer"
+expect = { tool = "timer", args = { action = "set", seconds = 600 } }
+
+[[case]]
+text = "set a timer for one hour"
+expect = { tool = "timer", args = { action = "set", seconds = 3600 } }
+
+[[case]]
+text = "set a timer for an hour"
+expect = { tool = "timer", args = { action = "set", seconds = 3600 } }
+
+[[case]]
+text = "set a timer for 2 hours and 30 minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 9000 } }
+
+[[case]]
+text = "timer for one minute"
+expect = { tool = "timer", args = { action = "set", seconds = 60 } }
+
+[[case]]
+text = "set a timer for a minute and a half"
+expect = { tool = "timer", args = { action = "set", seconds = 90 } }
+
+[[case]]
+text = "set a 20 second timer"
+expect = { tool = "timer", args = { action = "set", seconds = 20 } }
+
+[[case]]
+text = "set a timer for 3 minutes for pasta"
+expect = { tool = "timer", args = { action = "set", seconds = 180, label = "pasta" } }
+
+[[case]]
+text = "set a timer for twenty five minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 1500 } }
+
+[[case]]
+text = "Set a timer for 15 minutes."
+expect = { tool = "timer", args = { action = "set", seconds = 900 } }
+
+[[case]]
+text = "please start a timer for 45 seconds"
+expect = { tool = "timer", args = { action = "set", seconds = 45 } }
+
+[[case]]
+text = "create a 1 hour timer"
+expect = { tool = "timer", args = { action = "set", seconds = 3600 } }
+
+[[case]]
+text = "set a five minute timer called eggs"
+expect = { tool = "timer", args = { action = "set", seconds = 300, label = "eggs" } }
+
+[[case]]
+text = "timer for two and a half minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 150 } }
+
+[[case]]
+text = "set an hour timer"
+expect = { tool = "timer", args = { action = "set", seconds = 3600 } }
+
+[[case]]
+text = "set a timer for 1 hour 15 minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 4500 } }
+
+[[case]]
+text = "start a 10-minute timer"
+expect = { tool = "timer", args = { action = "set", seconds = 600 } }
+
+[[case]]
+text = "set a timer for ten minutes for the pasta"
+expect = { tool = "timer", args = { action = "set", seconds = 600, label = "pasta" } }
+
+[[case]]
+text = "open firefox"
+expect = { tool = "apps", args = { action = "launch", name = "Firefox" } }
+
+[[case]]
+text = "Open Firefox."
+expect = { tool = "apps", args = { action = "launch", name = "Firefox" } }
+
+[[case]]
+text = "launch firefox"
+expect = { tool = "apps", args = { action = "launch", name = "Firefox" } }
+
+[[case]]
+text = "start firefox"
+expect = { tool = "apps", args = { action = "launch", name = "Firefox" } }
+
+[[case]]
+text = "open the firefox app"
+expect = { tool = "apps", args = { action = "launch", name = "Firefox" } }
+
+[[case]]
+text = "open spotify"
+expect = { tool = "apps", args = { action = "launch", name = "Spotify" } }
+
+[[case]]
+text = "launch spotify please"
+expect = { tool = "apps", args = { action = "launch", name = "Spotify" } }
+
+[[case]]
+text = "can you open spotify"
+expect = { tool = "apps", args = { action = "launch", name = "Spotify" } }
+
+[[case]]
+text = "start signal"
+expect = { tool = "apps", args = { action = "launch", name = "Signal" } }
+
+[[case]]
+text = "open up signal"
+expect = { tool = "apps", args = { action = "launch", name = "Signal" } }
+
+[[case]]
+text = "open kitty"
+expect = { tool = "apps", args = { action = "launch", name = "kitty" } }
+
+[[case]]
+text = "launch the kitty"
+expect = { tool = "apps", args = { action = "launch", name = "kitty" } }
+
+[[case]]
+text = "hey mono open firefox"
+expect = { tool = "apps", args = { action = "launch", name = "Firefox" } }
+
+[[case]]
+text = "open my spotify"
+expect = { tool = "apps", args = { action = "launch", name = "Spotify" } }
+
+[[case]]
+text = "what time is it"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "What time is it?"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "what's the time"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "what is the time"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "what time is it right now"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "what time is it now"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "what's the current time"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "tell me the time"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "please tell me the time"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "do you have the time"
+expect = { answer = "It's 3:04 PM." }
+
+[[case]]
+text = "what's the volume of a sphere"
+expect = "agent"
+
+[[case]]
+text = "play me a song about rain"
+expect = "agent"
+
+[[case]]
+text = "set the table"
+expect = "agent"
+
+[[case]]
+text = "open the pod bay doors"
+expect = "agent"
+
+[[case]]
+text = "launch the rocket"
+expect = "agent"
+
+[[case]]
+text = "next Tuesday"
+expect = "agent"
+
+[[case]]
+text = "mute point"
+expect = "agent"
+
+[[case]]
+text = "volume"
+expect = "agent"
+
+[[case]]
+text = "turn it up to eleven"
+expect = "agent"
+
+[[case]]
+text = "play some jazz"
+expect = "agent"
+
+[[case]]
+text = "play the next song"
+expect = "agent"
+
+[[case]]
+text = "play the beatles"
+expect = "agent"
+
+[[case]]
+text = "pause for a moment and think"
+expect = "agent"
+
+[[case]]
+text = "skip the intro of the video"
+expect = "agent"
+
+[[case]]
+text = "skip ahead 30 seconds"
+expect = "agent"
+
+[[case]]
+text = "next week"
+expect = "agent"
+
+[[case]]
+text = "previous meeting notes"
+expect = "agent"
+
+[[case]]
+text = "go back"
+expect = "agent"
+
+[[case]]
+text = "go back to sleep"
+expect = "agent"
+
+[[case]]
+text = "go back a page"
+expect = "agent"
+
+[[case]]
+text = "start the car"
+expect = "agent"
+
+[[case]]
+text = "start over"
+expect = "agent"
+
+[[case]]
+text = "open sesame"
+expect = "agent"
+
+[[case]]
+text = "launch a missile"
+expect = "agent"
+
+[[case]]
+text = "open a new tab"
+expect = "agent"
+
+[[case]]
+text = "open the window"
+expect = "agent"
+
+[[case]]
+text = "what time is the meeting"
+expect = "agent"
+
+[[case]]
+text = "what time is it in Tokyo"
+expect = "agent"
+
+[[case]]
+text = "what's the date"
+expect = "agent"
+
+[[case]]
+text = "what is today's date"
+expect = "agent"
+
+[[case]]
+text = "timer"
+expect = "agent"
+
+[[case]]
+text = "set a timer"
+expect = "agent"
+
+[[case]]
+text = "set a timer for dinner"
+expect = "agent"
+
+[[case]]
+text = "timer for the pasta"
+expect = "agent"
+
+[[case]]
+text = "start a timer"
+expect = "agent"
+
+[[case]]
+text = "cancel the timer"
+expect = "agent"
+
+[[case]]
+text = "how long is left on the timer"
+expect = "agent"
+
+[[case]]
+text = "remind me at 3"
+expect = "agent"
+
+[[case]]
+text = "remind me in ten minutes"
+expect = "agent"
+
+[[case]]
+text = "set an alarm for 7"
+expect = "agent"
+
+[[case]]
+text = "set a timer for 10 minutes and then call mom"
+expect = "agent"
+
+[[case]]
+text = "set a timer for 5 minutes for the rest of my life"
+expect = "agent"
+
+[[case]]
+text = "set a timer for 500 hours"
+expect = "agent"
+
+[[case]]
+text = "volume 150"
+expect = "agent"
+
+[[case]]
+text = "set the volume to 101"
+expect = "agent"
+
+[[case]]
+text = "volume up a lot more please and also tell me a joke"
+expect = "agent"
+
+[[case]]
+text = "what's the volume"
+expect = "agent"
+
+[[case]]
+text = "how loud is it"
+expect = "agent"
+
+[[case]]
+text = "volume of the sphere is 30"
+expect = "agent"
+
+[[case]]
+text = "unmute the microphone and tell me a story"
+expect = "agent"
+
+[[case]]
+text = "mute the mic"
+expect = "agent"
+
+[[case]]
+text = "stop"
+expect = "agent"
+
+[[case]]
+text = "stop the music"
+expect = "agent"
+
+[[case]]
+text = "pause the video call"
+expect = "agent"
+
+[[case]]
+text = "resume my application"
+expect = "agent"
+
+[[case]]
+text = "play it again sam"
+expect = "agent"
+
+[[case]]
+text = "open"
+expect = "agent"
+
+[[case]]
+text = "launch"
+expect = "agent"
+
+[[case]]
+text = "start"
+expect = "agent"
+
+[[case]]
+text = "please"
+expect = "agent"
+
+[[case]]
+text = "mono"
+expect = "agent"
+
+[[case]]
+text = "open firefox and close spotify"
+expect = "agent"
+
+[[case]]
+text = "open firefox in a private window"
+expect = "agent"
+
+[[case]]
+text = "open the file manager and show downloads"
+expect = "agent"
+
+[[case]]
+text = "start the timer"
+expect = "agent"
+
+[[case]]
+text = "start a meeting"
+expect = "agent"
+
+[[case]]
+text = "open youtube"
+expect = "agent"
+
+[[case]]
+text = "go to youtube.com"
+expect = "agent"
+
+[[case]]
+text = "open example.com"
+expect = "agent"
+
+[[case]]
+text = "launch me into space"
+expect = "agent"
+
+[[case]]
+text = "what time does the store close"
+expect = "agent"
+
+[[case]]
+text = "set the volume"
+expect = "agent"
+
+[[case]]
+text = "volume to"
+expect = "agent"
+
+[[case]]
+text = "turn down for what"
+expect = "agent"
+
+[[case]]
+text = "one two three"
+expect = "agent"
+
+[[case]]
+text = "hello"
+expect = "agent"
+
+[[case]]
+text = "what's the weather"
+expect = "agent"
+
+[[case]]
+text = "tell me a joke"
+expect = "agent"
+
+[[case]]
+text = "skip to the next song and turn it up"
+expect = "agent"
+
+[[case]]
+text = "next song and pause"
+expect = "agent"
+
+[[case]]
+text = "timer for 0 minutes"
+expect = "agent"
+
+[[case]]
+text = "timer for 25 hours"
+expect = "agent"
+
+[[case]]
+text = "set a timer for ten"
+expect = "agent"
+
+[[case]]
+text = "set a timer for minutes"
+expect = "agent"
+
+[[case]]
+text = "open sig"
+expect = "agent"
+
+[[case]]
+text = "start a fire"
+expect = "agent"
+
+[[case]]
+text = "the volume is too loud"
+expect = "agent"
+
+[[case]]
+text = "make it louder and faster"
+expect = "agent"
+
+[[case]]
+text = "set a volume of 30 on the speaker for the party"
+expect = "agent"
+
+[[case]]
+text = "previous song and the one before"
+expect = "agent"
+
+[[case]]
+text = "pause and play"
+expect = "agent"

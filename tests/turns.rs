@@ -299,7 +299,7 @@ async fn template_shortcut() {
     let fake = Fake::start(Script::tool("media", &args(&call))).await;
     let d = spawn(&fake, 5.0);
     let mut c = Client::connect(&d.sock()).await;
-    c.ask("c1", "volume thirty").await;
+    c.ask("c1", "make it thirty percent").await;
     let msgs = c.turn().await;
     assert_eq!(done_text(&msgs), "Volume's at 30 percent.");
     assert_eq!(fake.requests().len(), 1);
@@ -564,4 +564,82 @@ async fn markdown_stripped() {
     let msgs = c.turn().await;
     assert_eq!(deltas(&msgs), ["Hi"]);
     assert_eq!(done_text(&msgs), "Hi");
+}
+
+#[tokio::test]
+async fn fast_volume() {
+    let fake = Fake::start(Script::text(&["unused"])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "volume 30").await;
+    let msgs = c.turn().await;
+    assert!(
+        matches!(&msgs[0], ServerMsg::Tool { label, .. } if label == "Changing the volume"),
+        "{msgs:?}"
+    );
+    match msgs.last().unwrap() {
+        ServerMsg::Done {
+            text,
+            served_by,
+            timings,
+            ..
+        } => {
+            assert_eq!(text, "Volume's at 30 percent.");
+            assert_eq!(*served_by, ServedBy::Fast);
+            assert_eq!((timings.rounds, timings.first_token_ms), (0, None));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(fake.requests().is_empty(), "the model was called");
+    assert!(
+        d.runner_log()
+            .iter()
+            .any(|a| a[..2] == ["wpctl", "set-volume"] && a[5] == "30%"),
+        "{:?}",
+        d.runner_log()
+    );
+    c.send(&ClientMsg::Status).await;
+    match c.recv().await {
+        ServerMsg::Status(s) => assert_eq!(s.served.get("fast"), Some(&1)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fast_time_has_no_tool_event() {
+    let fake = Fake::start(Script::text(&["unused"])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "what time is it?").await;
+    let msgs = c.turn().await;
+    assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::Tool { .. })));
+    let text = done_text(&msgs);
+    assert!(
+        text.starts_with("It's ") && (text.ends_with(" AM.") || text.ends_with(" PM.")),
+        "{text}"
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn fast_exchange_is_history_and_near_misses_go_to_the_model() {
+    let fake = Fake::start(Script::text(&["Louder it is."])).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "volume 30").await;
+    assert_eq!(done_text(&c.turn().await), "Volume's at 30 percent.");
+    c.ask("c1", "make the volume of the sphere louder").await;
+    let msgs = c.turn().await;
+    assert!(matches!(
+        msgs.last(),
+        Some(ServerMsg::Done {
+            served_by: ServedBy::Local,
+            ..
+        })
+    ));
+    let sent = fake.requests()[0]["messages"].as_array().unwrap().clone();
+    let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"], "{sent:?}");
+    assert_eq!(sent[2]["content"], "Volume's at 30 percent.");
+    assert!(sent[1]["content"].as_str().unwrap().ends_with("volume 30"));
 }
