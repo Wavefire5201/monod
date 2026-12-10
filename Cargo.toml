@@ -20,6 +20,11 @@ name = "monoctl"
 path = "src/bin/monoctl.rs"
 
 [dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+toml = "1.2.3"
+url = { version = "2.5.9", features = ["serde"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -37,3 +42,6 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

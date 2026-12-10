@@ -1,0 +1,25 @@
+[llm]
+order = ["local", "cpa"]
+
+[llm.local]
+url = "http://127.0.0.1:8095/v1"
+model = "qwen4"
+extra = { chat_template_kwargs = { enable_thinking = false } }
+first_token_timeout = "2.5s"
+
+[llm.cpa]
+url = "http://127.0.0.1:8317/v1"
+model = "gpt-5.6-luna"
+key_file = "~/.config/mono/cpa.key"     # or key_env = "CLIPROXY_API_KEY"
+
+[memory]
+embedder = "potion-base-8M"             # or "embeddinggemma-300m"
+
+[files]
+allow = ["~/Downloads", "~/Documents", "~/Pictures", "~/Videos", "~/Music", "~/Desktop"]
+
+[search]
+searxng_url = ""                        # empty: DuckDuckGo HTML
+
+[location]
+name = "Lisbon"                         # or lat/lon; used by weather

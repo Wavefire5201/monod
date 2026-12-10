@@ -7,7 +7,7 @@ default:
 check:
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
-    cargo nextest run --no-tests pass
+    cargo nextest run
     cargo test --doc
     cargo deny check
     cargo audit
