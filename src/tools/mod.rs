@@ -1,5 +1,6 @@
 //! Tool framework: the `Tool` trait, registry, context and risk tiers.
 
+mod media;
 mod runner;
 
 use std::future::Future;
@@ -49,6 +50,9 @@ pub enum ToolError {
     /// The action ran and failed; payload is for logs.
     #[error("That didn't work.")]
     Failed(String),
+    /// The player command found no player; speakable as is.
+    #[error("Nothing is playing.")]
+    NoPlayer,
     /// The action ran out of time.
     #[error("That took too long.")]
     Timeout,
@@ -59,6 +63,58 @@ pub enum ToolError {
 
 /// Future returned by [`Tool::call`]; not `Send`, the runtime is single-threaded.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + 'a>>;
+
+/// JSON schema of `T` as a flat, model-friendly object: enums inline, no `$ref`/`$defs`,
+/// no `$schema`/`title`, and `null` alternatives of optional fields dropped.
+#[must_use]
+pub fn args_schema<T: schemars::JsonSchema>() -> Value {
+    let settings = schemars::generate::SchemaSettings::draft2020_12().with(|s| {
+        s.inline_subschemas = true;
+        s.meta_schema = None;
+    });
+    let mut v = settings
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    tidy(&mut v);
+    v
+}
+
+/// Drops `title`, `$schema` and nullability, recursively.
+fn tidy(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.remove("title");
+            m.remove("$schema");
+            if let Some(Value::Array(t)) = m.get("type") {
+                let kept: Vec<_> = t.iter().filter(|x| *x != "null").cloned().collect();
+                if let [one] = kept.as_slice() {
+                    m.insert("type".into(), one.clone());
+                }
+            }
+            if let Some(Value::Array(e)) = m.get_mut("enum") {
+                e.retain(|x| !x.is_null());
+            }
+            if let Some(Value::Array(alts)) = m.remove("anyOf") {
+                let mut real: Vec<Value> = alts
+                    .into_iter()
+                    .filter(|a| a.get("type") != Some(&json!("null")))
+                    .collect();
+                match (real.len(), real.pop()) {
+                    (1, Some(Value::Object(o))) => m.extend(o),
+                    (_, Some(last)) => {
+                        real.push(last);
+                        m.insert("anyOf".into(), Value::Array(real));
+                    }
+                    _ => {}
+                }
+            }
+            m.values_mut().for_each(tidy);
+        }
+        Value::Array(a) => a.iter_mut().for_each(tidy),
+        _ => {}
+    }
+}
 
 /// Overridable service endpoints.
 #[derive(Debug, Clone)]
@@ -164,7 +220,7 @@ impl Registry {
     /// The v1 tool set; each tool task adds its tool here.
     #[must_use]
     pub fn default_v1() -> Self {
-        Self::new(Vec::new())
+        Self::new(vec![Box::new(media::Media)])
     }
 
     /// Appends a tool.
@@ -306,7 +362,7 @@ mod tests {
                 ("other", "go")
             ]
         );
-        let mut r = Registry::default_v1();
+        let mut r = Registry::new(Vec::new());
         r.register(Box::new(Dummy));
         assert_eq!(r.schemas().len(), 1);
     }
@@ -329,6 +385,7 @@ mod tests {
             ToolError::BadArgs("argv secret".into()),
             ToolError::Failed("env=KEY".into()),
             ToolError::Timeout,
+            ToolError::NoPlayer,
             ToolError::Unavailable("wpctl".into()),
         ] {
             let s = e.to_string();
