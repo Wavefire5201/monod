@@ -49,6 +49,8 @@ struct Args {
     label: Option<String>,
     /// For cancel: the timer's label or unit name; optional when only one exists.
     id: Option<String>,
+    /// For cancel: true cancels every pending timer.
+    all: Option<bool>,
 }
 
 /// When a new timer fires.
@@ -64,11 +66,24 @@ enum Call {
     Set { when: When, label: String },
     List,
     Cancel(Option<String>),
+    CancelAll,
 }
 
 fn bad(msg: &str) -> ToolError {
     ToolError::BadArgs(msg.into())
 }
+
+/// Labels that only name the timer itself; they mean no label.
+const NO_LABEL: &[&str] = &[
+    "timer",
+    "a timer",
+    "the timer",
+    "my timer",
+    "reminder",
+    "a reminder",
+    "the reminder",
+    "my reminder",
+];
 
 /// Model text reduced to letters, digits, spaces and `-'.,`; capped; never empty.
 fn sanitize(raw: &str) -> String {
@@ -84,7 +99,7 @@ fn sanitize(raw: &str) -> String {
         .take(LABEL_MAX)
         .collect();
     let label = label.trim().to_string();
-    if label.is_empty() {
+    if label.is_empty() || NO_LABEL.contains(&label.to_lowercase().as_str()) {
         DEFAULT_LABEL.into()
     } else {
         label
@@ -113,7 +128,12 @@ impl Args {
             at,
             label,
             id,
+            all,
         } = self;
+        let all = all == Some(true);
+        if all && action != Action::Cancel {
+            return Err(bad("`all` is only for action=cancel"));
+        }
         match action {
             Action::Set => {
                 if id.is_some() {
@@ -139,9 +159,12 @@ impl Args {
                     }
                     return Ok(Call::List);
                 }
-                Ok(Call::Cancel(
-                    id.map(|i| clean(&i)).filter(|i| !i.is_empty()),
-                ))
+                let id = id.map(|i| clean(&i)).filter(|i| !i.is_empty());
+                match (all, id) {
+                    (true, Some(_)) => Err(bad("give `id` or `all`, not both")),
+                    (true, None) => Ok(Call::CancelAll),
+                    (false, id) => Ok(Call::Cancel(id)),
+                }
             }
         }
     }
@@ -259,6 +282,12 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| (*s).to_string()).collect()
 }
 
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
 /// Spoken `when` for a pending timer: "in 4 minutes", "at 3 PM", "tomorrow at 3 PM".
 fn spoken_when(now: &Zoned, next: i64) -> String {
     let left = next - now.timestamp().as_second();
@@ -325,7 +354,7 @@ impl Timer {
             "announce".into(),
             "--notify".into(),
             label.into(),
-            format!("{label} is done."),
+            upper_first(&format!("{label} is done.")),
         ];
         run(ctx, &cmd).await?;
         let template = match (when, label) {
@@ -340,8 +369,8 @@ impl Timer {
         })
     }
 
-    /// Pending timers, soonest first, at most [`LIST_MAX`].
-    async fn pending(&self, ctx: &ToolCtx) -> Result<Vec<Pending>, ToolError> {
+    /// Every pending timer's unit name (no `.timer`) and next elapse, soonest first.
+    async fn pending_units(&self, ctx: &ToolCtx) -> Result<Vec<(String, i64)>, ToolError> {
         let glob = format!("{PREFIX}*");
         let out = run(
             ctx,
@@ -366,6 +395,12 @@ impl Timer {
             })
             .collect();
         found.sort_by_key(|(_, n)| *n);
+        Ok(found)
+    }
+
+    /// Pending timers with labels, soonest first, at most [`LIST_MAX`].
+    async fn pending(&self, ctx: &ToolCtx) -> Result<Vec<Pending>, ToolError> {
+        let mut found = self.pending_units(ctx).await?;
         found.truncate(LIST_MAX);
         if found.is_empty() {
             return Ok(Vec::new());
@@ -426,6 +461,7 @@ impl Timer {
 
     async fn cancel(&self, id: Option<&str>, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
         let pending = self.pending(ctx).await?;
+        let mut several = false;
         let target = match id {
             None => match pending.as_slice() {
                 [] => return Err(ToolError::NotFound("any timers".into())),
@@ -438,13 +474,12 @@ impl Timer {
                 let mut hits = pending
                     .iter()
                     .filter(|p| p.name == want || p.label.to_lowercase() == want);
-                match (hits.next(), hits.next()) {
-                    (Some(p), None) => p,
-                    (Some(_), Some(_)) => {
-                        return Err(bad("several timers match; use the unit name"));
-                    }
-                    _ => return Err(ToolError::NotFound(format!("a timer called {id}"))),
-                }
+                let Some(first) = hits.next() else {
+                    return Err(ToolError::NotFound(format!("a timer called {id}")));
+                };
+                // Same label several times: the soonest (the list is sorted), and say which.
+                several = hits.next().is_some();
+                first
             }
         };
         run(
@@ -457,10 +492,43 @@ impl Timer {
             ]),
         )
         .await?;
-        let said = if target.label == DEFAULT_LABEL {
-            "Cancelled the timer.".to_string()
+        let what = if target.label == DEFAULT_LABEL {
+            "the timer".to_string()
         } else {
-            format!("Cancelled the {} timer.", target.label)
+            format!("the {} timer", target.label)
+        };
+        let said = if several {
+            let due = spoken_when(&(ctx.clock)(), target.next);
+            let due = due
+                .strip_prefix("any")
+                .map_or(due.clone(), |r| format!("due any{r}"));
+            let due = if due.starts_with("due") {
+                due
+            } else {
+                format!("due {due}")
+            };
+            format!("Cancelled {what} {due}.")
+        } else {
+            format!("Cancelled {what}.")
+        };
+        Ok(ToolOutput {
+            template: Some(said.clone()),
+            text: said,
+            ..ToolOutput::default()
+        })
+    }
+
+    async fn cancel_all(&self, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
+        let units = self.pending_units(ctx).await?;
+        if units.is_empty() {
+            return Err(ToolError::NotFound("any timers".into()));
+        }
+        let mut cmd = argv(&["systemctl", "--user", "stop"]);
+        cmd.extend(units.iter().map(|(n, _)| format!("{n}.timer")));
+        run(ctx, &cmd).await?;
+        let said = match units.len() {
+            1 => "Cancelled 1 timer.".to_string(),
+            n => format!("Cancelled {n} timers."),
         };
         Ok(ToolOutput {
             template: Some(said.clone()),
@@ -512,6 +580,7 @@ impl Tool for Timer {
                 Call::Set { when, label } => self.set(&when, &label, ctx).await,
                 Call::List => self.list(ctx).await,
                 Call::Cancel(id) => self.cancel(id.as_deref(), ctx).await,
+                Call::CancelAll => self.cancel_all(ctx).await,
             }
         })
     }
@@ -604,9 +673,38 @@ mod tests {
                 "announce",
                 "--notify",
                 "tea",
-                "tea is done.",
+                "Tea is done.",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn label_naming_the_timer_itself_is_no_label() {
+        for label in [
+            "timer",
+            "Timer",
+            "TIMER",
+            "a timer",
+            "reminder",
+            " the timer ",
+        ] {
+            let f = fake();
+            let o = go(
+                &f,
+                &at(14, 0),
+                json!({"action":"set","seconds":180,"label":label}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                o.template.as_deref(),
+                Some("Timer set for 3 minutes."),
+                "{label}"
+            );
+            let a = run_args(&f);
+            assert_eq!(a[a.len() - 1], "Timer is done.", "{label}");
+            assert!(a.contains(&"--description=mono:Timer".to_string()), "{a:?}");
+        }
     }
 
     #[tokio::test]
@@ -713,7 +811,10 @@ mod tests {
         .unwrap();
         let a = run_args(&f);
         assert!(a.contains(&"--description=mono:ab".to_string()), "{a:?}");
-        assert_eq!(a.iter().filter(|s| s.contains("ab")).count(), 3);
+        assert_eq!(
+            a.iter().filter(|s| s.to_lowercase().contains("ab")).count(),
+            3
+        );
 
         let f = fake();
         go(
@@ -898,6 +999,57 @@ mod tests {
         f.script("systemctl", out("[]"));
         let r = go(&f, &now, json!({"action":"cancel"})).await;
         assert_eq!(r, Err(ToolError::NotFound("any timers".into())));
+    }
+
+    #[tokio::test]
+    async fn cancel_all() {
+        let now = at(13, 0);
+        let f = listing(&now);
+        let o = go(&f, &now, json!({"action":"cancel","all":true}))
+            .await
+            .unwrap();
+        assert_eq!(o.template.as_deref(), Some("Cancelled 2 timers."));
+        assert_eq!(
+            f.calls().last().unwrap(),
+            &[
+                "systemctl",
+                "--user",
+                "stop",
+                "mono-timer-111.timer",
+                "mono-timer-222.timer"
+            ]
+        );
+        let f = fake();
+        f.script("systemctl", out("[]"));
+        let r = go(&f, &now, json!({"action":"cancel","all":true})).await;
+        assert_eq!(r, Err(ToolError::NotFound("any timers".into())));
+        for args in [
+            json!({"action":"cancel","all":true,"id":"tea"}),
+            json!({"action":"set","seconds":5,"all":true}),
+            json!({"action":"list","all":true}),
+        ] {
+            let r = go(&f, &now, args.clone()).await;
+            assert!(matches!(r, Err(ToolError::BadArgs(_))), "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_labels_cancel_the_soonest() {
+        let now = at(13, 0);
+        let f = fake();
+        f.script_when("systemctl", "list-timers", out(&timers_json(&now)));
+        f.script_when("systemctl", "show", out(&SHOWN.replace("laundry", "tea")));
+        let o = go(&f, &now, json!({"action":"cancel","id":"tea"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            o.template.as_deref(),
+            Some("Cancelled the tea timer due in 4 minutes.")
+        );
+        assert_eq!(
+            f.calls().last().unwrap(),
+            &["systemctl", "--user", "stop", "mono-timer-111.timer"]
+        );
     }
 
     #[tokio::test]

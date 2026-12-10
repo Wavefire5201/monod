@@ -148,6 +148,10 @@ expression: pretty
             ],
             "type": "string"
           },
+          "all": {
+            "description": "For cancel: true cancels every pending timer.",
+            "type": "boolean"
+          },
           "at": {
             "description": "For set: clock time today or tomorrow, 24-hour \"HH:MM\". Give this or `seconds`.",
             "type": "string"
