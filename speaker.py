@@ -7,18 +7,25 @@ Model choice, tests/speaker_eval.py 2026-12-10: enrolled on 61 even-numbered hex
 user scores' 2% quantile, rounded down. Rejects odd/upos, accepts of other voices, median ms per embedding:
 
   campplus   thr 0.41  rejects 0.0% / 5.0%  accepts 0.2%  16 ms
-  wespeaker  thr 0.44  rejects 0.0% / 0.0%  accepts 0.5%  17 ms   <- chosen
-  titanet    thr 0.35  rejects 0.0% / 5.0%  accepts 0.3%  14 ms
+  wespeaker  thr 0.44  rejects 0.0% / 0.0%  accepts 0.5%  16 ms   <- chosen
+  titanet    thr 0.35  rejects 0.0% / 0.0%  accepts 0.3%  13 ms
 
-The pooled user reject rate is <= 2% by construction and all three keep impostor accepts <= 1%, but only wespeaker
-rejects none of the 20 wake clips (the others reject 1). campplus has the fewest accepts, a gap of 1-3 clips of 594,
-and the spec favours the user. All 32 Phonon clips (6 of them mono's own voice, Hadley) were rejected in every model.
+The pooled user reject rate is <= 2% by construction and all three keep impostor accepts <= 1%, and campplus
+rejects 1 of the 20 wake clips (wespeaker and titanet none). campplus has the fewest accepts, a gap of 1-3 clips of
+594; wespeaker was chosen first and its numbers hold, titanet is a hair faster. All 32 Phonon clips (6 of them mono's own voice, Hadley) were rejected in every model.
 The first call after loading costs ~21 ms. Embedding costs ~10 ms per second of audio (3 s 30 ms, 10 s 96 ms, 30 s
-305 ms), so check() scores at most HEAD_S + TAIL_S = 6 s (~60 ms) however long the audio is.
+305 ms), so check() scores at most HEAD_S + TAIL_S = 5 s (~50 ms) however long the audio is.
 
-Overlapped speech defeats the check: a wake phrase spoken over mono's own reply (reply -20 to 0 dB relative to the
-user) is rejected for 100% of the 20 clips whether the full window, the tail or either is scored (the one exception: the
-32-clip reply mix at -20 dB, tail 85-90% for campplus/titanet); tail lengths of 1-2.5 s did not help at -6 dB (80-100% rejected). See speaker_eval's barge-in lines.
+Scores are of the voiced frames only (voiced(): 20 ms frames under peak - 40 dB dropped, < 0.4 s voiced = can't tell):
+silence or a noise floor around a phrase dilutes the embedding (+1 s of silence took one clip from 0.70 to 0.19), and a
+follow-up's audio is pre-roll + speech + trailing quiet. In speaker_eval, padded follow-up audio rejected 55% of the
+user's wake clips untrimmed and 0% voiced only (wespeaker, 0.44). -30 dB also dropped weak speech frames and rejected
+25% of clean held-out wake clips, so -40 dB is used.
+
+Overlapped speech defeats the check: the reply voice mixed under the user's clip (same span) rejects the user for 30-40%
+of the 20 clips at a reply -20 dB relative to them, 75-85% at -12 dB, 95-100% at -6 and 0 dB (wespeaker, 0.44;
+campplus and titanet are worse). A spoken barge-in over a reply of similar loudness needs echo cancellation or ducking
+the reply; the threshold was not tuned. See speaker_eval's barge-in lines.
 """
 import os
 from pathlib import Path
@@ -28,9 +35,10 @@ import sherpa_onnx
 
 ROOT = Path(__file__).resolve().parent
 SR = 16000
-MIN_SAMPLES = SR // 2  # under 0.5 s there is too little to embed: "can't tell"
-HEAD_S = 3.5  # s scored from the start of the audio (the wake phrase, or a follow-up's first words)
-TAIL_S = 2.5  # s scored from its end: where the wake phrase just was, when the stretch began with something else
+HEAD_S = 3.5  # s of voiced audio scored from the start (the wake phrase, or a follow-up's first words)
+TAIL_S = 1.5  # s of voiced audio scored from the end: the phrase just said, when the stretch began with something else
+MIN_VOICED = 0.4  # s of voiced audio needed to embed; less is "can't tell"
+FRAME = SR // 50  # 20 ms
 MODELS = {
     "campplus": "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
     "wespeaker": "wespeaker_en_voxceleb_CAM++.onnx",
@@ -39,6 +47,19 @@ MODELS = {
 DEFAULT_MODEL = "wespeaker"
 DEFAULT_THRESHOLD = 0.44
 VOICEPRINT = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser() / "hermes-wake/voiceprint.npz"
+
+
+def voiced(x):
+    """Only the speech frames: 20 ms frames under max(peak - 40 dB, 1e-4) RMS dropped. Silence and noise floor padding
+    (a follow-up's pre-roll, trailing quiet) dilutes the embedding: +1 s of silence took a 0.70 score to 0.19."""
+    x = np.asarray(x, np.float32)
+    n = len(x) // FRAME
+    if n == 0:
+        return x[:0]
+    f = x[:n * FRAME].reshape(n, FRAME)
+    rms = np.sqrt(np.mean(np.square(f, dtype=np.float64), 1))
+    keep = rms >= max(float(rms.max()) * 10 ** (-40 / 20), 1e-4)  # NaN compares False: dropped
+    return f[keep].reshape(-1)
 
 
 class VoiceprintMismatch(Exception):
@@ -68,45 +89,47 @@ class SpeakerCheck:
     def loaded(self):
         return self.print is not None
 
-    def embed(self, samples):
-        """Unit-norm embedding, or None for audio under 0.5 s or silent audio."""
-        if len(samples) < MIN_SAMPLES or not float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) > 1e-4:
+    def embed(self, samples, trim=True):
+        """Unit-norm embedding of the voiced part of `samples`, or None under MIN_VOICED s of it (or silent/NaN audio)."""
+        x = voiced(samples) if trim else np.asarray(samples, np.float32)
+        if len(x) < MIN_VOICED * SR or not float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) > 1e-4:
             return None  # too short, silent, or NaN: nothing to embed
         s = self.ex.create_stream()
-        s.accept_waveform(SR, np.asarray(samples, np.float32))
+        s.accept_waveform(SR, x)
         s.input_finished()
         e = np.array(self.ex.compute(s), np.float32)
         return e / (np.linalg.norm(e) + 1e-9)
 
-    def score(self, samples):
-        """Cosine against the voiceprint; None means can't tell (no voiceprint, too little audio, bad result)."""
+    def _cosine(self, x, trim=False):
         if self.print is None:
             return None
-        e = self.embed(samples)
+        e = self.embed(x, trim)
         if e is None:
             return None
         v = float(e @ self.print)
         return v if np.isfinite(v) else None
+
+    def score(self, samples):
+        """Cosine of the voiced part against the voiceprint; None means can't tell (no voiceprint, too little speech)."""
+        return self._cosine(samples, trim=True)
 
     def accepts(self, samples):
         s = self.score(samples)
         return s is None or s >= self.threshold
 
     def check(self, samples, tail=True):
-        """(ok, best score or None). Scores the first HEAD_S seconds and, for audio longer than that when `tail`, the
-        last TAIL_S too; passes if either does (favours the user: the head may be a reply or a TV, the tail the user).
-        Can't-tell counts as ok. Embeds at most HEAD_S + TAIL_S = 6 s (~60 ms) however long the audio is."""
+        """(ok, best score or None). Keeps the voiced audio, scores its first HEAD_S seconds and, if there is more and
+        `tail`, its last TAIL_S too; passes if either does (the head may be a reply or a TV, the tail the user).
+        A window that can't be scored is skipped; if none can, the answer is ok (fail-open). Embeds at most
+        HEAD_S + TAIL_S = 5 s (~50 ms) however long the audio is."""
+        v = voiced(samples)
         h, t = int(HEAD_S * SR), int(TAIL_S * SR)
-        wins = [samples[:h]] + ([samples[-t:]] if tail and len(samples) > h else [])
-        best = None
-        for w in wins:
-            s = self.score(w)
-            if s is None:
-                return True, None
-            best = s if best is None else max(best, s)
-            if s >= self.threshold:
-                return True, s
-        return False, best
+        wins = [v[:h]] + ([v[-t:]] if tail and len(v) > h else [])
+        scores = [s for s in (self._cosine(w) for w in wins) if s is not None]
+        if not scores:
+            return True, None
+        best = max(scores)
+        return best >= self.threshold, best
 
     def enroll(self, clips):
         """Voiceprint = renormalised mean of the clips' embeddings; saved 0600 atomically. Returns the clips used."""

@@ -4,13 +4,16 @@
          by speech.Speaker (1.5 s; "hadley" is mono's own voice, the one that could barge in on itself).
 Leading silence is trimmed first (the engine hands the check VAD-cut speech). Enrolment uses the first 10 s of a clip.
 Phonon and hadley are also counted in 'phonon'; the pooled impostor figure is synth+libri+phonon.
-Barge-in overlap: each user wake clip (20) after 3 s of the reply voice, the reply still going under it, at -20, -12, -6 and 0 dB
-relative to the user, reply = hadley (6 clips) or all 32 Phonon clips; user rejected when scored on the capped full window
-(first 3.5 s), the tail (last 2.5 s) or either passing (what the engine does).
-2026-12-10 result: every model and level rejects 100% of the user's clips on full, tail and either (wespeaker, thr 0.44),
-the only exceptions being campplus/titanet's tail at -20 dB with the 32-clip mix (90% / 85%). Well over the 10% bar: a
-spoken barge-in over a reply of similar loudness is rejected by the gate whatever window is scored; the threshold was
-not tuned. An ad hoc sweep of tail lengths (wespeaker) rejected 60-100% at -6 dB for 1.0-2.5 s.
+Every score is of the voiced frames only (speaker.voiced: 20 ms frames under peak - 40 dB dropped; -30 dB cost held-out
+wake clips, 25% rejected at 0.44). Two conditions per model, each printed untrimmed (raw audio) and voiced only:
+ barge-in: the reply voice (hadley's 6 clips, or all 32 Phonon clips) mixed in under the user's wake clip only (same span),
+ at -20/-12/-6/0 dB relative to the user (gain from voiced RMS);
+ follow-up padding: 0.6 s pre-roll + clip + 1.3 s trailing quiet, noise floor -50 / -35 dB re the clip, as check(tail=False) sees it.
+2026-12-10 wespeaker, thr 0.44, user clips rejected (same either way, untrimmed = voiced only): barge-in hadley -20 dB 30%,
+-12 dB 85%, -6 dB 95%, 0 dB 100%; phonon 40% / 75% / 100% / 100%. campplus and titanet reject 80-100% at -20 dB or worse.
+So a spoken barge-in over a reply at >= -12 dB relative level is mostly rejected (needs echo cancellation or ducking the reply
+while the mic listens); only a quiet reply (-20 dB) leaves most of them through. Not tuned. Padding: untrimmed 55% rejected
+at either floor, voiced only 0% (titanet 35%/0%, campplus 15%/5%).
 Per model: the threshold where the pooled user rejects are <= 2%, user rejects there (odd / upos), impostor accepts
 (pooled and per set), median ms per embedding. Nothing per clip is printed or stored.
 Run: .venv/bin/python tests/speaker_eval.py [model ...]"""
@@ -86,17 +89,24 @@ def collect():
 
 
 def overlap(user, replies, db, rng):
-    """Barge-in audio as the wake detector hands it over: 3 s of the reply's voice, then the user's wake clip with the
-    reply still going under it, ending where the phrase ended. The reply is `db` dB relative to the user (-6: quieter)."""
+    """The user's wake clip with the reply voice mixed in under it only (same span), reply `db` dB relative to the user
+    (gain from each one's voiced RMS; -6: quieter)."""
     ref = np.concatenate([np.concatenate([r, np.zeros(2400, np.float32)]) for r in replies])
     ref = np.tile(ref, 8 * SR // len(ref) + 2)
+    rms = lambda x: float(np.sqrt(np.mean(speaker.voiced(x) ** 2))) + 1e-9  # noqa: E731
     out = []
     for u in user:
-        r = ref[(o := int(rng.integers(0, len(ref) - 8 * SR))):][:3 * SR + len(u)]
-        g = np.sqrt(np.mean(u ** 2)) * 10 ** (db / 20) / (np.sqrt(np.mean(r ** 2)) + 1e-9)
-        r = r * g
-        r[3 * SR:] += u
-        out.append(r)
+        r = ref[int(rng.integers(0, len(ref) - 8 * SR)):][:len(u)]
+        out.append(u + r * (rms(u) * 10 ** (db / 20) / rms(r)))
+    return out
+
+
+def padded(user, db, rng):
+    """A follow-up's audio: 0.6 s pre-roll, the clip, 1.3 s trailing quiet; the room's noise floor `db` dB re the clip."""
+    out = []
+    for u in user:
+        n = float(np.sqrt(np.mean(speaker.voiced(u) ** 2))) * 10 ** (db / 20)
+        out.append(np.concatenate([rng.normal(0, n, 9600), u, rng.normal(0, n, 20800)]).astype(np.float32))
     return out
 
 
@@ -124,12 +134,17 @@ def main(models):
                 return np.array(out)
             u = {k: sco(v) for k, v in user.items()}
             o = {k: sco(v) for k, v in other.items() if v}
-            h, tl = int(speaker.HEAD_S * SR), int(speaker.TAIL_S * SR)
-            mixed = {}  # (reply source, dB) -> (head scores, tail scores); None = can't tell
+            h = int(speaker.HEAD_S * SR)
+            mixed = {}  # condition -> (untrimmed scores, voiced-only scores); None = can't tell
             for src, rs in replies.items():
                 for db in (-20, -12, -6, 0):
                     xs = overlap(user["upos"], rs, db, np.random.default_rng(7))
-                    mixed[src, db] = ([sc.score(x[:h]) for x in xs], [sc.score(x[-tl:]) for x in xs])
+                    mixed[f"barge-in, reply {src} {db:+d} dB under the clip"] = (
+                        [sc._cosine(x) for x in xs], [sc.score(x) for x in xs])
+            for db in (-50, -35):
+                xs = padded(user["upos"], db, np.random.default_rng(7))
+                mixed[f"follow-up padding, noise floor {db} dB"] = (
+                    [sc._cosine(x[:h]) for x in xs], [sc.check(x, tail=False)[1] for x in xs])
         pool = np.sort(np.concatenate(list(u.values())))
         t = pool[int(0.02 * len(pool))]  # at most 2% of pooled user scores fall below
         t = np.floor(t * 100) / 100  # round down: favour the user
@@ -139,11 +154,14 @@ def main(models):
         print(f"{m:10s} thr {t:.2f}  user rejects odd {rej['odd']:.1%} upos {rej['upos']:.1%}  "
               f"impostor accepts {(allo >= t).mean():.1%} ("
               + " ".join(f"{k} {a:.1%}" for k, a in acc.items()) + f")  median {np.median(ms):.1f} ms (first call {cold:.0f})")
-        for (src, db), (hs, ts) in mixed.items():
-            r = lambda v: v is not None and v < t  # noqa: E731
-            n = len(hs)
-            print(f"{'':10s} barge-in mix, reply {src} at {db:+d} dB: user rejected  full {sum(map(r, hs)) / n:.0%}  "
-                  f"tail {sum(map(r, ts)) / n:.0%}  either {sum(r(a) and r(b) for a, b in zip(hs, ts)) / n:.0%}")
+        tm = speaker.DEFAULT_THRESHOLD if m == speaker.DEFAULT_MODEL else t  # the shipped threshold for the shipped model
+        if tm != t:
+            print(f"{'':10s} at the shipped threshold {tm:.2f}: user rejects odd {float((u['odd'] < tm).mean()):.1%} "
+                  f"upos {float((u['upos'] < tm).mean()):.1%}  impostor accepts {(allo >= tm).mean():.1%}")
+        for cond, (raw, vo) in mixed.items():
+            r = lambda v: v is not None and v < tm  # noqa: E731
+            print(f"{'':10s} {cond}: user rejected  untrimmed {sum(map(r, raw)) / len(raw):.0%}  "
+                  f"voiced only {sum(map(r, vo)) / len(vo):.0%}")
 
 
 if __name__ == "__main__":

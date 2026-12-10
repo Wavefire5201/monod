@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory() as d:
         except ValueError:
             check(f"enrol {name} refused", not (Path(d) / "z/vp.npz").exists())
     nan = speaker.SpeakerCheck(path=tmp / "vp.npz")
-    nan.embed = lambda x: np.full(nan.ex.dim, np.nan, np.float32)
+    nan.embed = lambda x, trim=True: np.full(nan.ex.dim, np.nan, np.float32)
     try:
         nan.enroll(a[:2])
         check("enrol NaN refused", False)
@@ -99,35 +99,49 @@ with tempfile.TemporaryDirectory() as d:
         check("enrol NaN refused", True)
     check("NaN score can't tell", nan.score(a[5]) is None and nan.accepts(a[5]))
     check("atomic: no temp left", [p.name for p in tmp.iterdir()] == ["vp.npz"])
-    # check(): scored audio is capped (head 3.5 s, tail 2.5 s), each window once, either window passes
+    # check(): scored audio is capped (head 3.5 s, tail 1.5 s of voiced audio), each window once, either passes
     seen = []
     real_embed = sc.embed
-    sc.embed = lambda x: (seen.append(len(x)), real_embed(x))[1]
+    sc.embed = lambda x, trim=True: (seen.append(len(x)), real_embed(x, trim))[1]
     h, t = int(speaker.HEAD_S * 16000), int(speaker.TAIL_S * 16000)
-    long = np.tile(np.concatenate(a[:3]), 3)[:30 * 16000]
-    long = np.concatenate([long, long])[:30 * 16000]
-    ok, s = sc.check(long)
+    long = np.tile(np.concatenate(a[:3]), 4)[:30 * 16000]
+    sc.check(long)
     check("check: 30 s wake audio embeds at most head+tail, one embed per window",
-          len(seen) <= 2 and sum(seen) <= h + t and max(seen) <= h, seen)
+          len(seen) == 2 and sum(seen) <= h + t and max(seen) <= h, seen)
     seen.clear()
     sc.check(long, tail=False)
-    check("check: follow-up audio embeds only the head", seen == [h], seen)
+    check("check: follow-up audio embeds only the head", len(seen) == 1 and seen[0] <= h, seen)
     seen.clear()
-    sc.check(long[:2 * 16000])
-    check("check: short audio is one embed", seen == [2 * 16000], seen)
+    sc.check(a[0])
+    check("check: short audio is one embed", len(seen) == 1, seen)
     sc.embed = real_embed
+    # either window passing is enough; neither -> rejected with the better score
+    wins = iter([0.1, 0.6])
+    sc._cosine = lambda w, trim=False: next(wins)
+    check("check: head rejects, tail passes -> ok", sc.check(long)[0])
+    wins = iter([0.1, 0.2])
+    ok, best = sc.check(long)
+    check("check: neither passes -> rejected, best score", not ok and best == 0.2, (ok, best))
+    wins = iter([0.1, None])
+    ok, best = sc.check(long)
+    check("check: head rejects, tail can't be scored -> still rejected", not ok and best == 0.1, (ok, best))
+    wins = iter([None, None])
+    check("check: nothing scorable -> fail open", sc.check(long) == (True, None))
+    del sc._cosine
+    check("check: <0.4 s voiced can't tell -> ok", sc.check(short) == (True, None) and sc.check(a[0][:5000]) == (True, None))
+    # padding with silence or a noise floor must not change the decision (+1 s of silence took 0.70 to 0.19)
+    rng = np.random.default_rng(3)
+    clipx = a[5]
+    base = sc.score(clipx)
+    rms = float(np.sqrt(np.mean(clipx ** 2)))
+    for name, (pre, post) in {"1 s silence in front": (np.zeros(16000), np.zeros(0)),
+                            "preroll + trailing silence": (np.zeros(9600), np.zeros(20800)),
+                            "-35 dB noise floor": (rng.normal(0, rms * 10 ** (-35 / 20), 9600), rng.normal(0, rms * 10 ** (-35 / 20), 20800))}.items():
+        padded = np.concatenate([pre, clipx, post]).astype(np.float32)
+        s2, ok2 = sc.score(padded), sc.check(padded, tail=False)[0]
+        check(f"padding ({name}) doesn't change the score or decision",
+              abs(s2 - base) < 0.03 and ok2 == (base >= sc.threshold), f"{base} -> {s2}")
     thr = sc.threshold
-    mix = np.concatenate([b[0], b[1], a[5]])  # another voice first, the user's phrase last
-    mix = mix[-(h + 3 * 16000):] if len(mix) > h + 3 * 16000 else mix
-    head_s, tail_s = sc.score(mix[:h]), sc.score(mix[-t:])
-    sc.threshold = (head_s + tail_s) / 2
-    check("check: passes if either window passes", sc.check(mix)[0] == (max(head_s, tail_s) >= sc.threshold) and sc.check(mix)[0],
-          f"{head_s} {tail_s}")
-    sc.threshold = 2.0
-    ok, best = sc.check(mix)
-    check("check: rejects when neither passes, reports the better score", not ok and abs(best - max(head_s, tail_s)) < 1e-5)
-    sc.threshold = thr
-    check("check: no voiceprint audio shorter than 0.5 s can't tell -> ok", sc.check(short) == (True, None))
     sc.score(a[5])  # warm-up
     ts = []
     for _ in range(5):
