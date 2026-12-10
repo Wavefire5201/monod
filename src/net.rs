@@ -84,13 +84,13 @@ fn v6_public(ip: Ipv6Addr) -> bool {
     !local
 }
 
-/// Resolves `url`'s host through the policy and returns the one address to connect to.
+/// Resolves `url`'s host through the policy and returns every checked address, to pin to.
 /// An exempt host (`allow_private`, or its `host:port` in `allow_hosts`) may be private.
 ///
 /// # Errors
 /// `Refused(PRIVATE)` when any answer is non-public and not exempt; `Failed` when the name
 /// doesn't resolve; `BadArgs` without a host or port.
-pub async fn check_url(net: &NetPolicy, url: &Url) -> Result<SocketAddr, ToolError> {
+pub async fn check_url(net: &NetPolicy, url: &Url) -> Result<Vec<SocketAddr>, ToolError> {
     let bad = || ToolError::BadArgs("not a web address".into());
     let port = url.port_or_known_default().ok_or_else(bad)?;
     let ips = match url.host().ok_or_else(bad)? {
@@ -100,9 +100,9 @@ pub async fn check_url(net: &NetPolicy, url: &Url) -> Result<SocketAddr, ToolErr
             .await
             .map_err(|e| ToolError::Failed(format!("resolving {d}: {e}")))?,
     };
-    let first = *ips
-        .first()
-        .ok_or_else(|| ToolError::Failed("no address".into()))?;
+    if ips.is_empty() {
+        return Err(ToolError::Failed("no address".into()));
+    }
     let host_port = format!("{}:{port}", url.host_str().unwrap_or_default());
     let exempt = net.allow_private
         || net
@@ -112,7 +112,10 @@ pub async fn check_url(net: &NetPolicy, url: &Url) -> Result<SocketAddr, ToolErr
     if !exempt && !ips.iter().copied().all(is_public) {
         return Err(ToolError::Refused(PRIVATE.into()));
     }
-    Ok(SocketAddr::new(first, port))
+    Ok(ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
 }
 
 /// GETs `url`, following up to [`MAX_REDIRECTS`] checked redirects, and reads at most
@@ -250,8 +253,8 @@ async fn open(ctx: &ToolCtx, start: &Url) -> Result<(Url, reqwest::Response), To
                 ToolError::Failed("redirect to a non-web address".into())
             });
         }
-        let addr = check_url(&ctx.net, &url).await?;
-        let resp = pinned_client(&url, addr)?
+        let addrs = check_url(&ctx.net, &url).await?;
+        let resp = pinned_client(&url, &addrs)?
             .get(url.clone())
             .header(ACCEPT_ENCODING, "identity")
             .send()
@@ -284,9 +287,9 @@ async fn open(ctx: &ToolCtx, start: &Url) -> Result<(Url, reqwest::Response), To
     Err(ToolError::Failed("too many redirects".into()))
 }
 
-/// A one-hop client that connects only to `addr`: no proxy (ruling #19), no redirects, and no
-/// DNS of its own, so a second answer can't differ from the checked one.
-fn pinned_client(url: &Url, addr: SocketAddr) -> Result<reqwest::Client, ToolError> {
+/// A one-hop client that connects only to the checked `addrs`: no proxy (ruling #19), no
+/// redirects, and no DNS of its own, so a second answer can't differ from the checked ones.
+fn pinned_client(url: &Url, addrs: &[SocketAddr]) -> Result<reqwest::Client, ToolError> {
     crate::llm::install_crypto();
     let mut b = reqwest::Client::builder()
         .no_proxy()
@@ -295,7 +298,7 @@ fn pinned_client(url: &Url, addr: SocketAddr) -> Result<reqwest::Client, ToolErr
         .connect_timeout(Duration::from_secs(5))
         .user_agent(user_agent());
     if let Some(Host::Domain(d)) = url.host() {
-        b = b.resolve(d, addr);
+        b = b.resolve_to_addrs(d, addrs);
     }
     b.build().map_err(transport)
 }
@@ -586,6 +589,25 @@ mod tests {
         let got = get_capped(&c, &u, 1000, T).await.unwrap();
         assert_eq!(got.body, b"hello");
         assert_eq!(got.final_url.host_str(), Some("fake.test"));
+        assert_eq!(f.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pins_every_checked_answer() {
+        let (f, base) = serve().await;
+        let port = base.port().unwrap();
+        // Nothing listens on 127.0.0.2 at the fake's port; the second answer must be tried.
+        let dead = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut net = NetPolicy::fixed(&[("fake.test", dead), ("fake.test", lo)]);
+        net.allow_hosts = vec![format!("fake.test:{port}")];
+        let c = ctx(net);
+        let u = Url::parse(&format!("http://fake.test:{port}/")).unwrap();
+        assert_eq!(get_capped(&c, &u, 1000, T).await.unwrap().body, b"hello");
+        assert_eq!(
+            check_url(&c.net, &u).await.unwrap(),
+            [(dead, port).into(), (lo, port).into()]
+        );
         assert_eq!(f.seen.lock().unwrap().len(), 1);
     }
 
