@@ -177,7 +177,7 @@ pub enum Units {
 pub enum Clock {
     /// `3:15 PM`.
     H12,
-    /// `15:15`.
+    /// `15:15`, `9:05`.
     #[default]
     H24,
 }
@@ -188,7 +188,8 @@ impl Clock {
     pub fn time_format(self) -> &'static str {
         match self {
             Self::H12 => "%-I:%M %p",
-            Self::H24 => "%H:%M",
+            // No leading zero: "9:05", not "09:05".
+            Self::H24 => "%-H:%M",
         }
     }
 }

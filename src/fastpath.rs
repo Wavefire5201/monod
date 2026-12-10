@@ -380,12 +380,7 @@ fn is_time(core: Cur) -> bool {
 }
 
 fn spoken_time(now: &jiff::Zoned, style: Clock) -> String {
-    let fmt = match style {
-        Clock::H12 => "%-I:%M %p",
-        // No leading zero: "9:05", not "09:05".
-        Clock::H24 => "%-H:%M",
-    };
-    format!("It's {}.", now.strftime(fmt))
+    format!("It's {}.", now.strftime(style.time_format()))
 }
 
 /// Seconds in a spoken duration: "10 minutes", "an hour and a half", "2 hours 30 minutes".
