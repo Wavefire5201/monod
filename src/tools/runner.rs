@@ -1,7 +1,7 @@
 //! Command execution behind a trait: real processes and a scripted fake.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -136,6 +136,9 @@ pub struct FakeRunner {
     scripts: RefCell<HashMap<String, CmdOutput>>,
     /// `(program, argv element)` replies; win over `scripts` when the element is present.
     when: RefCell<Vec<(String, String, CmdOutput)>>,
+    /// `(program, argv element)` reply sequences, one per call; the last one repeats. Win
+    /// over `when` and `scripts`.
+    seq: RefCell<Vec<(String, String, VecDeque<CmdOutput>)>>,
     calls: RefCell<Vec<Vec<String>>>,
     extra_exists: RefCell<Vec<String>>,
     /// Logging mode: argv lines appended here, unscripted programs succeed and exist.
@@ -173,6 +176,15 @@ impl FakeRunner {
         self
     }
 
+    /// Replies to `program` calls whose argv contains `needle` with `outs` in order, the last
+    /// one repeating; also makes it exist.
+    pub fn script_seq(&self, program: &str, needle: &str, outs: Vec<CmdOutput>) -> &Self {
+        self.seq
+            .borrow_mut()
+            .push((program.into(), needle.into(), outs.into()));
+        self
+    }
+
     /// Makes `program` exist without scripting a reply.
     pub fn set_exists(&self, program: &str) -> &Self {
         self.extra_exists.borrow_mut().push(program.into());
@@ -202,6 +214,21 @@ impl CommandRunner for FakeRunner {
                     .open(path)
                     .and_then(|mut f| writeln!(f, "{line}"));
             }
+            let next = self
+                .seq
+                .borrow_mut()
+                .iter_mut()
+                .find(|(p, n, _)| p == prog && argv.contains(n))
+                .and_then(|(_, _, q)| {
+                    if q.len() > 1 {
+                        q.pop_front()
+                    } else {
+                        q.front().cloned()
+                    }
+                });
+            if let Some(o) = next {
+                return Ok(o);
+            }
             let special = self
                 .when
                 .borrow()
@@ -224,6 +251,7 @@ impl CommandRunner for FakeRunner {
         self.log.is_some()
             || self.scripts.borrow().contains_key(program)
             || self.when.borrow().iter().any(|(p, _, _)| p == program)
+            || self.seq.borrow().iter().any(|(p, _, _)| p == program)
             || self.extra_exists.borrow().iter().any(|p| p == program)
     }
 }
