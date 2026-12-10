@@ -211,6 +211,9 @@ fn run_ask(text: &str) -> Result<(), String> {
                 let _ = write!(out, "{question} [y/N] ");
                 let _ = out.flush();
                 let yes = read_yes(&mut std::io::stdin().lock());
+                if !std::io::stdin().is_terminal() {
+                    let _ = writeln!(out);
+                }
                 let answer = ClientMsg::Answer {
                     conv: conv.clone(),
                     confirm_id,
@@ -317,7 +320,12 @@ async fn run_checks() -> Vec<(String, Check)> {
     });
     let cfg = match loaded {
         Ok((cfg, path)) => {
-            out.push(("config".into(), Check::Ok(path.display().to_string())));
+            let shown = if path.exists() {
+                path.display().to_string()
+            } else {
+                format!("defaults; no {}", path.display())
+            };
+            out.push(("config".into(), Check::Ok(shown)));
             cfg
         }
         Err(e) => {
@@ -352,13 +360,15 @@ async fn run_checks() -> Vec<(String, Check)> {
         }
         Err(_) => out.push(("http".into(), Check::Fail("cannot build client".into()))),
     }
-    let files = cfg
-        .llm
-        .order
-        .iter()
-        .filter_map(|n| cfg.llm.providers.get(n)?.key_file.as_ref());
-    for f in files {
-        out.push(("key_file".into(), check_key_file(f)));
+    for name in &cfg.llm.order {
+        if let Some(f) = cfg
+            .llm
+            .providers
+            .get(name)
+            .and_then(|p| p.key_file.as_ref())
+        {
+            out.push((format!("key_file[{name}]"), check_key_file(f)));
+        }
     }
     for tool in ["playerctl", "wpctl", "systemd-run", "notify-send"] {
         out.push((tool.into(), tool_check(&[tool])));
@@ -434,7 +444,7 @@ fn check_key_file(path: &Path) -> Check {
             "mode {:04o}, want 0600",
             m.permissions().mode() & 0o777
         )),
-        Ok(_) => Check::Ok("0600".into()),
+        Ok(m) => Check::Ok(format!("{:04o}", m.permissions().mode() & 0o777)),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             Check::Fail(format!("{} not found; run doctor --setup", path.display()))
         }
@@ -461,28 +471,43 @@ fn tool_check(names: &[&str]) -> Check {
     Check::Missing(String::new())
 }
 
-/// First `sk-` item under the first `api-keys:` list. A line scan is enough for CPA's
+/// First `sk-` item of the `api-keys:` list under the top-level `access:` key. Other
+/// `api-keys:` lists (upstream providers) are skipped. A line scan is enough for CPA's
 /// config and avoids a YAML dependency.
 fn find_cpa_key(yaml: &str) -> Option<String> {
-    let mut lines = yaml.lines();
     let indent = |l: &str| l.len() - l.trim_start().len();
-    let head = lines.by_ref().find(|l| l.trim() == "api-keys:")?;
-    for l in lines {
+    let mut in_access = false;
+    let mut list_indent = None;
+    for l in yaml.lines() {
         let t = l.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        let item = t.strip_prefix('-')?;
-        if indent(l) < indent(head) {
-            return None;
+        if indent(l) == 0 {
+            in_access = t.split('#').next().unwrap_or("").trim() == "access:";
+            list_indent = None;
+            continue;
         }
-        let item = item.trim();
-        let value = match item.chars().next() {
-            Some(q @ ('"' | '\'')) => item[1..].split(q).next().unwrap_or(""),
-            _ => item.split(" #").next().unwrap_or("").trim(),
-        };
-        if value.starts_with("sk-") {
-            return Some(value.to_owned());
+        if !in_access {
+            continue;
+        }
+        if let Some(i) = list_indent {
+            let Some(item) = t.strip_prefix('-') else {
+                if indent(l) <= i {
+                    list_indent = None;
+                }
+                continue;
+            };
+            let item = item.trim();
+            let value = match item.chars().next() {
+                Some(q @ ('"' | '\'')) => item[1..].split(q).next().unwrap_or(""),
+                _ => item.split('#').next().unwrap_or("").trim(),
+            };
+            if value.starts_with("sk-") {
+                return Some(value.to_owned());
+            }
+        } else if t.split('#').next().unwrap_or("").trim() == "api-keys:" {
+            list_indent = Some(indent(l));
         }
     }
     None
@@ -505,9 +530,12 @@ fn setup_key(force: bool) -> Result<String, String> {
     let yaml = std::fs::read_to_string(&src)
         .map_err(|e| format!("reading {}: {}", src.display(), e.kind()))?;
     let key = find_cpa_key(&yaml)
-        .ok_or_else(|| format!("no sk- key under api-keys in {}", src.display()))?;
+        .ok_or_else(|| format!("no sk- key under access.api-keys in {}", src.display()))?;
     match std::fs::read_to_string(&dest) {
         Ok(old) if old.trim() == key => {
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_symlink()) {
+                return Err("key file is a symlink".into());
+            }
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("chmod {}: {}", dest.display(), e.kind()))?;
             return Ok(format!("the CPA key is already in {}", dest.display()));
@@ -544,4 +572,40 @@ fn write_private(dest: &Path, secret: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_cpa_key;
+
+    const DECOY: &str =
+        "openai-compatibility:\n  - name: up\n    api-keys:\n      - \"sk-upstream-secret\"\n";
+
+    #[test]
+    fn skips_decoy_sections_before_access() {
+        let y = format!("{DECOY}access:\n  api-keys:\n    - \"sk-mine\"\n");
+        assert_eq!(find_cpa_key(&y).as_deref(), Some("sk-mine"));
+    }
+
+    #[test]
+    fn ignores_decoys_after_access_and_nested_ones() {
+        let y = format!("access:\n  other: 1\n{DECOY}");
+        assert_eq!(find_cpa_key(&y), None);
+        let y = "access:\n  api-keys:\n    - \"sk-a\"\nnext:\n  api-keys:\n    - sk-b\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-a"));
+    }
+
+    #[test]
+    fn comments_quotes_and_non_sk_items() {
+        let y = "# top\naccess: # c\n  # note\n  api-keys: # c\n    # - \"sk-commented\"\n    - \"not-a-key\"\n    - 'sk-single' # why\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-single"));
+        let y = "access:\n  api-keys:\n    - sk-bare # trailing\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-bare"));
+    }
+
+    #[test]
+    fn missing_is_none() {
+        assert_eq!(find_cpa_key("port: 1\n"), None);
+        assert_eq!(find_cpa_key("access:\n  api-keys:\n    - \"nope\"\n"), None);
+    }
 }

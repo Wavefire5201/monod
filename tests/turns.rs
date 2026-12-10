@@ -800,7 +800,7 @@ async fn doctor_reports_each_check() {
         "socket: ok",
         "local: ok (1 idle of 1 slots)",
         "cpa: ok (2 models)",
-        "key_file: ok",
+        "key_file[cpa]: ok (0600)",
     ] {
         assert!(so.lines().any(|l| l.starts_with(want)), "{want} in:\n{so}");
     }
@@ -832,7 +832,10 @@ async fn doctor_flags_a_rejected_key_and_loose_mode() {
     let so = text(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{so}");
     assert!(so.contains("cpa: fail (key rejected)"), "{so}");
-    assert!(so.contains("key_file: fail (mode 0644, want 0600)"), "{so}");
+    assert!(
+        so.contains("key_file[cpa]: fail (mode 0644, want 0600)"),
+        "{so}"
+    );
     assert!(!so.contains("sk-wrong-key-value"));
 }
 

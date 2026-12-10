@@ -472,3 +472,53 @@ fn doctor_setup_without_a_key_fails_cleanly() {
     assert_eq!(out.status.code(), Some(1));
     assert!(!key_path(dir.path()).exists());
 }
+
+#[test]
+fn ask_reports_a_daemon_that_goes_away() {
+    let dir = prepare();
+    let sock_dir = dir.path().join("run/mono");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(sock_dir.join("mono.sock")).unwrap();
+    let t = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        // Read hello and the ask, then hang up without a done.
+        let mut r = BufReader::new(s);
+        r.read_line(&mut line).unwrap();
+        r.read_line(&mut line).unwrap();
+    });
+    let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), dir.path())
+        .args(["ask", "hello"])
+        .output()
+        .unwrap();
+    t.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("monod went away"));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn ask_without_a_daemon_says_so() {
+    let dir = prepare();
+    let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), dir.path())
+        .args(["ask", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("monod isn't running"));
+}
+
+#[test]
+fn doctor_setup_refuses_a_symlinked_key_file() {
+    let dir = prepare();
+    let p = key_path(dir.path());
+    let target = dir.path().join("elsewhere.key");
+    std::fs::write(&target, format!("{FAKE_KEY}\n")).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&target, &p).unwrap();
+    let out = setup_run(dir.path(), &cpa_yaml(FAKE_KEY), &["doctor", "--setup"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+}
