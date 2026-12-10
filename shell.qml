@@ -11,7 +11,7 @@ import Quickshell.Hyprland
 // Env: HERMES_BRAIN (auto: Hermes on davinci when ~/.config/hermes-wake/hermes.env exists, else opencode),
 //      HERMES_FAST_LANE=0 (send desktop requests to Hermes too), HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable),
 //      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always),
-//      HERMES_LLM (go: OpenCode Go, default; cpa: local CLIProxyAPI) for the fast lane and opencode brain,
+//      HERMES_LLM (local: the Qwen4 server, Go while busy, default; go: OpenCode Go; cpa: CLIProxyAPI) for the fast lane and opencode brain,
 //      HERMES_VOICE (Phonon voice that speaks replies, default Hadley; off for text only)
 ShellRoot {
     id: shell
@@ -152,7 +152,7 @@ ShellRoot {
             const mirror = Quickshell.env("HERMES_MIRROR") ?? "http://127.0.0.1:8790/api/hermes";
             if (model)
                 c.push("--chat-model", model);
-            const llm = Quickshell.env("HERMES_LLM");         // go (default) | cpa: the local CLIProxyAPI
+            const llm = Quickshell.env("HERMES_LLM");         // local (default) | go | cpa
             if (llm)
                 c.push("--llm", llm);
             const voice = Quickshell.env("HERMES_VOICE");     // a Phonon voice, or off
