@@ -43,6 +43,8 @@ pub struct App {
     pub generic: Option<String>,
     /// Search keywords.
     pub keywords: Vec<String>,
+    /// Desktop categories (`WebBrowser`, `Audio`).
+    pub categories: Vec<String>,
 }
 
 /// Installed apps plus launch counts.
@@ -135,6 +137,7 @@ impl AppIndex {
                     name: e.name,
                     generic: e.generic,
                     keywords: e.keywords,
+                    categories: e.categories,
                 });
             }
         }
@@ -240,13 +243,55 @@ impl AppIndex {
     /// Up to `n` apps, most used first, then by name.
     #[must_use]
     pub fn top(&self, n: usize) -> Vec<&App> {
-        let mut v: Vec<&App> = self.apps.iter().collect();
+        let mut v = self.search("");
+        v.truncate(n);
+        v
+    }
+
+    /// Apps matching every word of `query` (case-insensitive, in the name, generic name,
+    /// keywords or categories; a plural also matches its singular), most used first, then by
+    /// name. Filler words ("apps", "the") are ignored; an empty query matches everything.
+    #[must_use]
+    pub fn search(&self, query: &str) -> Vec<&App> {
+        const FILLER: &[&str] = &[
+            "a",
+            "an",
+            "the",
+            "any",
+            "my",
+            "app",
+            "apps",
+            "application",
+            "applications",
+            "program",
+            "programs",
+            "installed",
+        ];
+        let words: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| !w.is_empty() && !FILLER.contains(&w.as_str()))
+            .collect();
+        let matches = |app: &App| {
+            let hay: Vec<String> = [Some(app.name.as_str()), app.generic.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(app.keywords.iter().map(String::as_str))
+                .chain(app.categories.iter().map(String::as_str))
+                .map(str::to_lowercase)
+                .collect();
+            words.iter().all(|w| {
+                let one = w.strip_suffix('s').filter(|s| s.len() >= 3);
+                hay.iter()
+                    .any(|h| h.contains(w.as_str()) || one.is_some_and(|o| h.contains(o)))
+            })
+        };
+        let mut v: Vec<&App> = self.apps.iter().filter(|a| matches(a)).collect();
         v.sort_by(|a, b| {
             self.count(b)
                 .cmp(&self.count(a))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        v.truncate(n);
         v
     }
 }
@@ -342,7 +387,7 @@ pub struct Apps {
 enum Action {
     // Open the app called `name`.
     Launch,
-    // Names of the apps the user opens most.
+    // Names of the apps the user opens most, or those matching `query`.
     List,
 }
 
@@ -354,19 +399,26 @@ struct Args {
     action: Action,
     /// For action=launch: the app's name as the user said it. Ignored for list.
     name: Option<String>,
+    /// For action=list: a kind or name to look for ("browser", "music").
+    query: Option<String>,
 }
 
 /// Validated call.
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
     Launch(String),
-    List,
+    List(Option<String>),
 }
 
 impl Args {
     fn validate(self) -> Result<Call, ToolError> {
         match self.action {
-            Action::List => Ok(Call::List),
+            Action::List => Ok(Call::List(
+                self.query
+                    .as_deref()
+                    .map(clean)
+                    .filter(|q| !q.trim().is_empty()),
+            )),
             Action::Launch => {
                 let name = self.name.as_deref().map(clean).unwrap_or_default();
                 if name.is_empty() {
@@ -422,16 +474,19 @@ impl Apps {
     async fn execute(&self, call: Call, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
         let index = self.index().await?;
         match call {
-            Call::List => {
-                let names: Vec<&str> = index
-                    .top(LIST_MAX)
-                    .into_iter()
+            Call::List(query) => {
+                let found = index.search(query.as_deref().unwrap_or(""));
+                let names: Vec<&str> = found
+                    .iter()
+                    .take(LIST_MAX)
                     .map(|a| a.name.as_str())
                     .collect();
-                let text = if names.is_empty() {
-                    "No apps found.".into()
-                } else {
-                    names.join(", ")
+                let more = found.len().saturating_sub(LIST_MAX);
+                let text = match (names.is_empty(), &query) {
+                    (true, None) => "No apps found.".into(),
+                    (true, Some(q)) => format!("No installed app matches {}.", clean(q)),
+                    _ if more > 0 => format!("{}, and {more} more.", names.join(", ")),
+                    _ => names.join(", "),
                 };
                 Ok(ToolOutput {
                     text,
@@ -489,7 +544,7 @@ impl Tool for Apps {
     }
 
     fn description(&self) -> &'static str {
-        "Open an installed desktop app by name, or list the apps the user opens most."
+        "Open an installed desktop app by name, list the apps the user opens most, or find installed apps by kind (browser, music)."
     }
 
     fn schema(&self) -> Value {
@@ -853,6 +908,53 @@ mod tests {
             .unwrap();
         assert_eq!(o.text, "Firefox, kitty, Nested Tool, Signal, Spotify");
         assert!(o.template.is_none());
+    }
+
+    async fn query(q: &str) -> String {
+        let f = Rc::new(FakeRunner::new());
+        tool()
+            .call(json!({"action":"list","query":q}), &ctx(&f))
+            .await
+            .unwrap()
+            .text
+    }
+
+    #[tokio::test]
+    async fn list_query_matches_names_keywords_and_categories() {
+        // Keyword, plural, category only, generic name, name.
+        assert_eq!(query("browser").await, "Firefox");
+        assert_eq!(query("web browsers").await, "Firefox");
+        assert_eq!(query("AUDIO").await, "Spotify");
+        assert_eq!(query("music").await, "Spotify");
+        assert_eq!(query("terminal apps").await, "kitty");
+        assert_eq!(query("signal").await, "Signal");
+        assert_eq!(
+            query("spreadsheet").await,
+            "No installed app matches spreadsheet."
+        );
+    }
+
+    #[tokio::test]
+    async fn list_says_when_it_is_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..45 {
+            std::fs::write(
+                dir.path().join(format!("a{i:02}.desktop")),
+                format!("[Desktop Entry]\nType=Application\nName=App {i:02}\nCategories=Game;\n"),
+            )
+            .unwrap();
+        }
+        let t = Apps::new(vec![dir.path().to_path_buf()], None);
+        let f = Rc::new(FakeRunner::new());
+        let text = list(&t, &f).await;
+        assert!(text.starts_with("App 00, App 01, "), "{text}");
+        assert!(text.ends_with("App 29, and 15 more."), "{text}");
+        let c = ctx(&f);
+        let o = t
+            .call(json!({"action":"list","query":"games"}), &c)
+            .await
+            .unwrap();
+        assert!(o.text.ends_with("and 15 more."), "{}", o.text);
     }
 
     async fn list(t: &Apps, f: &Rc<FakeRunner>) -> String {

@@ -3,3 +3,4 @@ Type=Application
 Name=Spotify
 GenericName=Music Player
 Exec=spotify %U
+Categories=Audio;Music;Player;AudioVideo;

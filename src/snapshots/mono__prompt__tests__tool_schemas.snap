@@ -68,7 +68,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Open an installed desktop app by name, or list the apps the user opens most.",
+      "description": "Open an installed desktop app by name, list the apps the user opens most, or find installed apps by kind (browser, music).",
       "name": "apps",
       "parameters": {
         "additionalProperties": false,
@@ -84,6 +84,10 @@ expression: pretty
           },
           "name": {
             "description": "For action=launch: the app's name as the user said it. Ignored for list.",
+            "type": "string"
+          },
+          "query": {
+            "description": "For action=list: a kind or name to look for (\"browser\", \"music\").",
             "type": "string"
           }
         },

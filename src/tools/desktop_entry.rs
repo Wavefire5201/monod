@@ -9,6 +9,8 @@ pub struct Entry {
     pub generic: Option<String>,
     /// `Keywords`, split on `;`.
     pub keywords: Vec<String>,
+    /// `Categories`, split on `;` (`WebBrowser`, `Audio`).
+    pub categories: Vec<String>,
     /// `NoDisplay=true`.
     pub no_display: bool,
     /// `Hidden=true`.
@@ -43,20 +45,22 @@ pub fn parse(text: &str) -> Option<Entry> {
             "Type" => is_app = val == "Application",
             "Name" => e.name = val.into(),
             "GenericName" => e.generic = Some(val.into()).filter(|v: &String| !v.is_empty()),
-            "Keywords" => {
-                e.keywords = val
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                    .map(Into::into)
-                    .collect();
-            }
+            "Keywords" => e.keywords = split_list(val),
+            "Categories" => e.categories = split_list(val),
             "NoDisplay" => e.no_display = val == "true",
             "Hidden" => e.hidden = val == "true",
             _ => {}
         }
     }
     (is_app && !e.name.is_empty()).then_some(e)
+}
+
+fn split_list(val: &str) -> Vec<String> {
+    val.split(';')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(Into::into)
+        .collect()
 }
 
 #[cfg(test)]
@@ -67,12 +71,13 @@ mod tests {
     fn parses_fields_and_ignores_localized() {
         let e = parse(
             "# c\n[Desktop Entry]\nType=Application\nName=Foo\nName[de]=Fu\nGenericName=Bar\n\
-             Keywords=a;b c;;\nNoDisplay=true\n\n[Desktop Action x]\nName=Other\nHidden=true\n",
+             Keywords=a;b c;;\nCategories=Network;WebBrowser;\nNoDisplay=true\n\n[Desktop Action x]\nName=Other\nHidden=true\n",
         )
         .unwrap();
         assert_eq!(e.name, "Foo");
         assert_eq!(e.generic.as_deref(), Some("Bar"));
         assert_eq!(e.keywords, ["a", "b c"]);
+        assert_eq!(e.categories, ["Network", "WebBrowser"]);
         assert!(e.no_display && !e.hidden);
     }
 

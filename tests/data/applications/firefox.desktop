@@ -4,3 +4,4 @@ Name=Firefox
 Name[de]=Feuerfuchs
 Keywords=browser;web;internet;
 Exec=firefox %u
+Categories=Network;WebBrowser;
