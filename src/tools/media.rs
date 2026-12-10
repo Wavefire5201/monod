@@ -607,6 +607,7 @@ mod tests {
             assert!(!text.contains(bad), "{bad} in {text}");
         }
         assert_eq!(s["type"], "object");
+        assert!(s.get("title").is_none());
         assert_eq!(s["required"], json!(["action"]));
         assert_eq!(s["additionalProperties"], json!(false));
         assert_eq!(

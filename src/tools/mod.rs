@@ -109,7 +109,15 @@ fn tidy(v: &mut Value) {
                     _ => {}
                 }
             }
-            m.values_mut().for_each(tidy);
+            for (k, child) in m.iter_mut() {
+                match child {
+                    // Keys here are property names, not schema keywords: tidy only the values.
+                    Value::Object(props) if k == "properties" => {
+                        props.values_mut().for_each(tidy);
+                    }
+                    _ => tidy(child),
+                }
+            }
         }
         Value::Array(a) => a.iter_mut().for_each(tidy),
         _ => {}
@@ -337,6 +345,38 @@ mod tests {
                 .unwrap();
             assert_ne!(t, Tier::Never, "{tool}.{action}");
         }
+    }
+
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct TitleArgs {
+        /// Heading text.
+        title: Option<String>,
+        mode: Mode,
+    }
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    enum Mode {
+        Fast,
+        Slow,
+    }
+
+    #[test]
+    fn schema_keeps_property_named_title() {
+        let s = args_schema::<TitleArgs>();
+        let p = &s["properties"];
+        assert_eq!(p["title"]["description"], "Heading text.");
+        assert_eq!(p["title"]["type"], "string");
+        assert_eq!(p["mode"]["enum"], json!(["fast", "slow"]));
+        assert_eq!(s["required"], json!(["mode"]));
+        assert!(s.get("title").is_none() && s.get("$schema").is_none());
+        let t = s.to_string();
+        assert!(
+            !t.contains("$ref") && !t.contains("$defs") && !t.contains("null"),
+            "{t}"
+        );
     }
 
     #[test]
