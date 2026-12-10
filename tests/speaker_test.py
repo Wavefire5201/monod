@@ -211,6 +211,28 @@ for ok in (False, True):
     eng.finish(text="call mom")
     check(f"{tag}: the wake turn's request isn't checked again", eng.chat.asked == ["call mom"] and eng.voice_id.calls == 0)
 
+# a rejected follow-up spends the time it took from the window, never adds to it, and clears the partial
+eng, ev = make("--speaker", "any", ok=False)
+eng.mode, eng.followup_left, eng.elapsed = "listening", 0.3, 1.5
+eng.tx.through_wake, eng.heard_speech, eng.utt = False, True, [clip]
+eng.last_partial = "some other voice"
+engine.emit("partial", text="some other voice")
+eng.finish(text="what time is it")
+kinds = [k for k, _ in ev]
+check("window spent: rejected follow-up with 0.3 s left ends the conversation",
+      eng.mode == "idle" and not eng.chat.asked and "end" in kinds, f"{eng.mode} {kinds}")
+parts = [d["text"] for k, d in ev if k == "partial"]
+check("rejected follow-up's partial is cleared, no final", parts == ["some other voice", ""] and "final" not in kinds, parts)
+eng, ev = make("--speaker", "any", ok=False)
+eng.followup_left, left = 5.0, []
+for _ in range(5):
+    eng.mode, eng.elapsed = "listening", 0.8
+    eng.tx.through_wake, eng.heard_speech, eng.utt = False, True, [clip]
+    eng.finish(text="chatter")
+    left.append(eng.followup_left)
+check("5 rejected utterances only shrink the window", eng.mode == "followup" and all(a > b for a, b in zip([5.0] + left, left)),
+      left)
+
 # typed ask and trigger skip the check
 eng, ev = make("--speaker", "any", ok=False)
 eng.command("trigger")

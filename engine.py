@@ -356,11 +356,18 @@ class Engine:
         self.set_mode("idle")
 
     def finish(self, cancelled=False, text=None):
-        self.set_mode("finishing")
         audio = np.concatenate(self.utt) if self.utt else np.zeros(0, np.float32)
         if not cancelled and self.heard_speech and not self.tx.through_wake and not self.voice_ok(audio, "followup"):
-            self.start_followup(0, window=max(self.followup_left, 1.0))  # someone else: keep the window that was left
+            # Someone else: clear their words from the screen and mirror, and spend the time they took from the
+            # window, so chatter can't keep the mic open for ever.
+            emit("partial", text="")
+            self.followup_left -= self.elapsed
+            if self.followup_left <= 0:
+                self.end_conversation()
+            else:
+                self.start_followup(0, window=self.followup_left)
             return
+        self.set_mode("finishing")
         if text is None:
             text = "" if cancelled or not self.heard_speech else self.tx.final(audio)
         emit("final", text=text, cancelled=cancelled or not text)
