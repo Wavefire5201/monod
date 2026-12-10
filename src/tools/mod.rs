@@ -1,5 +1,7 @@
 //! Tool framework: the `Tool` trait, registry, context and risk tiers.
 
+mod apps;
+mod desktop_entry;
 mod media;
 mod runner;
 
@@ -59,6 +61,9 @@ pub enum ToolError {
     /// A needed program or service is missing; payload names it.
     #[error("That isn't available right now.")]
     Unavailable(String),
+    /// Nothing matched; the payload says what was sought ("an app called X").
+    #[error("I couldn't find {0}.")]
+    NotFound(String),
 }
 
 /// Future returned by [`Tool::call`]; not `Send`, the runtime is single-threaded.
@@ -228,7 +233,10 @@ impl Registry {
     /// The v1 tool set; each tool task adds its tool here.
     #[must_use]
     pub fn default_v1() -> Self {
-        Self::new(vec![Box::new(media::Media)])
+        Self::new(vec![
+            Box::new(media::Media),
+            Box::new(apps::Apps::from_env()),
+        ])
     }
 
     /// Appends a tool.
@@ -427,6 +435,7 @@ mod tests {
             ToolError::Timeout,
             ToolError::NoPlayer,
             ToolError::Unavailable("wpctl".into()),
+            ToolError::NotFound("an app called Foo".into()),
         ] {
             let s = e.to_string();
             assert!(s.ends_with('.') && !s.contains("secret") && !s.contains("KEY"));

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=kitty
+GenericName=Terminal
+Keywords=terminal;shell;
+Exec=kitty
