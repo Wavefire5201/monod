@@ -1,12 +1,15 @@
 //! `monoctl` entry point.
 
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use mono::config::Paths;
-use mono::protocol::{ClientMsg, ServerMsg, StatusInfo, decode_server, encode_client};
+use mono::config::{Config, Paths, Provider};
+use mono::protocol::{ClientMsg, ServerMsg, Source, StatusInfo, decode_server, encode_client};
+use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -18,8 +21,12 @@ fn main() -> ExitCode {
         }
         Some("status") => status(),
         Some("announce") => announce(std::env::args().skip(2).collect()),
+        Some("ask") => ask(&std::env::args().skip(2).collect::<Vec<_>>().join(" ")),
+        Some("doctor") => doctor(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
-            eprintln!("usage: monoctl status | announce [--notify TITLE] TEXT | --version");
+            eprintln!(
+                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | --version"
+            );
             ExitCode::from(2)
         }
     }
@@ -126,4 +133,415 @@ fn print_status(s: &StatusInfo) {
     for (name, n) in &s.served {
         println!("served.{name}: {n}");
     }
+}
+
+/// `ask TEXT...`: one typed turn. Streams the reply (rewriting the line on a terminal),
+/// prints tool labels, and asks `y/N` on stdin for confirmations.
+fn ask(text: &str) -> ExitCode {
+    if text.trim().is_empty() {
+        eprintln!("usage: monoctl ask TEXT");
+        return ExitCode::from(2);
+    }
+    match run_ask(text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("monoctl: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn send(stream: &mut UnixStream, msg: &ClientMsg) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("talking to monod: {e}");
+    writeln!(stream, "{}", encode_client(msg)).map_err(io)?;
+    stream.flush().map_err(io)
+}
+
+fn run_ask(text: &str) -> Result<(), String> {
+    let mut stream = connect()?;
+    // monod enforces the turn timeout; only the writes keep theirs.
+    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+    let reader = stream.try_clone().map_err(|e| e.to_string())?;
+    let conv = format!(
+        "typed-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    );
+    let hello = ClientMsg::Hello {
+        client: "monoctl".into(),
+    };
+    send(&mut stream, &hello)?;
+    let ask = ClientMsg::Ask {
+        conv: conv.clone(),
+        text: text.into(),
+        source: Source::Typed,
+    };
+    send(&mut stream, &ask)?;
+    let tty = std::io::stdout().is_terminal();
+    let mut out = std::io::stdout();
+    let mut open_line = false;
+    let mut lines = BufReader::new(reader);
+    loop {
+        let mut line = String::new();
+        let n = lines.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("monod went away".into());
+        }
+        let msg = decode_server(line.trim_end()).map_err(|e| e.to_string())?;
+        // Finish a rewritten line before printing anything that isn't the reply.
+        if open_line && !matches!(msg, ServerMsg::Delta { .. } | ServerMsg::Done { .. }) {
+            let _ = writeln!(out);
+            open_line = false;
+        }
+        match msg {
+            ServerMsg::Delta { text, .. } if tty => {
+                let _ = write!(out, "\r{text}\x1b[K");
+                let _ = out.flush();
+                open_line = true;
+            }
+            ServerMsg::Tool { label, .. } => {
+                let _ = writeln!(out, "[tool] {label}");
+            }
+            ServerMsg::Confirm {
+                confirm_id,
+                question,
+                ..
+            } => {
+                let _ = write!(out, "{question} [y/N] ");
+                let _ = out.flush();
+                let yes = read_yes(&mut std::io::stdin().lock());
+                let answer = ClientMsg::Answer {
+                    conv: conv.clone(),
+                    confirm_id,
+                    yes,
+                };
+                send(&mut stream, &answer)?;
+            }
+            ServerMsg::Done { text, .. } => {
+                let _ = if tty {
+                    writeln!(out, "\r{text}\x1b[K")
+                } else {
+                    writeln!(out, "{text}")
+                };
+                let _ = out.flush();
+                return send(&mut stream, &ClientMsg::End { conv });
+            }
+            ServerMsg::Error { message, .. } => return Err(message),
+            _ => {}
+        }
+    }
+}
+
+/// One line from `input`; only `y`/`yes` (any case) is yes, EOF and errors are no.
+fn read_yes(input: &mut impl BufRead) -> bool {
+    let mut line = String::new();
+    input.read_line(&mut line).is_ok_and(|n| n > 0)
+        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// `doctor [--setup [--force]]`: check the install, or copy the CPA key into place.
+fn doctor(args: &[String]) -> ExitCode {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let known = args.iter().all(|a| a == "--setup" || a == "--force");
+    if !known || (has("--force") && !has("--setup")) {
+        eprintln!("usage: monoctl doctor [--setup [--force]]");
+        return ExitCode::from(2);
+    }
+    if has("--setup") {
+        return match setup_key(has("--force")) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("monoctl: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("monoctl: cannot start the async runtime");
+        return ExitCode::FAILURE;
+    };
+    let checks = rt.block_on(run_checks());
+    let mut failed = false;
+    for (name, status) in checks {
+        failed |= matches!(status, Check::Fail(_));
+        println!("{name}: {status}");
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// One doctor line's verdict; the text never contains a key.
+enum Check {
+    Ok(String),
+    /// Optional and absent; does not fail the run.
+    Missing(String),
+    Fail(String),
+}
+
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (word, why) = match self {
+            Self::Ok(s) => ("ok", s),
+            Self::Missing(s) => ("missing", s),
+            Self::Fail(s) => ("fail", s),
+        };
+        if why.is_empty() {
+            f.write_str(word)
+        } else {
+            write!(f, "{word} ({why})")
+        }
+    }
+}
+
+fn config_path() -> Result<PathBuf, String> {
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    Ok(paths.config.join("config.toml"))
+}
+
+async fn run_checks() -> Vec<(String, Check)> {
+    let mut out: Vec<(String, Check)> = Vec::new();
+    let loaded = config_path().and_then(|p| {
+        Config::load(Some(&p))
+            .map(|c| (c, p))
+            .map_err(|e| e.to_string())
+    });
+    let cfg = match loaded {
+        Ok((cfg, path)) => {
+            out.push(("config".into(), Check::Ok(path.display().to_string())));
+            cfg
+        }
+        Err(e) => {
+            out.push(("config".into(), Check::Fail(e)));
+            Config::default()
+        }
+    };
+    let socket = match fetch_status() {
+        Ok(_) => Check::Ok(String::new()),
+        Err(e) => Check::Fail(e),
+    };
+    out.push(("socket".into(), socket));
+    // Plain-http endpoints only, but reqwest wants a provider; same one as monod.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .build()
+    {
+        Ok(http) => {
+            for name in &cfg.llm.order {
+                let Some(p) = cfg.llm.providers.get(name) else {
+                    continue;
+                };
+                let check = if p.slots {
+                    check_slots(&http, p).await
+                } else {
+                    check_models(&http, p).await
+                };
+                out.push((name.clone(), check));
+            }
+        }
+        Err(_) => out.push(("http".into(), Check::Fail("cannot build client".into()))),
+    }
+    let files = cfg
+        .llm
+        .order
+        .iter()
+        .filter_map(|n| cfg.llm.providers.get(n)?.key_file.as_ref());
+    for f in files {
+        out.push(("key_file".into(), check_key_file(f)));
+    }
+    for tool in ["playerctl", "wpctl", "systemd-run", "notify-send"] {
+        out.push((tool.into(), tool_check(&[tool])));
+    }
+    out.push(("launcher".into(), tool_check(&["uwsm", "gtk-launch"])));
+    out
+}
+
+/// `http://host/v1` to `http://host/slots`.
+fn slots_url(p: &Provider) -> url::Url {
+    let mut url = p.url.clone();
+    let path = url.path().trim_end_matches('/').to_owned();
+    let base = path.strip_suffix("/v1").unwrap_or(&path);
+    url.set_path(&format!("{base}/slots"));
+    url.set_query(None);
+    url
+}
+
+async fn check_slots(http: &reqwest::Client, p: &Provider) -> Check {
+    let get = http
+        .get(slots_url(p))
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    // The router falls back to CPA, so a down local server is not a failure.
+    let Ok(resp) = get else {
+        return Check::Missing("unreachable".into());
+    };
+    if !resp.status().is_success() {
+        return Check::Fail(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let Ok(Value::Array(slots)) = resp.json::<Value>().await else {
+        return Check::Fail("unexpected /slots reply".into());
+    };
+    let idle = slots
+        .iter()
+        .filter(|s| s.get("is_processing").and_then(Value::as_bool) == Some(false))
+        .count();
+    Check::Ok(format!("{idle} idle of {} slots", slots.len()))
+}
+
+async fn check_models(http: &reqwest::Client, p: &Provider) -> Check {
+    let Ok(key) = p.key() else {
+        return Check::Fail("key unavailable; run doctor --setup".into());
+    };
+    let mut url = p.url.clone();
+    let path = format!("{}/models", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    let mut req = http.get(url).timeout(Duration::from_secs(2));
+    if let Some(k) = &key {
+        req = req.bearer_auth(k.expose());
+    }
+    // reqwest errors can carry the URL, never the header, but say only what we know.
+    let Ok(resp) = req.send().await else {
+        return Check::Fail("unreachable".into());
+    };
+    match resp.status().as_u16() {
+        401 | 403 => Check::Fail("key rejected".into()),
+        c if !(200..300).contains(&c) => Check::Fail(format!("HTTP {c}")),
+        _ => match resp.json::<Value>().await {
+            Ok(v) => {
+                let n = v.get("data").and_then(Value::as_array).map_or(0, Vec::len);
+                Check::Ok(format!("{n} models"))
+            }
+            Err(_) => Check::Fail("unexpected /models reply".into()),
+        },
+    }
+}
+
+fn check_key_file(path: &Path) -> Check {
+    match std::fs::metadata(path) {
+        Ok(m) if m.permissions().mode() & 0o077 != 0 => Check::Fail(format!(
+            "mode {:04o}, want 0600",
+            m.permissions().mode() & 0o777
+        )),
+        Ok(_) => Check::Ok("0600".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Check::Fail(format!("{} not found; run doctor --setup", path.display()))
+        }
+        Err(e) => Check::Fail(e.kind().to_string()),
+    }
+}
+
+/// Looks `names` up on `$PATH` without running anything; the first hit is ok.
+fn tool_check(names: &[&str]) -> Check {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for name in names {
+        let found = std::env::split_paths(&path).any(|d| {
+            std::fs::metadata(d.join(name))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        });
+        if found {
+            return Check::Ok(if names.len() > 1 {
+                (*name).into()
+            } else {
+                String::new()
+            });
+        }
+    }
+    Check::Missing(String::new())
+}
+
+/// First `sk-` item under the first `api-keys:` list. A line scan is enough for CPA's
+/// config and avoids a YAML dependency.
+fn find_cpa_key(yaml: &str) -> Option<String> {
+    let mut lines = yaml.lines();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let head = lines.by_ref().find(|l| l.trim() == "api-keys:")?;
+    for l in lines {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let item = t.strip_prefix('-')?;
+        if indent(l) < indent(head) {
+            return None;
+        }
+        let item = item.trim();
+        let value = match item.chars().next() {
+            Some(q @ ('"' | '\'')) => item[1..].split(q).next().unwrap_or(""),
+            _ => item.split(" #").next().unwrap_or("").trim(),
+        };
+        if value.starts_with("sk-") {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Copies the CPA key into the configured key file (0600, atomically).
+fn setup_key(force: bool) -> Result<String, String> {
+    let src = match std::env::var_os("MONO_CPA_CONFIG") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
+            .join(".cli-proxy-api/config.yaml"),
+    };
+    let cfg = Config::load(Some(&config_path()?)).map_err(|e| e.to_string())?;
+    let dest = cfg
+        .llm
+        .providers
+        .get("cpa")
+        .and_then(|p| p.key_file.clone())
+        .ok_or("[llm.cpa] has no key_file")?;
+    let yaml = std::fs::read_to_string(&src)
+        .map_err(|e| format!("reading {}: {}", src.display(), e.kind()))?;
+    let key = find_cpa_key(&yaml)
+        .ok_or_else(|| format!("no sk- key under api-keys in {}", src.display()))?;
+    match std::fs::read_to_string(&dest) {
+        Ok(old) if old.trim() == key => {
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {}", dest.display(), e.kind()))?;
+            return Ok(format!("the CPA key is already in {}", dest.display()));
+        }
+        Ok(_) if !force => return Err("key file exists; use --force".into()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("reading {}: {}", dest.display(), e.kind())),
+    }
+    write_private(&dest, &key).map_err(|e| format!("writing {}: {}", dest.display(), e.kind()))?;
+    Ok(format!("wrote the CPA key to {}", dest.display()))
+}
+
+/// Temp file (0600) next to `dest`, then rename over it.
+fn write_private(dest: &Path, secret: &str) -> std::io::Result<()> {
+    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let tmp = dir.join(format!(".cpa.key.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        writeln!(f, "{secret}")?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }

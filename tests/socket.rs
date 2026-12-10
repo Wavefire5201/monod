@@ -367,3 +367,108 @@ fn concurrent_start_one_wins() {
     c.send(&ClientMsg::Status);
     assert!(matches!(c.recv(), ServerMsg::Status(_)));
 }
+
+const FAKE_KEY: &str = "sk-test-not-a-real-key";
+
+/// Runs `monoctl` in `dir`'s environment, with `MONO_CPA_CONFIG` pointing at a fixture.
+fn setup_run(dir: &Path, cpa_yaml: &str, args: &[&str]) -> std::process::Output {
+    let fixture = dir.join("cpa-config.yaml");
+    std::fs::write(&fixture, cpa_yaml).unwrap();
+    env_cmd(env!("CARGO_BIN_EXE_monoctl"), dir)
+        .env("MONO_CPA_CONFIG", &fixture)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn cpa_yaml(key: &str) -> String {
+    format!("port: 8317\naccess:\n  api-keys:\n    - \"{key}\"\n    - \"sk-second\"\nother: 1\n")
+}
+
+fn key_path(dir: &Path) -> PathBuf {
+    dir.join("config/mono/cpa.key")
+}
+
+#[test]
+fn doctor_prints_a_config_line() {
+    let d = spawn();
+    let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), d.dir.path())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(so.lines().any(|l| l.starts_with("config: ok")), "{so}");
+    assert!(so.lines().any(|l| l.starts_with("socket: ok")), "{so}");
+}
+
+#[test]
+fn doctor_setup_writes_the_key_privately() {
+    let dir = prepare();
+    let out = setup_run(dir.path(), &cpa_yaml(FAKE_KEY), &["doctor", "--setup"]);
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{all}");
+    assert!(!all.contains(FAKE_KEY), "{all}");
+    assert!(all.starts_with("wrote the CPA key to "), "{all}");
+    let p = key_path(dir.path());
+    assert_eq!(std::fs::read_to_string(&p).unwrap().trim(), FAKE_KEY);
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn doctor_setup_creates_a_private_parent() {
+    let dir = prepare();
+    std::fs::remove_dir_all(dir.path().join("config")).unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    let out = setup_run(dir.path(), &cpa_yaml(FAKE_KEY), &["doctor", "--setup"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir.path().join("config/mono")), 0o700);
+}
+
+#[test]
+fn doctor_setup_keeps_a_different_key_without_force() {
+    let dir = prepare();
+    let p = key_path(dir.path());
+    std::fs::write(&p, "sk-old\n").unwrap();
+    let out = setup_run(dir.path(), &cpa_yaml(FAKE_KEY), &["doctor", "--setup"]);
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(all.contains("key file exists; use --force"), "{all}");
+    assert!(!all.contains(FAKE_KEY) && !all.contains("sk-old"), "{all}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "sk-old\n");
+
+    let out = setup_run(
+        dir.path(),
+        &cpa_yaml(FAKE_KEY),
+        &["doctor", "--setup", "--force"],
+    );
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(&p).unwrap().trim(), FAKE_KEY);
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn doctor_setup_without_a_key_fails_cleanly() {
+    let dir = prepare();
+    let out = setup_run(dir.path(), "port: 8317\n", &["doctor", "--setup"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!key_path(dir.path()).exists());
+}

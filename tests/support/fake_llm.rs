@@ -141,6 +141,8 @@ struct Inner {
     bodies: Mutex<Vec<Value>>,
     auth: Mutex<Vec<Option<String>>>,
     slot_hits: AtomicUsize,
+    /// Bearer token `/v1/models` accepts; `None` accepts anything.
+    models_key: Mutex<Option<String>>,
     /// Requests whose connection went away before the reply was complete.
     disconnects: AtomicUsize,
 }
@@ -194,6 +196,7 @@ impl Fake {
             .route("/slots", get(slots))
             .route("/v1/chat/completions", post(chat))
             .route("/v1/forecast", get(forecast))
+            .route("/v1/models", get(models))
             .with_state(st.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -213,6 +216,11 @@ impl Fake {
     /// Serves `body` on `/v1/forecast` (Open-Meteo shape).
     pub fn set_forecast(&self, body: Value) {
         *self.st.forecast.lock().unwrap() = Some(body);
+    }
+
+    /// Makes `/v1/models` answer 401 unless the bearer token is `key`.
+    pub fn require_key(&self, key: &str) {
+        *self.st.models_key.lock().unwrap() = Some(key.to_owned());
     }
 
     /// Scheme and host only, for endpoint overrides.
@@ -258,6 +266,18 @@ async fn slots(State(st): State<Arc<Inner>>) -> Json<Value> {
     let s = st.script();
     tokio::time::sleep(s.slots_delay).await;
     Json(s.slots)
+}
+
+async fn models(State(st): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    let want = st.models_key.lock().unwrap().clone();
+    let got = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if want.is_some_and(|w| got != Some(w.as_str())) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({"data": [{"id": "gpt-5.6-luna"}, {"id": "other"}]})).into_response()
 }
 
 async fn forecast(State(st): State<Arc<Inner>>) -> Response {

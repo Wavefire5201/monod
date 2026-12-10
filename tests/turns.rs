@@ -680,3 +680,168 @@ async fn fast_failure_after_the_action_ends_the_turn() {
         .count();
     assert_eq!(sets, 1, "{:?}", d.runner_log());
 }
+
+const FAKE_KEY: &str = "sk-test-not-a-real-key";
+
+impl Daemon {
+    /// Runs `monoctl` in the daemon's temp environment with `stdin` piped in.
+    async fn monoctl(&self, args: &[&str], stdin: &str) -> std::process::Output {
+        use tokio::process::Command;
+        let p = self.dir.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_monoctl"))
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", p.join("home"))
+            .env("XDG_RUNTIME_DIR", p.join("run"))
+            .env("XDG_CONFIG_HOME", p.join("config"))
+            .env("XDG_STATE_HOME", p.join("state"))
+            .env("XDG_CACHE_HOME", p.join("cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(stdin.as_bytes()).await.unwrap();
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .expect("monoctl hung")
+            .unwrap()
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+#[tokio::test]
+async fn ask_prints_the_final_text() {
+    let fake = Fake::start(Script::text(&["Mount ", "Everest."])).await;
+    let d = spawn(&fake, 5.0);
+    let out = d.monoctl(&["ask", "tallest", "mountain?"], "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Mount Everest.\n");
+    let user = fake.requests()[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(user.ends_with("tallest mountain?"), "{user}");
+}
+
+#[tokio::test]
+async fn ask_confirm_yes_runs_the_action() {
+    let fake = Fake::start_seq(vec![echo_call(), Script::text(&["Done."])]).await;
+    let d = spawn(&fake, 5.0);
+    let out = d.monoctl(&["ask", "echo hello"], "Yes\n").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let so = text(&out.stdout);
+    assert!(so.starts_with("Echo hello? [y/N] "), "{so:?}");
+    assert!(so.contains("[tool] "), "{so:?}");
+    assert!(so.ends_with("Done.\n"), "{so:?}");
+    assert!(d.ran("echo"));
+}
+
+#[tokio::test]
+async fn ask_confirm_eof_and_junk_are_no() {
+    for input in ["", "maybe\n", "n\n"] {
+        let fake = Fake::start_seq(vec![echo_call(), Script::text(&["Okay."])]).await;
+        let d = spawn(&fake, 5.0);
+        let out = d.monoctl(&["ask", "echo hello"], input).await;
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).ends_with("Okay.\n"));
+        assert!(!d.ran("echo"), "input {input:?}");
+    }
+}
+
+#[tokio::test]
+async fn ask_error_exits_1() {
+    let fake = Fake::start(Script::status(500)).await;
+    let d = spawn(&fake, 5.0);
+    let out = d.monoctl(&["ask", "hello there"], "").await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!text(&out.stderr).trim().is_empty());
+    assert!(text(&out.stdout).trim().is_empty());
+}
+
+/// Rewrites the config the daemon already loaded; `monoctl` reads it fresh.
+fn write_doctor_config(d: &Daemon, fake: &Fake, key_file: &Path) {
+    std::fs::write(
+        d.dir.path().join("config/mono/config.toml"),
+        format!(
+            "[llm.local]\nurl = \"{b}\"\n[llm.cpa]\nurl = \"{b}\"\nkey_file = \"{k}\"\n",
+            b = fake.base_url(),
+            k = key_file.display()
+        ),
+    )
+    .unwrap();
+}
+
+fn write_key(path: &Path, key: &str, mode: u32) {
+    std::fs::write(path, format!("{key}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn doctor_reports_each_check() {
+    let fake = Fake::start(Script::text(&["x"])).await;
+    fake.require_key(FAKE_KEY);
+    let d = spawn(&fake, 5.0);
+    let key = d.dir.path().join("cpa.key");
+    write_key(&key, FAKE_KEY, 0o600);
+    write_doctor_config(&d, &fake, &key);
+    let out = d.monoctl(&["doctor"], "").await;
+    let so = text(&out.stdout);
+    assert!(out.status.success(), "{so}{}", text(&out.stderr));
+    for want in [
+        "config: ok",
+        "socket: ok",
+        "local: ok (1 idle of 1 slots)",
+        "cpa: ok (2 models)",
+        "key_file: ok",
+    ] {
+        assert!(so.lines().any(|l| l.starts_with(want)), "{want} in:\n{so}");
+    }
+    for tool in [
+        "playerctl",
+        "wpctl",
+        "systemd-run",
+        "notify-send",
+        "launcher",
+    ] {
+        let line = so
+            .lines()
+            .find(|l| l.starts_with(&format!("{tool}: ")))
+            .unwrap();
+        assert!(line.contains("ok") || line.contains("missing"), "{line}");
+    }
+    assert!(!so.contains(FAKE_KEY) && !text(&out.stderr).contains(FAKE_KEY));
+}
+
+#[tokio::test]
+async fn doctor_flags_a_rejected_key_and_loose_mode() {
+    let fake = Fake::start(Script::text(&["x"])).await;
+    fake.require_key(FAKE_KEY);
+    let d = spawn(&fake, 5.0);
+    let key = d.dir.path().join("cpa.key");
+    write_key(&key, "sk-wrong-key-value", 0o644);
+    write_doctor_config(&d, &fake, &key);
+    let out = d.monoctl(&["doctor"], "").await;
+    let so = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{so}");
+    assert!(so.contains("cpa: fail (key rejected)"), "{so}");
+    assert!(so.contains("key_file: fail (mode 0644, want 0600)"), "{so}");
+    assert!(!so.contains("sk-wrong-key-value"));
+}
+
+#[tokio::test]
+async fn doctor_without_monod_fails_the_socket_line() {
+    let fake = Fake::start(Script::text(&["x"])).await;
+    let d = spawn(&fake, 5.0);
+    std::fs::remove_file(d.sock()).unwrap();
+    let out = d.monoctl(&["doctor"], "").await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).contains("socket: fail (monod isn't running)"));
+}
