@@ -1,7 +1,8 @@
 //! Shared daemon state.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use tokio::sync::mpsc;
@@ -23,6 +24,8 @@ pub struct State {
     pub served: RefCell<BTreeMap<String, u64>>,
     /// Outgoing channels of connected clients.
     pub clients: RefCell<Vec<mpsc::Sender<ServerMsg>>>,
+    /// The router's last `/slots` answer (see [`crate::llm::Router::slot_flag`]).
+    pub slot_free: Rc<Cell<Option<bool>>>,
 }
 
 impl State {
@@ -35,10 +38,19 @@ impl State {
             started: Instant::now(),
             served: RefCell::default(),
             clients: RefCell::default(),
+            slot_free: Rc::default(),
         }
     }
 
-    /// Snapshot for `status`. M0: the local slot and memory are not wired yet.
+    /// Reports `flag` as `slot_free` in `status`.
+    #[must_use]
+    pub fn with_slot_flag(mut self, flag: Rc<Cell<Option<bool>>>) -> Self {
+        self.slot_free = flag;
+        self
+    }
+
+    /// Snapshot for `status`. `slot_free` is the last turn's `/slots` probe (false before the
+    /// first), so `status` never waits on the model server. Memory is not wired yet.
     #[must_use]
     pub fn status_info(&self) -> StatusInfo {
         let llm = &self.config.llm;
@@ -50,7 +62,7 @@ impl State {
             .unwrap_or_default();
         StatusInfo {
             model,
-            slot_free: false,
+            slot_free: self.slot_free.get().unwrap_or(false),
             memory_facts: 0,
             rss_mb: rss_mb(),
             uptime_s: self.started.elapsed().as_secs(),

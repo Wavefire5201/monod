@@ -406,3 +406,17 @@ async fn reasoning_deltas_count_as_first_token() {
     assert_eq!(evs[0], text("answer"), "reasoning is never text: {evs:?}");
     assert!(c.requests().is_empty(), "must not fall back");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn slot_probe_is_remembered() {
+    let l = Fake::start(Script::text(&["x"])).await;
+    let c = Fake::start(Script::text(&["cloud"])).await;
+    let r = router(local(&l), cpa(&c), 0);
+    assert_eq!(r.slot_flag().get(), None);
+    r.pick().await;
+    assert_eq!(r.slot_flag().get(), Some(true));
+    let busy_l = Fake::start(Script::default().slots(busy())).await;
+    let r = router(local(&busy_l), cpa(&c), 0);
+    r.pick().await;
+    assert_eq!(r.slot_flag().get(), Some(false));
+}

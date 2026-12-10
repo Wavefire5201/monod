@@ -37,7 +37,7 @@ async fn main() -> ExitCode {
         Ok(a) => Rc::new(a),
         Err(e) => return fail(&e),
     };
-    let state = Rc::new(State::new(config, paths));
+    let state = Rc::new(State::new(config, paths).with_slot_flag(agent.router.slot_flag()));
     let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();
     let result = local.run_until(serve(state, manager.clone())).await;

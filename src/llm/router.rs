@@ -1,5 +1,7 @@
 //! Provider choice (local slot check) and fallback with a first-token timeout.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -19,13 +21,26 @@ const MAX_ATTEMPTS: usize = 2;
 pub struct Router {
     client: Client,
     cfg: LlmConfig,
+    /// Outcome of the last `/slots` probe: whether an idle slot beyond the reserve existed.
+    slot_free: Rc<Cell<Option<bool>>>,
 }
 
 impl Router {
     /// Wraps a client and the `[llm]` config.
     #[must_use]
     pub fn new(client: Client, cfg: LlmConfig) -> Self {
-        Self { client, cfg }
+        Self {
+            client,
+            cfg,
+            slot_free: Rc::default(),
+        }
+    }
+
+    /// The last `/slots` probe's answer (`None` before the first), shared so `status` can
+    /// report it without probing.
+    #[must_use]
+    pub fn slot_flag(&self) -> Rc<Cell<Option<bool>>> {
+        self.slot_free.clone()
     }
 
     /// The first provider in `order` that is usable now: a `slots` provider
@@ -113,14 +128,18 @@ impl Router {
             }
             resp.json::<Value>().await.ok()
         };
-        let Ok(Some(Value::Array(slots))) = timeout(SLOTS_TIMEOUT, fetch).await else {
-            return false;
+        let free = match timeout(SLOTS_TIMEOUT, fetch).await {
+            Ok(Some(Value::Array(slots))) => {
+                let idle = slots
+                    .iter()
+                    .filter(|s| s.get("is_processing").and_then(Value::as_bool) == Some(false))
+                    .count();
+                idle > self.cfg.reserve_slots as usize
+            }
+            _ => false,
         };
-        let idle = slots
-            .iter()
-            .filter(|s| s.get("is_processing").and_then(Value::as_bool) == Some(false))
-            .count();
-        idle > self.cfg.reserve_slots as usize
+        self.slot_free.set(Some(free));
+        free
     }
 
     /// One request; the in-flight future is dropped (closing the connection)
