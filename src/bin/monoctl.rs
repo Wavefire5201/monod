@@ -496,12 +496,13 @@ fn find_cpa_key(yaml: &str) -> Option<String> {
             continue;
         }
         let first = *child_indent.get_or_insert(indent(l));
-        if indent(l) == first {
+        let item = t
+            .strip_prefix('-')
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+        if indent(l) == first && item.is_none() {
             in_list = uncomment(t) == "api-keys:";
-        } else if in_list && indent(l) > first {
-            let Some(item) = t.strip_prefix('-') else {
-                continue;
-            };
+        } else if in_list && indent(l) >= first {
+            let Some(item) = item else { continue };
             let item = item.trim();
             let value = match item.chars().next() {
                 Some(q @ ('"' | '\'')) => item[1..].split(q).next().unwrap_or("").to_owned(),
@@ -625,6 +626,28 @@ mod tests {
         assert_eq!(find_cpa_key(y).as_deref(), Some("sk-abc#def"));
         let y = "access:\n  api-keys:\n    - sk-abc #def\n";
         assert_eq!(find_cpa_key(y).as_deref(), Some("sk-abc"));
+    }
+
+    #[test]
+    fn items_at_the_keys_own_indent() {
+        let y = "access:\n  api-keys:\n  - \"sk-a\"\n  - sk-b\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-a"));
+        let y = "access:\n  api-keys:\n  - nope\n  other: 1\n  - sk-wrong\n";
+        assert_eq!(find_cpa_key(y), None);
+    }
+
+    #[test]
+    fn leading_comment_does_not_set_the_indent() {
+        let y = "access:\n# c\n      # c\n  api-keys:\n    - sk-a\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-a"));
+    }
+
+    #[test]
+    fn tab_indented() {
+        let y = "access:\n\tapi-keys:\n\t\t- sk-t\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-t"));
+        let y = "access:\n\tapi-keys:\n\t- sk-t\n";
+        assert_eq!(find_cpa_key(y).as_deref(), Some("sk-t"));
     }
 
     #[test]
