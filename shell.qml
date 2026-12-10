@@ -8,7 +8,7 @@ import Quickshell.Hyprland
 // Run: qs -p ~/development/hermes-wake
 // IPC: qs -p ~/development/hermes-wake ipc call hermes trigger|cancel|dismiss|demo
 //      qs -p ~/development/hermes-wake ipc call hermes ask "what's a good name for a cat"
-// Env: HERMES_BRAIN (auto: Hermes on davinci when ~/.config/hermes-wake/hermes.env exists, else opencode),
+// Env: HERMES_BRAIN (auto: Hermes on davinci when ~/.config/hermes-wake/hermes.env exists, else opencode; mono: monod),
 //      HERMES_FAST_LANE=0 (send desktop requests to Hermes too), HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable),
 //      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always),
 //      HERMES_LLM (local: the Qwen4 server, Go while busy, default; go: OpenCode Go; cpa: CLIProxyAPI) for the fast lane and opencode brain,
@@ -68,6 +68,24 @@ ShellRoot {
         arming = false;
         armTimeout.stop();
         bubble.wake(pendingKw);
+        flushAnnounce();
+    }
+    // An unprompted announcement (mono): shown like a reply card that fades.
+    property string pendingAnnounce: ""
+    function announce(text) {
+        pendingAnnounce = text;
+        if (bubble.shown && bubble.phase !== "closing")
+            flushAnnounce();
+        else {
+            wake("announce");
+            if (!arming)
+                flushAnnounce();
+        }
+    }
+    function flushAnnounce() {
+        if (pendingAnnounce)
+            bubble.announce(pendingAnnounce);
+        pendingAnnounce = "";
     }
     Timer {
         id: armTimeout
@@ -119,6 +137,9 @@ ShellRoot {
         case "tool":
             bubble.tool(ev.label);
             break;
+        case "announce":
+            shell.announce(ev.text);
+            break;
         case "approval":
             bubble.approval(ev.text);
             break;
@@ -145,7 +166,7 @@ ShellRoot {
         stdinEnabled: true
         command: {
             const c = [Quickshell.shellDir + "/.venv/bin/python", "-u", Quickshell.shellDir + "/engine.py"];
-            const brain = Quickshell.env("HERMES_BRAIN");      // auto (default) | hermes | opencode
+            const brain = Quickshell.env("HERMES_BRAIN");      // auto (default) | hermes | opencode | mono
             if (brain)
                 c.push("--brain", brain);
             if (Quickshell.env("HERMES_FAST_LANE") === "0")

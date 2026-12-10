@@ -312,6 +312,16 @@ Item {
         c.sweep = -1.7;
         bot = null;
     }
+    // Something said unprompted (a timer): a reply card with no conversation, gone after a hold.
+    function announce(t) {
+        if (live) {                      // the orb a fresh wake opened
+            retire(live);
+            live = null;
+        }
+        thinking();
+        replyEnd(t);
+        closeAt = clock + Math.max(holdDone, 2 + 0.3 * t.split(" ").length);
+    }
     function replyError(message) {
         if (!bot)
             thinking();

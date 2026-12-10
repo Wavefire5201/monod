@@ -1,11 +1,13 @@
-"""End to end against the configured brain (Hermes on davinci, or --brain opencode): a typed question, a
+"""End to end against the configured brain (Hermes on davinci, --brain mono or --brain opencode): a typed question, a
 streamed reply, then a spoken follow-up clip played into the follow-up window and a second reply, then the
 window closing. Needs the hex service and network.
-Run: .venv/bin/python tests/chat_test.py [--brain hermes|opencode] [--clip pos|neg_chat|...]
-Against Hermes the clip defaults to small talk, so the test never schedules or runs anything real."""
+Run: .venv/bin/python tests/chat_test.py [--brain hermes|opencode|mono] [--clip pos|neg_chat|...]
+Against Hermes the clip defaults to small talk, so the test never schedules or runs anything real.
+Mono may be played "pos": its reminder is a local timer, which the test cancels afterwards through monoctl."""
 
 import io
 import json
+import subprocess
 import sys
 import time
 import wave
@@ -31,9 +33,10 @@ if "--clip" in argv:
 buf = io.StringIO()
 eng = engine.Engine(engine.parse_args(["--speaker", "any", *argv]))
 hermes = not isinstance(eng.chat, engine.Chat)
+mono = eng.brain_label == "mono"
 # Only small talk against an agent with real tools: "pos" asks for a reminder, and Hermes will set one.
 clip_name = clip_name or ("neg_chat" if hermes else "pos_mono" if eng.tx.phrase.name == "mono" else "pos")
-if hermes and clip_name.startswith("pos"):
+if hermes and not mono and clip_name.startswith("pos"):
     sys.exit(f"refusing to play {clip_name!r} to Hermes: it would act on it for real")
 print(f"brain: {eng.brain_label}, follow-up clip: {clip_name}")
 with wave.open(str(ROOT / f"tests/wavs/{clip_name}.wav")) as w:
@@ -62,6 +65,8 @@ with redirect_stdout(buf):
 
 if eng.chat:
     eng.chat.stop(wait=True)  # never leave a Hermes run going after the test
+if mono and clip_name.startswith("pos"):  # the clip may have set a timer: cancel it so it never announces
+    subprocess.run(["monoctl", "ask", "cancel the timer"], timeout=60, check=False)
 events = [json.loads(l) for l in buf.getvalue().splitlines()]
 kinds = [e["type"] if e["type"] != "state" else "state:" + e["state"] for e in events if e["type"] not in ("level", "reply", "partial")]
 print(" → ".join(kinds))
