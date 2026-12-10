@@ -94,6 +94,14 @@ pub struct TestOverrides {
     pub open_meteo: Option<Url>,
     /// Open-Meteo geocoding base URL.
     pub geocoding: Option<Url>,
+    /// `DuckDuckGo` HTML search base URL.
+    pub ddg: Option<Url>,
+    /// Wikimedia Commons API base URL.
+    pub commons: Option<Url>,
+    /// Hyprland request socket.
+    pub hypr_socket: Option<PathBuf>,
+    /// Lets fetches reach private and local addresses (fake servers on loopback).
+    pub allow_private_fetch: Option<bool>,
 }
 
 impl TestOverrides {
@@ -655,6 +663,27 @@ mod tests {
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.toml"))
                 .unwrap();
         assert!(!example.contains("[test]"));
+    }
+
+    #[test]
+    fn test_overrides_parse() {
+        let c = load_str(
+            "[test]\nddg = \"http://127.0.0.1:1\"\ncommons = \"http://127.0.0.1:2\"\n\
+             hypr_socket = \"/tmp/x\"\nallow_private_fetch = true\n",
+        )
+        .unwrap();
+        let t = &c.test;
+        assert_eq!(t.ddg.as_ref().map(Url::as_str), Some("http://127.0.0.1:1/"));
+        assert_eq!(
+            t.commons.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1:2/")
+        );
+        assert_eq!(t.hypr_socket.as_deref(), Some(Path::new("/tmp/x")));
+        assert_eq!(t.allow_private_fetch, Some(true));
+        let none = Config::load(None).unwrap().test;
+        assert!(none.ddg.is_none() && none.hypr_socket.is_none());
+        assert!(none.allow_private_fetch.is_none());
+        assert!(load_str("[test]\nddg_url = \"http://127.0.0.1:1\"\n").is_err());
     }
 
     #[test]

@@ -2,14 +2,16 @@
 
 mod apps;
 mod desktop_entry;
+mod detach;
 mod media;
 mod runner;
 mod system;
-mod testing;
+pub(crate) mod testing;
 mod timer;
 mod weather;
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 
@@ -22,6 +24,7 @@ pub use testing::EchoConfirm;
 
 use crate::config::{Config, Paths};
 use crate::protocol::DisplayKind;
+use crate::safety::Promotion;
 
 /// How risky a tool action is. Ordered so taint can promote with `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +48,10 @@ pub struct ToolOutput {
     pub template: Option<String>,
     /// Source of untrusted content (e.g. `web:example.com`).
     pub untrusted: Option<String>,
+    /// The untrusted text is bulk outside content (a page, a file), which taints.
+    pub bulk: bool,
+    /// A `data:image/jpeg;base64,…` URL for the next model request.
+    pub image: Option<String>,
     /// Something to show on the overlay.
     pub display: Option<(DisplayKind, String)>,
 }
@@ -73,10 +80,22 @@ pub enum ToolError {
     /// Weather was asked for without any place or configured location.
     #[error("Where are you? Set a location in mono's config.")]
     NoLocation,
+    /// The action was refused; the payload is the speakable reason ("That file isn't text.").
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Future returned by [`Tool::call`]; not `Send`, the runtime is single-threaded.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + 'a>>;
+
+/// Future returned by [`Tool::prepare`]: the call's arguments with its target resolved.
+pub type PrepFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, ToolError>> + 'a>>;
+
+/// Future returned by a [`Resolver`].
+pub type ResolveFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>>>>;
+
+/// Host name to addresses.
+pub type Resolver = Rc<dyn Fn(&str) -> ResolveFuture>;
 
 /// JSON schema of `T` as a flat, model-friendly object: enums inline, no `$ref`/`$defs`,
 /// no `$schema`/`title`, and `null` alternatives of optional fields dropped.
@@ -145,6 +164,10 @@ pub struct Endpoints {
     pub open_meteo: Url,
     /// Geocoding API base (the tool appends `/v1/search`).
     pub geocoding: Url,
+    /// `DuckDuckGo` HTML search base.
+    pub ddg: Url,
+    /// Wikimedia Commons API base.
+    pub commons: Url,
 }
 
 impl Default for Endpoints {
@@ -155,8 +178,76 @@ impl Default for Endpoints {
         Self {
             open_meteo: u("https://api.open-meteo.com"),
             geocoding: u("https://geocoding-api.open-meteo.com"),
+            ddg: u("https://html.duckduckgo.com"),
+            commons: u("https://commons.wikimedia.org"),
         }
     }
+}
+
+/// Which addresses outbound fetches may reach, and how names resolve.
+pub struct NetPolicy {
+    /// Private and local addresses allowed (`[test] allow_private_fetch`).
+    pub allow_private: bool,
+    /// `host:port` pairs exempt from the private-address check (a local `SearXNG`).
+    pub allow_hosts: Vec<String>,
+    /// Host to addresses; the system resolver unless a test replaces it.
+    pub resolve: Resolver,
+}
+
+impl Default for NetPolicy {
+    fn default() -> Self {
+        Self {
+            allow_private: false,
+            allow_hosts: Vec::new(),
+            resolve: Rc::new(system_resolve),
+        }
+    }
+}
+
+impl std::fmt::Debug for NetPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetPolicy")
+            .field("allow_private", &self.allow_private)
+            .field("allow_hosts", &self.allow_hosts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NetPolicy {
+    /// The default policy over a fixed name table; other names fail to resolve. For tests.
+    #[must_use]
+    pub fn fixed(table: &[(&str, IpAddr)]) -> Self {
+        let table: Vec<(String, IpAddr)> =
+            table.iter().map(|(h, ip)| ((*h).to_owned(), *ip)).collect();
+        Self {
+            resolve: Rc::new(move |host: &str| {
+                let ips: Vec<IpAddr> = table
+                    .iter()
+                    .filter(|(h, _)| h.eq_ignore_ascii_case(host))
+                    .map(|(_, ip)| *ip)
+                    .collect();
+                Box::pin(async move {
+                    if ips.is_empty() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "unknown test host",
+                        ))
+                    } else {
+                        Ok(ips)
+                    }
+                })
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+fn system_resolve(host: &str) -> ResolveFuture {
+    let host = host.to_owned();
+    Box::pin(async move {
+        let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+        Ok(addrs.map(|a| a.ip()).collect())
+    })
 }
 
 /// Everything a tool call may touch.
@@ -171,6 +262,8 @@ pub struct ToolCtx {
     pub paths: Rc<Paths>,
     /// Service endpoints.
     pub endpoints: Endpoints,
+    /// Outbound address policy and resolver.
+    pub net: NetPolicy,
     /// Current time in the local zone.
     pub clock: Rc<dyn Fn() -> jiff::Zoned>,
 }
@@ -191,6 +284,7 @@ impl ToolCtx {
             config,
             paths,
             endpoints: Endpoints::default(),
+            net: NetPolicy::default(),
             clock: Rc::new(jiff::Zoned::now),
         })
     }
@@ -222,12 +316,33 @@ pub trait Tool {
     fn schema(&self) -> Value;
     /// Every action the tool offers.
     fn actions(&self) -> &'static [&'static str];
-    /// Tier of `action`, or `None` when unknown.
+    /// Declared base tier of `action`, or `None` when unknown.
     fn tier(&self, action: &str) -> Option<Tier>;
-    /// Short human label for confirmations and the overlay.
+    /// Tier of this particular call; the base tier unless the arguments raise it.
+    fn tier_for(&self, action: &str, _args: &Value) -> Option<Tier> {
+        self.tier(action)
+    }
+    /// Short human label for the overlay.
     fn label(&self, args: &Value) -> String;
+    /// The spoken yes/no question naming the exact effect, one sentence ending in `?`.
+    fn confirm_question(&self, args: &Value) -> String {
+        format!("{}?", self.label(args))
+    }
+    /// Whether taint promotes this call to `Confirm`.
+    fn promotion(&self, _action: &str, _args: &Value) -> Promotion {
+        Promotion::No
+    }
+    /// Resolves the call's target once, before its tier and question are decided; `call` then
+    /// acts only on the returned arguments. An error is reported like a call error.
+    fn prepare<'a>(&'a self, args: Value, _ctx: &'a ToolCtx) -> PrepFuture<'a> {
+        Box::pin(async move { Ok(args) })
+    }
     /// Runs the call.
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> ToolFuture<'a>;
+    /// Releases what the tool started (a browser session, a display unit) at daemon shutdown.
+    fn shutdown<'a>(&'a self, _ctx: &'a ToolCtx) -> ToolFuture<'a> {
+        Box::pin(async { Ok(ToolOutput::default()) })
+    }
 }
 
 /// The set of available tools, in prompt order.
@@ -307,6 +422,15 @@ impl Registry {
             .collect()
     }
 
+    /// Runs every tool's [`Tool::shutdown`] in order; failures are logged.
+    pub async fn shutdown(&self, ctx: &ToolCtx) {
+        for t in &self.tools {
+            if let Err(e) = t.shutdown(ctx).await {
+                tracing::warn!(tool = t.name(), error = ?e, "tool shutdown failed");
+            }
+        }
+    }
+
     /// Every `(tool, action)` pair.
     #[must_use]
     pub fn all_actions(&self) -> Vec<(&str, &str)> {
@@ -317,10 +441,36 @@ impl Registry {
     }
 }
 
+/// Context over `run` with placeholder paths and the default config; for unit tests.
+#[cfg(test)]
+pub(crate) fn test_ctx(run: Rc<dyn CommandRunner>) -> ToolCtx {
+    let paths = Paths {
+        config: "/c".into(),
+        state: "/s".into(),
+        cache: "/k".into(),
+        runtime: "/r".into(),
+    };
+    ToolCtx::new(run, Rc::new(Config::default()), Rc::new(paths)).expect("tls")
+}
+
+/// Compact-JSON token count of `name`'s entry in the v1 schemas; `usize::MAX` when the tool
+/// is not registered, so a per-tool cap fails.
+#[cfg(test)]
+pub(crate) fn tool_tokens(name: &str) -> usize {
+    Registry::default_v1()
+        .schemas()
+        .iter()
+        .find(|s| s["function"]["name"] == name)
+        .map_or(usize::MAX, |s| crate::prompt::count_tokens(&s.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safety::tier_of;
+    use crate::safety::{Promotion, tier_of};
+    use crate::tools::testing::ShutdownProbe;
+    use std::cell::RefCell;
+    use std::net::IpAddr;
 
     struct Dummy;
 
@@ -509,10 +659,96 @@ mod tests {
             ToolError::Unavailable("wpctl".into()),
             ToolError::NotFound("an app called Foo".into()),
             ToolError::NoLocation,
+            ToolError::Refused("That file isn't text.".into()),
         ] {
             let s = e.to_string();
             assert!(s.ends_with('.') && !s.contains("secret") && !s.contains("KEY"));
         }
+        assert_eq!(
+            ToolError::Refused("That file isn't text.".into()).to_string(),
+            "That file isn't text."
+        );
+    }
+
+    #[test]
+    fn defaults_keep_m1_behaviour() {
+        let r = Registry::default_v1();
+        for (tool, action) in r.all_actions() {
+            let t = r.get(tool).unwrap();
+            let none = json!({});
+            assert_eq!(t.tier_for(action, &none), t.tier(action), "{tool}.{action}");
+            assert_eq!(t.promotion(action, &none), Promotion::No, "{tool}.{action}");
+        }
+        let o = ToolOutput::default();
+        assert!(!o.bulk && o.image.is_none());
+    }
+
+    #[test]
+    fn confirm_question_default() {
+        let q = EchoConfirm.confirm_question(&json!({"action": "run", "text": "hi"}));
+        assert_eq!(q, "Echo hi?");
+    }
+
+    #[tokio::test]
+    async fn prepare_default_and_error() {
+        let ctx = test_ctx(Rc::new(FakeRunner::new()));
+        let args = json!({"action": "look", "x": [1, 2]});
+        assert_eq!(Dummy.prepare(args.clone(), &ctx).await, Ok(args));
+    }
+
+    #[tokio::test]
+    async fn shutdown_runs_all() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let probe = |name, fail| {
+            Box::new(ShutdownProbe {
+                log: log.clone(),
+                name,
+                fail,
+            })
+        };
+        let r = Registry::new(vec![probe("a", true), Box::new(Dummy), probe("b", false)]);
+        r.shutdown(&test_ctx(Rc::new(FakeRunner::new()))).await;
+        assert_eq!(*log.borrow(), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn resolver_seam() {
+        let d = NetPolicy::default();
+        assert!(!d.allow_private && d.allow_hosts.is_empty());
+        let mut ctx = test_ctx(Rc::new(FakeRunner::new()));
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        ctx.net = NetPolicy::fixed(&[("example.test", ip)]);
+        assert_eq!((ctx.net.resolve)("example.test").await.unwrap(), [ip]);
+        assert!((ctx.net.resolve)("example.com").await.is_err());
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        ctx.net.resolve = Rc::new(move |host: &str| {
+            seen.borrow_mut().push(host.to_owned());
+            Box::pin(async move { Ok(vec![ip]) })
+        });
+        assert_eq!((ctx.net.resolve)("a.test").await.unwrap(), [ip]);
+        assert_eq!(*asked.borrow(), ["a.test"]);
+    }
+
+    #[test]
+    fn tool_tokens_counts_one_entry() {
+        let s = Registry::default_v1()
+            .schemas()
+            .into_iter()
+            .find(|s| s["function"]["name"] == "media")
+            .unwrap();
+        assert_eq!(
+            tool_tokens("media"),
+            crate::prompt::count_tokens(&s.to_string())
+        );
+        assert_eq!(tool_tokens("nope"), usize::MAX);
+    }
+
+    #[test]
+    fn default_endpoints() {
+        let e = Endpoints::default();
+        assert_eq!(e.ddg.as_str(), "https://html.duckduckgo.com/");
+        assert_eq!(e.commons.as_str(), "https://commons.wikimedia.org/");
     }
 
     #[tokio::test]

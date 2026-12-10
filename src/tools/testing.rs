@@ -76,3 +76,50 @@ impl Tool for EchoConfirm {
         })
     }
 }
+
+/// Records its name in `log` on [`Tool::shutdown`], failing after when `fail`.
+#[cfg(test)]
+pub(crate) struct ShutdownProbe {
+    pub log: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+    pub name: &'static str,
+    pub fail: bool,
+}
+
+#[cfg(test)]
+impl Tool for ShutdownProbe {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn description(&self) -> &'static str {
+        "Test tool."
+    }
+    fn capability(&self) -> &'static str {
+        "test shutdown"
+    }
+    fn schema(&self) -> Value {
+        serde_json::json!({"type": "object"})
+    }
+    fn actions(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn tier(&self, _: &str) -> Option<Tier> {
+        None
+    }
+    fn label(&self, _: &Value) -> String {
+        String::new()
+    }
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> ToolFuture<'a> {
+        Box::pin(async { Ok(ToolOutput::default()) })
+    }
+    fn shutdown<'a>(&'a self, _: &'a ToolCtx) -> ToolFuture<'a> {
+        self.log.borrow_mut().push(self.name);
+        let fail = self.fail;
+        Box::pin(async move {
+            if fail {
+                Err(ToolError::Failed("probe".into()))
+            } else {
+                Ok(ToolOutput::default())
+            }
+        })
+    }
+}

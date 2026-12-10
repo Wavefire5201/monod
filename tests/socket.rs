@@ -50,13 +50,19 @@ fn wait_for_socket(path: &Path) {
     panic!("socket never came up: {}", path.display());
 }
 
-/// Models on a closed port, so no test can reach a real model server.
+/// Models and outbound endpoints on a closed port, so no test can reach a real server.
 const CONFIG: &str = r#"
 [llm.local]
 url = "http://127.0.0.1:9/v1"
 
 [llm.cpa]
 url = "http://127.0.0.1:9/v1"
+
+[test]
+open_meteo = "http://127.0.0.1:9"
+geocoding = "http://127.0.0.1:9"
+ddg = "http://127.0.0.1:9"
+commons = "http://127.0.0.1:9"
 "#;
 
 fn prepare() -> TempDir {

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::desktop_entry;
+use super::detach::spawn_detached;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
 
 /// Wall-clock limit for the launch command.
@@ -496,35 +497,20 @@ impl Apps {
                 let app = index
                     .launchable(&name)
                     .ok_or_else(|| ToolError::NotFound(format!("an app called {name}")))?;
-                let argv: Vec<String> = if ctx.run.exists("uwsm") {
+                if ctx.run.exists("uwsm") {
                     // Service mode returns once the unit starts; scope (the default) blocks.
-                    ["uwsm", "app", "-t", "service", "--"]
+                    let argv: Vec<String> = ["uwsm", "app", "-t", "service", "--"]
                         .map(String::from)
                         .into_iter()
                         .chain([format!("{}.desktop", app.id)])
-                        .collect()
+                        .collect();
+                    let out = ctx.run.run(&argv, TIMEOUT).await?;
+                    if out.status != 0 {
+                        return Err(ToolError::Failed(format!("uwsm exited {}", out.status)));
+                    }
                 } else {
-                    // A transient user unit, so the app stays out of monod's cgroup and sandbox.
-                    [
-                        "systemd-run",
-                        "--user",
-                        "--collect",
-                        "--quiet",
-                        "--",
-                        "gtk-launch",
-                        "--",
-                    ]
-                    .map(String::from)
-                    .into_iter()
-                    .chain([app.id.clone()])
-                    .collect()
-                };
-                let out = ctx.run.run(&argv, TIMEOUT).await?;
-                if out.status != 0 {
-                    return Err(ToolError::Failed(format!(
-                        "{} exited {}",
-                        argv[0], out.status
-                    )));
+                    let argv = ["gtk-launch", "--", app.id.as_str()].map(String::from);
+                    spawn_detached(ctx, None, &argv).await?;
                 }
                 let text = format!("Opening {}.", clean(&app.name));
                 Ok(ToolOutput {
@@ -760,7 +746,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_via_gtk_launch_without_uwsm() {
+    async fn apps_gtk_fallback_detached() {
         let f = Rc::new(FakeRunner::new());
         f.script("systemd-run", ok());
         tool()
@@ -774,6 +760,9 @@ mod tests {
                 "--user",
                 "--collect",
                 "--quiet",
+                "--expand-environment=no",
+                "-p",
+                "Type=exec",
                 "--",
                 "gtk-launch",
                 "--",

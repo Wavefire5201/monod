@@ -17,3 +17,14 @@ pub fn tier_of(reg: &Registry, tool: &str, action: &str) -> Tier {
 pub fn fast_allowed(tier: Option<Tier>) -> bool {
     matches!(tier, Some(Tier::Act | Tier::Read))
 }
+
+/// Whether taint promotes an action to `Confirm` (spec §12.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Promotion {
+    /// Taint never promotes it.
+    No,
+    /// Taint always promotes it.
+    Always,
+    /// Taint promotes it unless this URL already appeared in the conversation.
+    UnlessSeen(String),
+}
