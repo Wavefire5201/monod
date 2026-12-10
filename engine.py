@@ -143,14 +143,14 @@ def hex_service_up():
 class Transcriber:
     """Runs `hex transcribe` on a snapshot of the utterance, one job at a time."""
 
-    def __init__(self, model):
+    def __init__(self, model, phrase=PHRASES["hermes"]):
         self.model = model
         self.dir = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())) / "hermes-wake"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.busy = threading.Lock()
         self.n = 0
         self.through_wake = False
-        self.phrase = PHRASES["hermes"]
+        self.phrase = phrase
 
     def run(self, samples, retries=0, raw=False, name=None, timeout=20):
         """The transcript, with the wake phrase stripped unless raw. None when hex couldn't answer."""
@@ -236,9 +236,10 @@ class Engine:
     def __init__(self, args):
         self.args = args
         self.vad = make_vad(min_silence=0.1)  # turn-end timing counts from here, so report silence quickly
-        self.tx = Transcriber(args.model)
+        self.tx = Transcriber(args.model, PHRASES[args.wake])
         # Without confirmation the keyword spotter decides alone, as before (and misses ~half of varied voices).
-        self.wake_det = WakeDetector(self.tx.wake_check if args.confirm else (lambda _s: None), self.vad)
+        self.wake_det = WakeDetector(self.tx.wake_check if args.confirm else (lambda _s: None), self.vad,
+                                   self.tx.phrase)
         self.chat, self.brain_label = self.make_brain(args)
         self.approving = False  # Hermes asked for permission; the next utterance answers it
         self.cmds = queue.Queue()
@@ -592,6 +593,7 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-confirm", dest="confirm", action="store_false",
                     help="wake on the keyword spotter alone (old behaviour) instead of confirming candidates with hex")
+    ap.add_argument("--wake", choices=sorted(PHRASES), default="hermes", help="wake phrase: hey hermes or hey mono")
     ap.add_argument("--device", default=None, help="input device name or index")
     ap.add_argument("--model", default=None, help="hex model id (default: hex's selected model)")
     ap.add_argument("--end-silence", type=float, default=1.3)

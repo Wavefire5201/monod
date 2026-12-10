@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import wake  # noqa: E402
+import engine  # noqa: E402
 
 fails = 0
 
@@ -30,6 +31,27 @@ check("default phrase is hermes", wake.strip_wake("Hey Hermes, hi") == "hi" and 
 check("mid-sentence hermes ignored", wake.find_wake("I left Hermes running.", H) is None)
 check("hermes label", wake.label(wake.find_wake("okay hermes", H), H) == "ok_hermes")
 check("mono prefix", M.prefix.sub("", "Hey mono, play it").strip() == "play it")
+
+# --wake flows into the detector and the transcriber (hex stubbed out)
+import json, subprocess, types  # noqa: E402
+import numpy as np  # noqa: E402
+
+check("--wake defaults to hermes", engine.parse_args(["--no-chat"]).wake == "hermes")
+a = engine.parse_args(["--wake", "mono", "--no-chat"])
+check("--wake mono parsed", a.wake == "mono")
+eng = engine.Engine(a)
+check("detector phrase", eng.wake_det.phrase.name == "mono")
+check("transcriber phrase", eng.tx.phrase.name == "mono" and eng.tx.phrase.ready == M.ready)
+real_run = subprocess.run
+subprocess.run = lambda *a_, **k: types.SimpleNamespace(
+    stdout=json.dumps({"status": "transcript", "text": "Hey Mono, hi"}), stderr="")
+try:
+    eng.tx.through_wake = True
+    check("wake turn strips hey mono", eng.tx.run(np.zeros(1600, "float32")) == "hi")
+    eng.tx.through_wake = False
+    check("follow-up strips mono prefix", eng.tx.run(np.zeros(1600, "float32")) == "hi")
+finally:
+    subprocess.run = real_run
 
 print("PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
