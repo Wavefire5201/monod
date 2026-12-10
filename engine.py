@@ -35,6 +35,7 @@ from speech import DEFAULT_VOICE, Speaker
 from wake import PHRASES, SR, WakeDetector, make_vad, strip_wake
 
 BLOCK = 1600  # 100 ms
+VAD_PRIME = 0.6  # s of the wake audio replayed into the reset VAD
 
 
 _out = threading.Lock()
@@ -348,6 +349,13 @@ class Engine:
             # Only words after the wake phrase count as the request having started. Wake confirmed after
             # "Hey Mono." and a pause: wait for the request (no-speech timeout), don't end the turn on silence.
             self.heard_speech = bool(strip_wake(heard.text, self.tx.phrase))
+            # A fresh VAD hears ongoing speech as silence for its first few blocks; prime it so a request
+            # still being spoken when the wake is confirmed isn't cut off at the first word gap. Not after a
+            # bare wake phrase: its tail would read as the request starting.
+            if self.heard_speech:
+                self.vad.accept_waveform(heard.audio[-int(VAD_PRIME * SR):])
+                while not self.vad.empty():
+                    self.vad.pop()
         self.set_mode("listening")
 
     def hush(self):
