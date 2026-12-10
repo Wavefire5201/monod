@@ -1,0 +1,292 @@
+//! Integration tests: spawn the real `monod` and talk to it over its socket.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use mono::protocol::{ClientMsg, ServerMsg, decode_server, encode_client};
+use tempfile::TempDir;
+
+struct Daemon {
+    child: Child,
+    dir: TempDir,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn env_cmd(bin: &str, dir: &Path) -> Command {
+    let mut c = Command::new(bin);
+    c.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.join("home"))
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_CACHE_HOME", dir.join("cache"));
+    c
+}
+
+fn sock(dir: &Path) -> PathBuf {
+    dir.join("run/mono/mono.sock")
+}
+
+fn wait_for_socket(path: &Path) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if UnixStream::connect(path).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("socket never came up: {}", path.display());
+}
+
+fn prepare() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    std::fs::set_permissions(
+        dir.path().join("run"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    dir
+}
+
+fn spawn_in(dir: TempDir) -> Daemon {
+    let child = env_cmd(env!("CARGO_BIN_EXE_monod"), dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&sock(dir.path()));
+    Daemon { child, dir }
+}
+
+fn spawn() -> Daemon {
+    spawn_in(prepare())
+}
+
+struct Client {
+    w: UnixStream,
+    r: BufReader<UnixStream>,
+}
+
+impl Client {
+    fn connect(path: &Path) -> Self {
+        let w = UnixStream::connect(path).unwrap();
+        w.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let r = BufReader::new(w.try_clone().unwrap());
+        Self { w, r }
+    }
+    fn send_raw(&mut self, line: &str) {
+        self.w.write_all(line.as_bytes()).unwrap();
+        self.w.write_all(b"\n").unwrap();
+    }
+    fn send(&mut self, msg: &ClientMsg) {
+        self.send_raw(&encode_client(msg));
+    }
+    fn recv(&mut self) -> ServerMsg {
+        let mut line = String::new();
+        self.r.read_line(&mut line).unwrap();
+        decode_server(line.trim_end()).unwrap()
+    }
+}
+
+fn hello() -> ClientMsg {
+    ClientMsg::Hello {
+        client: "test".into(),
+    }
+}
+
+#[test]
+fn status_round_trip() {
+    let d = spawn();
+    let mut c = Client::connect(&sock(d.dir.path()));
+    c.send(&hello());
+    c.send(&ClientMsg::Status);
+    match c.recv() {
+        ServerMsg::Status(s) => {
+            assert_eq!(s.model, "qwen4");
+            assert!(!s.slot_free);
+        }
+        other => panic!("expected status, got {other:?}"),
+    }
+}
+
+#[test]
+fn permissions() {
+    let d = spawn();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&d.dir.path().join("run/mono")), 0o700);
+    assert_eq!(mode(&sock(d.dir.path())), 0o600);
+}
+
+#[test]
+fn stale_socket_replaced() {
+    let dir = prepare();
+    std::fs::create_dir_all(dir.path().join("run/mono")).unwrap();
+    std::fs::write(sock(dir.path()), b"stale").unwrap();
+    let d = spawn_in(dir);
+    let mut c = Client::connect(&sock(d.dir.path()));
+    c.send(&ClientMsg::Status);
+    assert!(matches!(c.recv(), ServerMsg::Status(_)));
+}
+
+#[test]
+fn second_instance_refused() {
+    let d = spawn();
+    let out = env_cmd(env!("CARGO_BIN_EXE_monod"), d.dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("monod is already running"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut c = Client::connect(&sock(d.dir.path()));
+    c.send(&ClientMsg::Status);
+    assert!(matches!(c.recv(), ServerMsg::Status(_)));
+}
+
+#[test]
+fn bad_version() {
+    let d = spawn();
+    let mut c = Client::connect(&sock(d.dir.path()));
+    c.send_raw(r#"{"v":2,"type":"status"}"#);
+    match c.recv() {
+        ServerMsg::Error { conv, message } => {
+            assert_eq!(conv, None);
+            assert!(message.contains('2'), "{message}");
+        }
+        other => panic!("expected error, got {other:?}"),
+    }
+    c.send_raw("not json");
+    assert!(matches!(c.recv(), ServerMsg::Error { .. }));
+    c.send(&ClientMsg::Status);
+    assert!(matches!(c.recv(), ServerMsg::Status(_)));
+}
+
+#[test]
+fn oversized_line_closes_connection() {
+    let d = spawn();
+    let mut c = Client::connect(&sock(d.dir.path()));
+    // The server may reset mid-write once it has seen enough; that is the point.
+    let _ = c.w.write_all("x".repeat(70 * 1024).as_bytes());
+    let _ = c.w.write_all(b"\n");
+    // Closed (EOF or reset), not a read timeout.
+    let mut rest = Vec::new();
+    match c.r.read_to_end(&mut rest) {
+        Ok(_) => {
+            let text = String::from_utf8_lossy(&rest);
+            assert!(
+                text.is_empty() || text.contains("\"type\":\"error\""),
+                "{text}"
+            );
+        }
+        Err(e) => assert_ne!(e.kind(), std::io::ErrorKind::WouldBlock, "timed out"),
+    }
+}
+
+#[test]
+fn ask_not_ready() {
+    let d = spawn();
+    let mut c = Client::connect(&sock(d.dir.path()));
+    c.send(&ClientMsg::Ask {
+        conv: "c1".into(),
+        text: "hi".into(),
+        source: mono::protocol::Source::Typed,
+    });
+    match c.recv() {
+        ServerMsg::Error { conv, message } => {
+            assert_eq!(conv.as_deref(), Some("c1"));
+            assert_eq!(message, "not ready");
+        }
+        other => panic!("expected error, got {other:?}"),
+    }
+}
+
+#[test]
+fn announce_broadcast() {
+    let d = spawn();
+    let p = sock(d.dir.path());
+    let mut a = Client::connect(&p);
+    let mut b = Client::connect(&p);
+    // Make sure both are registered before announcing.
+    a.send(&ClientMsg::Status);
+    b.send(&ClientMsg::Status);
+    assert!(matches!(a.recv(), ServerMsg::Status(_)));
+    assert!(matches!(b.recv(), ServerMsg::Status(_)));
+    a.send(&ClientMsg::Announce {
+        text: "timer done".into(),
+    });
+    for c in [&mut a, &mut b] {
+        assert_eq!(
+            c.recv(),
+            ServerMsg::Announce {
+                text: "timer done".into()
+            }
+        );
+    }
+}
+
+#[test]
+fn client_disconnect_is_survivable() {
+    let d = spawn();
+    let p = sock(d.dir.path());
+    drop(Client::connect(&p));
+    let mut a = Client::connect(&p);
+    a.send(&ClientMsg::Announce { text: "x".into() });
+    assert!(matches!(a.recv(), ServerMsg::Announce { .. }));
+}
+
+#[test]
+fn monoctl_status() {
+    let d = spawn();
+    let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), d.dir.path())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l.starts_with("uptime_s:")),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn monoctl_status_without_daemon() {
+    let dir = prepare();
+    let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), dir.path())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("monod isn't running"));
+}
+
+#[test]
+fn sigterm_removes_socket() {
+    let mut d = spawn();
+    let pid = d.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = d.child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(!sock(d.dir.path()).exists());
+}

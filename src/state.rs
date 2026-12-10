@@ -1,0 +1,107 @@
+//! Shared daemon state.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use tokio::sync::mpsc;
+
+use crate::config::{Config, Paths};
+use crate::protocol::{ServerMsg, StatusInfo};
+
+/// Daemon state, held in an `Rc` on the single-threaded runtime.
+///
+/// Never hold a `RefCell` borrow across an `.await`.
+pub struct State {
+    /// Loaded configuration.
+    pub config: Config,
+    /// XDG directories.
+    pub paths: Paths,
+    /// Start time, for uptime.
+    pub started: Instant,
+    /// Turns served per backend.
+    pub served: RefCell<BTreeMap<String, u64>>,
+    /// Outgoing channels of connected clients.
+    pub clients: RefCell<Vec<mpsc::Sender<ServerMsg>>>,
+}
+
+impl State {
+    /// Fresh state with no clients and nothing served.
+    #[must_use]
+    pub fn new(config: Config, paths: Paths) -> Self {
+        Self {
+            config,
+            paths,
+            started: Instant::now(),
+            served: RefCell::default(),
+            clients: RefCell::default(),
+        }
+    }
+
+    /// Snapshot for `status`. M0: the local slot and memory are not wired yet.
+    #[must_use]
+    pub fn status_info(&self) -> StatusInfo {
+        let llm = &self.config.llm;
+        let model = llm
+            .order
+            .first()
+            .and_then(|n| llm.providers.get(n))
+            .map(|p| p.model.clone())
+            .unwrap_or_default();
+        StatusInfo {
+            model,
+            slot_free: false,
+            memory_facts: 0,
+            rss_mb: rss_mb(),
+            uptime_s: self.started.elapsed().as_secs(),
+            served: self.served.borrow().clone(),
+        }
+    }
+
+    /// Send to every connected client, dropping closed ones. Full queues skip the message.
+    pub fn broadcast(&self, msg: &ServerMsg) {
+        self.clients.borrow_mut().retain(|tx| {
+            if tx.is_closed() {
+                return false;
+            }
+            let _ = tx.try_send(msg.clone());
+            true
+        });
+    }
+}
+
+/// Resident set size in MB from `/proc/self/status` (0 if unreadable).
+#[must_use]
+pub fn rss_mb() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_vmrss_kb(&s))
+        .map_or(0, |kb| u32::try_from(kb / 1024).unwrap_or(u32::MAX))
+}
+
+fn parse_vmrss_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vmrss() {
+        let s = "Name:\tmonod\nVmRSS:\t   20480 kB\nThreads:\t1\n";
+        assert_eq!(parse_vmrss_kb(s), Some(20480));
+        assert_eq!(parse_vmrss_kb("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn rss_is_nonzero() {
+        assert!(rss_mb() > 0);
+    }
+}
