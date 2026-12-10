@@ -256,6 +256,12 @@ async fn direct_answer() {
     let msgs = req["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[0]["role"], "system");
+    let system = msgs[0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("You can: play, pause, skip and check music")
+            && system.ends_with("Use 24-hour time (15:15)."),
+        "{system}"
+    );
     let user = msgs[1]["content"].as_str().unwrap();
     assert!(user.starts_with("<context>\ntime: "), "{user}");
     assert!(user.contains("location: Lisbon\n"), "{user}");

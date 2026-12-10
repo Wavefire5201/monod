@@ -142,7 +142,7 @@ impl AgentCtx {
         }
         Self {
             router,
-            system: system_prompt(&[]),
+            system: system_prompt(&config.profile, &tools.capabilities()),
             schemas: Value::Array(tools.schemas()),
             tools,
             tool_ctx,
@@ -380,7 +380,8 @@ impl Run<'_> {
     ) -> Result<(Vec<Value>, String), TurnError> {
         let ctx = self.ctx;
         let now = (ctx.tool_ctx.clock)();
-        let block = context_block(&now, ctx.location.as_deref(), None, &[]);
+        let clock = ctx.tool_ctx.config.profile.clock;
+        let block = context_block(&now, clock, ctx.location.as_deref(), None, &[]);
         tracing::debug!(conv = self.conv, text, "ask");
         let mut msgs = vec![json!({"role": "user", "content": user_message(&block, text)})];
         if let Some((reply, call)) = self.fast(text).await? {
