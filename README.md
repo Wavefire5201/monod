@@ -38,7 +38,7 @@ present, otherwise `gtk-launch`. `monoctl doctor` checks all of them.
 
 Copy `examples/config.toml` to `~/.config/mono/config.toml` and edit. Every key has a default.
 Providers are tried in `llm.order`; the first with a free slot (`GET /slots`) serves the turn, and
-a first-token timeout retries once on the next one. A provider's key comes from `key_file` or
+a first-token timeout retries once on the next one (the last one waits up to the turn timeout). A provider's key comes from `key_file` or
 `key_env`; key files must not be group or world readable.
 
 ## Use
