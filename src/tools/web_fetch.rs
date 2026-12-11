@@ -11,7 +11,7 @@ use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema}
 use crate::net;
 use crate::safety::{Promotion, web_url};
 
-/// Most body bytes read off the wire.
+/// Most body bytes read off the wire; the rest of a longer page is not read.
 const MAX_BODY: usize = 2 << 20;
 /// Most HTML bytes parsed (ruling #38): a 2 MiB parse peaked at +44-47 MB RSS, 1 MiB at
 /// +20-22 MB (`html_text::tests::parse_rss_delta`).
@@ -44,21 +44,39 @@ fn host(args: &Value) -> Option<String> {
     url.host_str().map(str::to_owned)
 }
 
+/// What a `Content-Type` says the body is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Html,
+    Plain,
+    Other,
+}
+
+fn kind(content_type: &str) -> Kind {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    if mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+    {
+        Kind::Html
+    } else if mime.eq_ignore_ascii_case("text/plain") {
+        Kind::Plain
+    } else {
+        Kind::Other
+    }
+}
+
 /// Fetches `url` and returns `"{title}\n{final url}\n\n{text}"` (no title line without one), cut
 /// to [`MAX_CHARS`]. The header names the final URL: `Taint::note` takes the result as seen
 /// text, so it vouches for re-reading only the page that was actually fetched.
 async fn read(ctx: &ToolCtx, url: &str) -> Result<ToolOutput, ToolError> {
     let url = web_url(url)?;
-    let got = net::get_capped(ctx, &url, MAX_BODY, TIMEOUT).await?;
-    let mime = got
-        .content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let page = match mime.as_str() {
-        "text/html" | "application/xhtml+xml" => {
+    // The type is checked before any body is read, and a long page is cut, not refused.
+    let got = net::get_prefix(ctx, &url, MAX_BODY, TIMEOUT, |_, ct| match kind(ct) {
+        Kind::Other => Err(ToolError::Refused(NOT_TEXT.into())),
+        Kind::Html | Kind::Plain => Ok(()),
+    })
+    .await?;
+    let page = match kind(&got.content_type) {
+        Kind::Html => {
             let mut body = got.body;
             body.truncate(MAX_HTML);
             // Off the single-threaded runtime (ruling #38): the DOM peaks near twenty times
@@ -68,11 +86,11 @@ async fn read(ctx: &ToolCtx, url: &str) -> Result<ToolOutput, ToolError> {
                 .await
                 .map_err(|e| ToolError::Failed(format!("parsing: {e}")))?
         }
-        "text/plain" => PageText {
+        Kind::Plain => PageText {
             title: None,
             text: String::from_utf8_lossy(&got.body).into_owned(),
         },
-        _ => return Err(ToolError::Refused(NOT_TEXT.into())),
+        Kind::Other => return Err(ToolError::Refused(NOT_TEXT.into())),
     };
     let fin = &got.final_url;
     let title = page.title.map(|t| t + "\n").unwrap_or_default();
@@ -185,8 +203,13 @@ mod tests {
             "<title>Late</title><p>early</p><script>{}</script><p>late</p>",
             "x".repeat(1_200_000)
         );
+        let huge = format!(
+            "<title>Huge</title><p>early</p><script>{}</script><p>late</p>",
+            "x".repeat(2_500_000)
+        );
         let app = Router::new()
             .route("/late", get(page(HTML, late)))
+            .route("/huge", get(page(HTML, huge)))
             .route("/article", get(page(HTML, ARTICLE.into())))
             .route("/injected", get(page(HTML, INJECTED.into())))
             .route("/big", get(page("TEXT/HTML", big)))
@@ -346,6 +369,51 @@ mod tests {
             .unwrap();
         assert!(o.text.ends_with("\n\nearly"), "{:?}", o.text);
         assert!(!o.text.contains("xxx"));
+    }
+
+    #[tokio::test]
+    async fn html_past_the_wire_cap_is_read_in_part() {
+        // 2.5 MB is over the 2 MiB wire cap: the first 2 MiB are read, the first 1 MiB parsed.
+        let (_, base) = serve().await;
+        let url = base.join("/huge").unwrap();
+        let o = fetch(&exempt(&base), url.as_str()).await.unwrap();
+        assert_eq!(o.text, format!("Huge\n{url}\n\nearly"));
+    }
+
+    #[tokio::test]
+    async fn big_pdf_is_refused_before_its_body() {
+        // A raw server: headers for a 5 MB PDF, then the body only if the client stays.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = [0_u8; 1024];
+            let _ = s.read(&mut req).await;
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\
+                  Content-Length: 5000000\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = [0_u8; 64];
+            let gone = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                matches!(s.read(&mut buf).await, Ok(0) | Err(_))
+            });
+            if gone.await.unwrap_or(false) {
+                return 0;
+            }
+            s.write_all(&vec![b'%'; 5_000_000])
+                .await
+                .map_or(0, |()| 5_000_000)
+        });
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            fetch(&exempt(&base), base.as_str()).await,
+            Err(refused("That page isn't text."))
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(server.await.unwrap(), 0, "the body was sent");
     }
 
     #[tokio::test]
