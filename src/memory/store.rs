@@ -385,6 +385,12 @@ impl Store {
                 for row in st.query_map([id], |r| r.get::<_, i64>(0))? {
                     entities.insert(row?);
                 }
+                let mut st =
+                    tx.prepare("SELECT subj_id, obj_id FROM relations WHERE fact_id = ?1")?;
+                for row in st.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? {
+                    let (subj, obj) = row?;
+                    entities.extend([subj, obj]);
+                }
             }
             tx.execute(
                 "UPDATE episodes SET summary = NULL
@@ -812,6 +818,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(summaries, "c2=-,c3=Talked about music.");
+    }
+
+    #[test]
+    fn forget_drops_entities_only_in_relations() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .insert_fact(&new("Mei is the user's sister"), t(0))
+            .unwrap();
+        s.conn()
+            .execute_batch(&format!(
+                "INSERT INTO entities(id, name, kind) VALUES (10, 'Mei', 'person');
+                 INSERT INTO relations(subj_id, pred, obj_id, valid_from, fact_id)
+                     VALUES (10, 'sister_of', 1, 0, {id});"
+            ))
+            .unwrap();
+        s.forget(&[id], t(1)).unwrap();
+        let names: String = s
+            .conn()
+            .query_row("SELECT group_concat(name, ',') FROM entities", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(names, "user");
     }
 
     #[test]
