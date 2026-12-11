@@ -397,7 +397,9 @@ fn key_path(dir: &Path) -> PathBuf {
 #[test]
 fn doctor_prints_a_config_line() {
     let d = spawn();
+    // An empty PATH: doctor must not find, let alone run, a real `monoline`.
     let out = env_cmd(env!("CARGO_BIN_EXE_monoctl"), d.dir.path())
+        .env("PATH", d.dir.path().join("nobin"))
         .arg("doctor")
         .output()
         .unwrap();

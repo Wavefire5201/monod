@@ -722,7 +722,7 @@ mod taint_tests {
     use crate::agent::wrap_untrusted;
     use crate::conversation::{TOOL_RESULT_MAX, commit};
     use crate::tools::testing::{EchoAct, EchoPage};
-    use crate::tools::{EchoConfirm, Tool, ToolCtx, ToolFuture, ToolOutput};
+    use crate::tools::{EchoConfirm, RESOLVED, Registry, Tool, ToolCtx, ToolFuture, ToolOutput};
 
     /// Read tool promoted unless its `url` was seen, like `web_fetch`.
     struct Fetch;
@@ -836,6 +836,179 @@ mod taint_tests {
             effective_tier(&Fetch, "get", &get("d.org/w"), &ctx),
             Tier::Confirm
         );
+    }
+
+    /// Spec 12.2 under taint, over every action of the 15-tool set: the promoted calls become
+    /// Confirm; every other call keeps the tier it has without taint.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn promotion_table() {
+        let r = Registry::default_v1();
+        let tainted = Taint::tainted_by("web:test");
+        let clean = Taint::default();
+        let link = json!({"host": "a.org", "role": "link", "name": "More"});
+        let u = "https://unseen.example/x";
+        let call = |tool: &str, args: Value| {
+            let t = r.get(tool).unwrap();
+            (
+                effective_tier(t, args["action"].as_str().unwrap(), &args, &tainted),
+                effective_tier(t, args["action"].as_str().unwrap(), &args, &clean),
+            )
+        };
+        // Promoted: (tool, args) -> Confirm under taint.
+        let promoted = [
+            ("browser", json!({"action": "open", "url": u})),
+            ("browser", json!({"action": "search", "query": "q"})),
+            (
+                "browser",
+                json!({"action": "click", "ref": "e1", RESOLVED: link}),
+            ),
+            (
+                "browser",
+                json!({"action": "type", "ref": "e1", "text": "t"}),
+            ),
+            ("browser", json!({"action": "read", "url": u})),
+            ("web_fetch", json!({"action": "read", "url": u})),
+            ("display", json!({"action": "show_image", "url": u})),
+            ("display", json!({"action": "play_video", "url": u})),
+            ("clipboard", json!({"action": "set", "text": "t"})),
+            ("notify", json!({"action": "send", "title": "t"})),
+            ("files", json!({"action": "open", "path": "a.txt"})),
+            (
+                "files",
+                json!({"action": "write", "path": "a.txt", "text": "t"}),
+            ),
+            ("windows", json!({"action": "close", "name": "x"})),
+        ];
+        let mut named = Vec::new();
+        for (tool, args) in &promoted {
+            let (t, c) = call(tool, args.clone());
+            assert_eq!(t, Tier::Confirm, "{tool} {args}");
+            named.push((
+                tool.to_string(),
+                args["action"].as_str().unwrap().to_owned(),
+            ));
+            // The click is an Act-tier call only without taint; the rest keep their base tier.
+            assert!(c <= Tier::Confirm, "{tool} {args}");
+        }
+        assert_eq!(
+            call(
+                "browser",
+                json!({"action": "click", "ref": "e1", RESOLVED: link})
+            ),
+            (Tier::Confirm, Tier::Act),
+            "a known link ref is Act clean, Confirm tainted"
+        );
+        // Unpromoted, base tier unchanged under taint.
+        let kept = [
+            (
+                "display",
+                json!({"action": "show_image", "query": "cats"}),
+                Tier::Act,
+            ),
+            ("display", json!({"action": "close"}), Tier::Act),
+            ("browser", json!({"action": "read"}), Tier::Read),
+            ("browser", json!({"action": "tabs"}), Tier::Read),
+            (
+                "browser",
+                json!({"action": "scroll", "direction": "down"}),
+                Tier::Act,
+            ),
+            ("browser", json!({"action": "back"}), Tier::Act),
+            (
+                "apps",
+                json!({"action": "launch", "name": "Firefox"}),
+                Tier::Act,
+            ),
+            ("apps", json!({"action": "list"}), Tier::Read),
+            ("windows", json!({"action": "list"}), Tier::Read),
+            (
+                "windows",
+                json!({"action": "focus", "name": "x"}),
+                Tier::Act,
+            ),
+            (
+                "windows",
+                json!({"action": "float", "name": "x"}),
+                Tier::Act,
+            ),
+            (
+                "windows",
+                json!({"action": "fullscreen", "name": "x"}),
+                Tier::Act,
+            ),
+            (
+                "windows",
+                json!({"action": "move_to_workspace", "name": "x", "workspace": 2}),
+                Tier::Act,
+            ),
+            (
+                "web_search",
+                json!({"action": "search", "query": "q"}),
+                Tier::Read,
+            ),
+            ("files", json!({"action": "find", "query": "q"}), Tier::Read),
+            (
+                "files",
+                json!({"action": "read", "path": "a.txt"}),
+                Tier::Read,
+            ),
+            ("clipboard", json!({"action": "get"}), Tier::Read),
+            (
+                "media",
+                json!({"action": "control", "command": "pause"}),
+                Tier::Act,
+            ),
+            (
+                "media",
+                json!({"action": "volume", "change": "up"}),
+                Tier::Act,
+            ),
+            ("desktop", json!({"action": "dnd"}), Tier::Act),
+            (
+                "desktop",
+                json!({"action": "launcher_search", "text": "x"}),
+                Tier::Act,
+            ),
+            (
+                "desktop",
+                json!({"action": "brightness", "step": 10}),
+                Tier::Act,
+            ),
+            ("timer", json!({"action": "set", "seconds": 60}), Tier::Act),
+            ("timer", json!({"action": "list"}), Tier::Read),
+            ("timer", json!({"action": "cancel"}), Tier::Act),
+            ("weather", json!({"action": "now"}), Tier::Read),
+            ("weather", json!({"action": "forecast"}), Tier::Read),
+            ("system", json!({"action": "status"}), Tier::Read),
+            ("screen", json!({"action": "describe"}), Tier::Read),
+        ];
+        for (tool, args, base) in &kept {
+            let (t, c) = call(tool, args.clone());
+            assert_eq!((t, c), (*base, *base), "{tool} {args}");
+            named.push((
+                tool.to_string(),
+                args["action"].as_str().unwrap().to_owned(),
+            ));
+        }
+        // Every action of every tool is in one table or the other.
+        for (tool, action) in r.all_actions() {
+            assert!(
+                named.contains(&(tool.to_owned(), action.to_owned())),
+                "{tool}.{action} is not in the promotion table"
+            );
+        }
+        // A seen URL is not promoted.
+        let seen = Taint::from_history(&history(&[tool_msg(&wrap_untrusted(
+            "web:search",
+            u,
+            true,
+        ))]));
+        for tool in ["web_fetch", "browser"] {
+            let t = r.get(tool).unwrap();
+            let a = json!({"action": "read", "url": u});
+            assert_eq!(effective_tier(t, "read", &a, &seen), Tier::Read, "{tool}");
+        }
     }
 
     #[test]

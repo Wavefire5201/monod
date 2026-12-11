@@ -430,41 +430,6 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Current weather and a short forecast for the user's location or a named place.",
-      "name": "weather",
-      "parameters": {
-        "additionalProperties": false,
-        "properties": {
-          "action": {
-            "description": "now: current conditions; forecast: the coming days.",
-            "enum": [
-              "now",
-              "forecast"
-            ],
-            "type": "string"
-          },
-          "days": {
-            "description": "For action=forecast: number of days (default 3).",
-            "format": "uint8",
-            "maximum": 7,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "place": {
-            "description": "City or place name; omit for the user's own location.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "action"
-        ],
-        "type": "object"
-      }
-    },
-    "type": "function"
-  },
-  {
-    "function": {
       "description": "Set, list or cancel timers and reminders; a timer speaks up when it is done.",
       "name": "timer",
       "parameters": {
@@ -501,6 +466,41 @@ expression: pretty
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Current weather and a short forecast for the user's location or a named place.",
+      "name": "weather",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "now: current conditions; forecast: the coming days.",
+            "enum": [
+              "now",
+              "forecast"
+            ],
+            "type": "string"
+          },
+          "days": {
+            "description": "For action=forecast: number of days (default 3).",
+            "format": "uint8",
+            "maximum": 7,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "place": {
+            "description": "City or place name; omit for the user's own location.",
+            "type": "string"
           }
         },
         "required": [

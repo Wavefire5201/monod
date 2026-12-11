@@ -226,11 +226,36 @@ mod tests {
         let s = count_tokens(&schema_json());
         eprintln!(
             "system prompt tokens: {} for austin, {p} with name and 5 facts (max 1200); \
-             schema tokens: {s} (max 2500)",
+             schema tokens: {s} (max 2300, the M2 set; M3 adds `memory` within 2500)",
             count_tokens(&v1(&austin()))
         );
         assert!(p <= 1200, "system prompt {p} tokens");
-        assert!(s <= 2500, "schemas {s} tokens");
+        assert!(s <= 2300, "schemas {s} tokens");
+        assert_eq!(Registry::default_v1().schemas().len(), 15);
+    }
+
+    /// Per-tool schema caps of the M2 plan (ruling #4).
+    #[test]
+    fn per_tool_budget() {
+        let caps = [
+            ("windows", 150),
+            ("browser", 240),
+            ("display", 150),
+            ("files", 175),
+            ("desktop", 175),
+            ("web_search", 100),
+            ("web_fetch", 90),
+            ("notify", 110),
+            ("clipboard", 100),
+            ("screen", 95),
+        ];
+        let mut report = Vec::new();
+        for (name, cap) in caps {
+            let n = crate::tools::tool_tokens(name);
+            report.push(format!("{name} {n}/{cap}"));
+            assert!(n <= cap, "{name} schema is {n} tokens (max {cap})");
+        }
+        eprintln!("per-tool schema tokens: {}", report.join(", "));
     }
 
     #[test]

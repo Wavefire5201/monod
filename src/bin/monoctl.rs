@@ -292,11 +292,14 @@ enum Check {
     /// Optional and absent; does not fail the run.
     Missing(String),
     Fail(String),
+    /// Neither good nor bad: printed as is (`yes`/`no`).
+    Info(&'static str),
 }
 
 impl std::fmt::Display for Check {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (word, why) = match self {
+            Self::Info(s) => return f.write_str(s),
             Self::Ok(s) => ("ok", s),
             Self::Missing(s) => ("missing", s),
             Self::Fail(s) => ("fail", s),
@@ -378,7 +381,71 @@ async fn run_checks() -> Vec<(String, Check)> {
         out.push((tool.into(), tool_check(&[tool])));
     }
     out.push(("launcher".into(), tool_check(&["uwsm", "gtk-launch"])));
+    for tool in [
+        "imv", "mpv", "yt-dlp", "grim", "wl-copy", "wl-paste", "xdg-open",
+    ] {
+        out.push((tool.into(), tool_check(&[tool])));
+    }
+    out.push((
+        "agent-browser".into(),
+        tool_check(&[&cfg.browser.agent_browser]),
+    ));
+    out.push((
+        "browser engine".into(),
+        tool_check(&[cfg.browser.engine.as_os_str()]),
+    ));
+    out.push(("hyprland".into(), check_hyprland().await));
+    out.push(("monoline".into(), check_monoline().await));
+    out.push(("local vision".into(), check_vision(&cfg).await));
     out
+}
+
+/// The Hyprland socket answers `j/version`; no socket is `missing`, a broken one `fail`.
+async fn check_hyprland() -> Check {
+    use mono::hypr::{Hypr, HyprError};
+    match Hypr::from_env().request("j/version").await {
+        Ok(reply) => match serde_json::from_str::<Value>(&reply) {
+            Ok(v) => Check::Ok(v.get("tag").and_then(Value::as_str).unwrap_or("").into()),
+            Err(_) => Check::Fail("unexpected j/version reply".into()),
+        },
+        Err(HyprError::NoSocket) => Check::Missing("no socket".into()),
+        Err(HyprError::Io(_)) => Check::Missing("socket not answering".into()),
+        Err(e) => Check::Fail(e.to_string()),
+    }
+}
+
+/// `monoline ipc lock isLocked` prints `true` or `false`; its exit status means nothing.
+async fn check_monoline() -> Check {
+    use tokio::process::Command;
+    let run = Command::new("monoline")
+        .args(["ipc", "lock", "isLocked"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(TIMEOUT, run).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) if e.kind() == ErrorKind::NotFound => return Check::Missing(String::new()),
+        Ok(Err(e)) => return Check::Fail(e.kind().to_string()),
+        Err(_) => return Check::Fail("timed out".into()),
+    };
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "false" => Check::Ok("unlocked".into()),
+        "true" => Check::Ok("locked".into()),
+        s if s.contains("not found") => Check::Missing("monoline isn't running".into()),
+        _ => Check::Fail("unexpected reply".into()),
+    }
+}
+
+/// Whether the local model takes images (the `screen` tool needs it); informational.
+async fn check_vision(cfg: &Config) -> Check {
+    let Ok(client) = mono::llm::Client::new() else {
+        return Check::Info("no");
+    };
+    let yes = mono::llm::Router::new(client, cfg.llm.clone())
+        .local_vision()
+        .await;
+    Check::Info(if yes { "yes" } else { "no" })
 }
 
 /// `http://host/v1` to `http://host/slots`.
@@ -457,16 +524,22 @@ fn check_key_file(path: &Path) -> Check {
 }
 
 /// Looks `names` up on `$PATH` without running anything; the first hit is ok.
-fn tool_check(names: &[&str]) -> Check {
+fn tool_check<S: AsRef<std::ffi::OsStr>>(names: &[S]) -> Check {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for name in names {
-        let found = std::env::split_paths(&path).any(|d| {
-            std::fs::metadata(d.join(name))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        });
+        let name = name.as_ref();
+        let runs = |p: &Path| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        // A configured full path is checked as it is, not against `$PATH`.
+        let found = if Path::new(name).is_absolute() {
+            runs(Path::new(name))
+        } else {
+            std::env::split_paths(&path).any(|d| runs(&d.join(name)))
+        };
         if found {
             return Check::Ok(if names.len() > 1 {
-                (*name).into()
+                name.to_string_lossy().into_owned()
             } else {
                 String::new()
             });

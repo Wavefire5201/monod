@@ -953,19 +953,34 @@ async fn fast_failure_after_the_action_ends_the_turn() {
 const FAKE_KEY: &str = "sk-test-not-a-real-key";
 
 impl Daemon {
-    /// Runs `monoctl` in the daemon's temp environment with `stdin` piped in.
+    /// Runs `monoctl` in the daemon's temp environment with `stdin` piped in. `PATH` is a
+    /// directory of stubs, so doctor never runs a real `monoline` or finds real programs.
     async fn monoctl(&self, args: &[&str], stdin: &str) -> std::process::Output {
+        let bin = self.dir.path().join("stubbin");
+        stub_bin(&bin, ALL_STUBS, "false");
+        self.monoctl_env(args, stdin, &bin, &[]).await
+    }
+
+    /// [`Self::monoctl`] with `PATH` set to `path` and `env` added.
+    async fn monoctl_env(
+        &self,
+        args: &[&str],
+        stdin: &str,
+        path: &Path,
+        env: &[(&str, &Path)],
+    ) -> std::process::Output {
         use tokio::process::Command;
         let p = self.dir.path();
         let mut child = Command::new(env!("CARGO_BIN_EXE_monoctl"))
             .args(args)
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", path)
             .env("HOME", p.join("home"))
             .env("XDG_RUNTIME_DIR", p.join("run"))
             .env("XDG_CONFIG_HOME", p.join("config"))
             .env("XDG_STATE_HOME", p.join("state"))
             .env("XDG_CACHE_HOME", p.join("cache"))
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -979,6 +994,36 @@ impl Daemon {
             .await
             .expect("monoctl hung")
             .unwrap()
+    }
+}
+
+/// Programs the doctor looks for.
+const ALL_STUBS: &[&str] = &[
+    "imv",
+    "mpv",
+    "yt-dlp",
+    "grim",
+    "wl-copy",
+    "wl-paste",
+    "xdg-open",
+    "agent-browser",
+    "brave",
+    "monoline",
+];
+
+/// A directory of stub programs: empty executables, except `monoline`, which prints
+/// `monoline_says`. Nothing real runs.
+fn stub_bin(dir: &Path, names: &[&str], monoline_says: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    for n in names {
+        let body = if *n == "monoline" {
+            format!("#!/bin/sh\necho '{monoline_says}'\n")
+        } else {
+            String::new()
+        };
+        let f = dir.join(n);
+        std::fs::write(&f, body).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 
@@ -1087,6 +1132,141 @@ async fn doctor_reports_each_check() {
         assert!(line.contains("ok") || line.contains("missing"), "{line}");
     }
     assert!(!so.contains(FAKE_KEY) && !text(&out.stderr).contains(FAKE_KEY));
+}
+
+fn line<'a>(out: &'a str, name: &str) -> &'a str {
+    out.lines()
+        .find(|l| l.starts_with(&format!("{name}: ")))
+        .unwrap_or_else(|| panic!("no {name} line in:\n{out}"))
+}
+
+/// The desktop lines with every dependency stubbed: ok, the Hyprland socket missing, the
+/// lock query answered by the stub, and local vision from the fake's `/v1/models`.
+#[tokio::test]
+async fn doctor_reports_the_desktop_lines() {
+    let fake = Fake::start(Script::text(&["x"])).await;
+    fake.set_models(json!({"data": [{"id": "q", "input_modalities": ["text", "image"]}]}));
+    let d = spawn(&fake, 5.0);
+    let key = d.dir.path().join("cpa.key");
+    write_key(&key, FAKE_KEY, 0o600);
+    let stubs = d.dir.path().join("stubbin");
+    write_doctor_config(&d, &fake, &key);
+    let cfg = d.dir.path().join("config/mono/config.toml");
+    let text_cfg = std::fs::read_to_string(&cfg).unwrap();
+    let engine = format!("[browser]\nengine = \"{}/brave\"\n", stubs.display());
+    std::fs::write(&cfg, text_cfg + &engine).unwrap();
+    let out = d.monoctl(&["doctor"], "").await;
+    let so = text(&out.stdout);
+    for name in [
+        "imv",
+        "mpv",
+        "yt-dlp",
+        "grim",
+        "wl-copy",
+        "wl-paste",
+        "xdg-open",
+        "agent-browser",
+        "browser engine",
+    ] {
+        assert_eq!(line(&so, name), format!("{name}: ok"), "{so}");
+    }
+    assert!(
+        line(&so, "hyprland").starts_with("hyprland: missing"),
+        "{so}"
+    );
+    assert_eq!(line(&so, "monoline"), "monoline: ok (unlocked)", "{so}");
+    assert_eq!(line(&so, "local vision"), "local vision: yes", "{so}");
+}
+
+/// With nothing installed every program is `missing`, the run still succeeds, and local
+/// vision says `no`.
+#[tokio::test]
+async fn doctor_marks_absent_programs_missing() {
+    let fake = Fake::start(Script::text(&["x"])).await;
+    let d = spawn(&fake, 5.0);
+    let key = d.dir.path().join("cpa.key");
+    write_key(&key, FAKE_KEY, 0o600);
+    write_doctor_config(&d, &fake, &key);
+    let cfg = d.dir.path().join("config/mono/config.toml");
+    let mut text_cfg = std::fs::read_to_string(&cfg).unwrap();
+    text_cfg += "[browser]\nengine = \"/nonexistent/brave\"\n";
+    std::fs::write(&cfg, text_cfg).unwrap();
+    let empty = d.dir.path().join("emptybin");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = d.monoctl_env(&["doctor"], "", &empty, &[]).await;
+    let so = text(&out.stdout);
+    assert!(out.status.success(), "{so}");
+    for name in [
+        "imv",
+        "mpv",
+        "yt-dlp",
+        "grim",
+        "wl-copy",
+        "wl-paste",
+        "xdg-open",
+        "agent-browser",
+        "hyprland",
+        "monoline",
+    ] {
+        assert!(
+            line(&so, name).starts_with(&format!("{name}: missing")),
+            "{so}"
+        );
+    }
+    assert!(
+        line(&so, "browser engine").starts_with("browser engine: missing"),
+        "{so}"
+    );
+    assert_eq!(line(&so, "local vision"), "local vision: no", "{so}");
+}
+
+/// The Hyprland line sends `j/version` to the socket in the environment; a stub monoline
+/// that says it is locked, and one that is not running.
+#[tokio::test]
+async fn doctor_asks_hyprland_for_its_version() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    let fake = Fake::start(Script::text(&["x"])).await;
+    let d = spawn(&fake, 5.0);
+    let key = d.dir.path().join("cpa.key");
+    write_key(&key, FAKE_KEY, 0o600);
+    write_doctor_config(&d, &fake, &key);
+    let sock_dir = d.dir.path().join("run/hypr/sig");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    let l = UnixListener::bind(sock_dir.join(".socket.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut req = String::new();
+        let mut buf = [0u8; 64];
+        let n = c.read(&mut buf).unwrap();
+        req.push_str(&String::from_utf8_lossy(&buf[..n]));
+        c.write_all(br#"{"tag":"v0.57.2","commit":"x"}"#).unwrap();
+        req
+    });
+    let bin = d.dir.path().join("lockedbin");
+    stub_bin(&bin, ALL_STUBS, "true");
+    let sig = Path::new("sig");
+    let out = d
+        .monoctl_env(
+            &["doctor"],
+            "",
+            &bin,
+            &[("HYPRLAND_INSTANCE_SIGNATURE", sig)],
+        )
+        .await;
+    let so = text(&out.stdout);
+    assert_eq!(server.join().unwrap(), "j/version");
+    assert_eq!(line(&so, "hyprland"), "hyprland: ok (v0.57.2)", "{so}");
+    assert_eq!(line(&so, "monoline"), "monoline: ok (locked)", "{so}");
+    // monoline running nothing: its ipc says so and exits 0.
+    let gone = d.dir.path().join("gonebin");
+    stub_bin(&gone, ALL_STUBS, "Target not found.");
+    let out = d.monoctl_env(&["doctor"], "", &gone, &[]).await;
+    let so = text(&out.stdout);
+    assert!(
+        line(&so, "monoline").starts_with("monoline: missing"),
+        "{so}"
+    );
 }
 
 #[tokio::test]

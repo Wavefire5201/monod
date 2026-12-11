@@ -6,7 +6,29 @@ Clients (a voice overlay, `monoctl`) talk to `monod` over a per-user unix socket
 agent loop that calls tools through a local OpenAI-compatible model server, falling back to a
 second provider.
 
-Tools: `media` (playerctl, wpctl), `apps`, `weather` (Open-Meteo), `timer` (systemd user timers).
+## Tools
+
+Fifteen tools, in prompt order. Tier is what the action costs (`read` and `act` run at once,
+`confirm` asks a spoken yes/no first); once outside text is in context (a page, a file, the
+clipboard, a screenshot), the actions marked `*` are asked first too.
+
+| Tool | Actions (tier) |
+| --- | --- |
+| `media` | control, volume (act) |
+| `apps` | launch (act), list (read) |
+| `windows` | list (read); focus, move_to_workspace, fullscreen, float (act); close (confirm) |
+| `browser` | open\*, search\*, scroll, back (act); read\*, tabs (read); click\* (act; confirm on a submit or an unknown ref); type (confirm) |
+| `web_search` | search (read) |
+| `web_fetch` | read (read, \* for a URL not seen yet) |
+| `display` | show_image\*, play_video\* (act; \* with a URL), close (act) |
+| `files` | find, read (read); open\* (act); write (confirm) |
+| `clipboard` | get (read); set\* (act) |
+| `notify` | send\* (act) |
+| `desktop` | launcher_search, dnd, brightness (act), through monoline |
+| `timer` | set, cancel (act), list (read) |
+| `weather` | now, forecast (read) |
+| `system` | status (read) |
+| `screen` | describe (read); only when the local model takes images |
 
 ## Build
 
@@ -18,6 +40,8 @@ cargo build --release   # target/release/{monod,monoctl}
 
 - `playerctl`, `wpctl`, `notify-send` and `systemd-run`. `uwsm` launches apps when present,
   otherwise `gtk-launch`.
+- `imv` (pictures), `mpv` and `yt-dlp` (video), `wl-clipboard` (`wl-copy`, `wl-paste`) and
+  `xdg-utils` (`xdg-open`) for `display`, `clipboard`, `files.open` and `browser.open`.
 - `/usr/bin/brave` for the browser tool's headless agent profile (`[browser] engine`).
 - [agent-browser](https://github.com/vercel-labs/agent-browser) 0.45.0 on `PATH`
   (`[browser] agent_browser`). Either install `agent-browser-bin` from the AUR, or, without root, download the
@@ -30,7 +54,21 @@ cargo build --release   # target/release/{monod,monoctl}
   screenshot is only ever sent to the provider named `local` with a loopback IP in its URL; any
   other gets a line saying it can't.
 
-`monoctl doctor` checks the tools in the first item.
+`monoctl doctor` checks the programs above (a missing one is `missing`, not a failure), the
+Hyprland socket (a `j/version` request), `monoline ipc lock isLocked`, and whether the local model
+takes images (`local vision: yes`/`no`, informational).
+
+### Display window rule
+
+`display` opens `imv` and `mpv` with the Wayland app id `mono-display` and leaves their placement
+to the compositor. Add a rule that floats and centres that class, for example in Hyprland Lua:
+
+```lua
+hl.window_rule({ match = { class = "^mono-display$" }, float = true, center = true,
+                 size = "monitor_w*0.6 monitor_h*0.6" })
+```
+
+Without it the viewer opens tiled.
 
 ## Install
 

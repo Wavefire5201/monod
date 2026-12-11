@@ -12,11 +12,67 @@ and other clients speak JSON lines to it over a unix socket.
 - `agent`: the model/tool round loop.
 - `llm`: streaming OpenAI-compatible client (`sse`) and the router that picks a provider.
 - `prompt`: fixed system prompt and tool schemas, plus a per-turn context block.
-- `tools`: `Tool` trait, registry, command runner and the tools themselves (`media`, `apps`,
-  `weather`, `timer`).
-- `safety`: action tiers `Read | Act | Confirm | Never`; every tool action declares one.
+- `hypr`: the Hyprland socket (`$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`), one request per
+  connection: `j/clients`, `j/monitors`, `/dispatch`. `Hypr::none()` in every in-process context;
+  only `monod` reads the environment.
+- `net`: public-address HTTP. Resolves names itself, refuses loopback, private, link-local, CGNAT,
+  ULA and unspecified answers at every hop, pins the connection to the checked addresses, and caps
+  bodies on the wire without decompressing.
+- `tools`: `Tool` trait, registry, command runner and the 15 tools (see below), plus `detach`
+  (GUI children through `systemd-run --user`) and `html_text`.
+- `safety`: action tiers `Read | Act | Confirm | Never`; every tool action declares one. Also
+  taint, URL and path guards.
 - `config`, `secret`, `state`, `text`, `telemetry`: config and XDG paths, secret strings that never
   print, shared daemon state, text sanitising, logging.
+
+## Tools and tiers
+
+Registration order is prompt order: `media`, `apps`, `windows`, `browser`, `web_search`,
+`web_fetch`, `display`, `files`, `clipboard`, `notify`, `desktop`, `timer`, `weather`, `system`,
+`screen`. The prompt is about 700 tokens and the schemas about 2,050 (budgets 1,200 and 2,300;
+`memory` in M3 takes the rest of 2,500), and tests hold both, plus a cap per tool.
+
+Base tiers: `read` and `act` run at once, `confirm` asks. `windows.close`, `browser.type` and
+`files.write` are always confirm; `browser.click` is confirm for a submit-like element or a ref
+the last snapshot doesn't know. See the README for the table.
+
+`desktop` is always registered, even without monoline (it then says monoline isn't running), so
+the schemas stay byte-stable. This deviates from spec 16, which leaves it "out of the enum"
+(R5). `screen` is the exception: decided once at startup, last in the order, so its absence
+changes only the tail.
+
+## Taint
+
+Bulk outside text (`browser.read`, `web_fetch`, `web_search`, `files.read`, `clipboard.get`,
+`screen.describe`) is wrapped in `<untrusted source="..." kind="content">` (`<`, `>` and `"`
+escaped, so it can't close the wrapper) and taints the conversation. Short metadata (window
+titles, media titles, app names) is wrapped but doesn't taint. Taint is recomputed each turn from
+the history and lasts while the tainting result is in it, even truncated to 1,500 characters;
+`end` clears it.
+
+While tainted, `effective_tier` raises these `act` and `read` calls to `confirm`, each question
+naming the effect: `browser.open`, `search`, `click`, `type`, `browser.read` and `web_fetch.read`
+of a URL not seen earlier in the conversation (the user's words and outside text vouch for a
+URL; the model's own tool arguments don't), `display.show_image` and `play_video` with a
+`url`, `clipboard.set`, `notify.send`, `files.open`. A `display` `query`, `apps.launch`, media,
+windows (but `close`), timers, weather, `system` and `desktop` keep their base tier. No tool sends data to an
+arbitrary URL except through a promoted action.
+
+Tests: `promotion_table` (`src/safety.rs`) pins this over all 15 tools, and
+`confirm_questions_are_one_sentence` (`src/tools/mod.rs`) checks every asking action's question
+with hostile titles and names.
+
+## Files and display
+
+`files.open` hands a file to `xdg-open` only when it passes the allowlist and dot rules, is not
+executable or exec-capable (magic bytes, markers, playlists), and `xdg-mime query filetype`
+names one of 34 exact MIME types (images, audio, video, PDF, text, office documents); anything else is
+refused. `files.write` creates or appends text under `[files] write` only.
+
+`display` runs `imv` or `mpv` as a transient unit with the app id `mono-display`, one at a
+time; a window rule floats and centres that class (README). imv shell-expands its window title,
+so mono passes no `-w`: no text a page, search or file chose reaches a viewer's argv beyond the
+absolute target path.
 
 ## Socket and protocol
 
@@ -71,7 +127,7 @@ runs, the focused monitor must be on (DPMS), no `hyprlock` may be in `/proc`, an
 `monoline ipc lock isLocked` must print `false`. The JPEG goes to `$XDG_RUNTIME_DIR/mono/screen-<n>.jpg`
 (tmpfs, 0700) and is deleted right after it is read. Startup also removes any left behind.
 
-Pixels never leave the machine. Only the provider named `local` whose URL host is a loopback IP
+Pixels never leave the machine (R17: screenshots stay local). Only the provider named `local` whose URL host is a loopback IP
 gets the image; any other provider, including a fallback mid-turn, gets "The screenshot can't
 be sent to the cloud model." in its place, and history never holds an image. The local model's
 own reply about the screen is ordinary conversation history, though, so its words can reach a

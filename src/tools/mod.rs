@@ -448,8 +448,8 @@ impl Registry {
             Box::new(clipboard::Clipboard),
             Box::new(notify::Notify),
             Box::new(desktop::Desktop),
-            Box::new(weather::Weather::default()),
             Box::new(timer::Timer::from_env()),
+            Box::new(weather::Weather::default()),
             Box::new(system::System::default()),
         ]);
         if features.screen {
@@ -623,8 +623,40 @@ mod tests {
         Registry::new(vec![Box::new(Dummy), Box::new(Other)])
     }
 
+    /// Prompt order of the M2 set; `screen` is last so its absence changes only the tail.
+    #[test]
+    fn m2_registration_order() {
+        let r = Registry::default_v1();
+        let names: Vec<_> = r.capabilities().iter().map(|c| c.0).collect();
+        assert_eq!(
+            names,
+            [
+                "media",
+                "apps",
+                "windows",
+                "browser",
+                "web_search",
+                "web_fetch",
+                "display",
+                "files",
+                "clipboard",
+                "notify",
+                "desktop",
+                "timer",
+                "weather",
+                "system",
+                "screen"
+            ]
+        );
+        assert_eq!(r.schemas().len(), 15);
+    }
+
     #[test]
     fn every_action_has_tier() {
+        let all = Registry::default_v1();
+        let tools: std::collections::BTreeSet<_> =
+            all.all_actions().iter().map(|(t, _)| *t).collect();
+        assert_eq!(tools.len(), 15, "{tools:?}");
         for (tool, action) in Registry::default_v1().all_actions() {
             let t = Registry::default_v1()
                 .get(tool)
@@ -840,7 +872,7 @@ mod tests {
     }
 
     /// Every registered confirm-tier action, and every action taint promotes to confirm, asks
-    /// one sentence ending in `?`. Task 19 extends the sample arguments for the M2 tools.
+    /// one sentence ending in `?`. The sample arguments carry what `prepare` would resolve.
     #[test]
     fn confirm_questions_are_one_sentence() {
         let mut r = Registry::default_v1();
@@ -909,24 +941,27 @@ mod tests {
             checked.contains(&"windows.close".to_owned()),
             "windows.close not checked: {checked:?}"
         );
-        for promoted in [
-            "notify.send",
-            "clipboard.set",
-            "web_fetch.read",
-            "browser.open",
-            "browser.search",
-            "browser.click",
-            "browser.type",
-            "files.write",
-            "files.open",
-            "display.show_image",
-            "display.play_video",
-        ] {
-            assert!(
-                checked.contains(&promoted.to_owned()),
-                "{promoted} not checked: {checked:?}"
-            );
-        }
+        // Exactly the asking actions, so neither a silent skip nor a new unchecked one passes.
+        checked.sort();
+        assert_eq!(
+            checked,
+            [
+                "browser.click",
+                "browser.open",
+                "browser.read",
+                "browser.search",
+                "browser.type",
+                "clipboard.set",
+                "display.play_video",
+                "display.show_image",
+                "echo_confirm.run",
+                "files.open",
+                "files.write",
+                "notify.send",
+                "web_fetch.read",
+                "windows.close",
+            ]
+        );
     }
 
     #[test]
