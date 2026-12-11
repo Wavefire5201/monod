@@ -380,6 +380,18 @@ impl FileGuard {
         matched_root(&self.write, canon).is_some_and(|r| self.screen(r, canon).is_ok())
     }
 
+    /// The read root a checked path lies under, for opening it beneath that root.
+    #[must_use]
+    pub fn read_root(&self, canon: &Path) -> Option<&Path> {
+        matched_root(&self.allow, canon)
+    }
+
+    /// The write root a checked path lies under, for creating or appending beneath it.
+    #[must_use]
+    pub fn write_root(&self, canon: &Path) -> Option<&Path> {
+        matched_root(&self.write, canon)
+    }
+
     /// `~` expanded; a relative path joined onto the first of `roots`.
     fn absolute(
         &self,
