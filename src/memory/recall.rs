@@ -75,6 +75,10 @@ const HOP_BONUS: f64 = 1.0 / 66.0;
 /// The recency boost for a fact that became true just now.
 const RECENCY: f64 = 0.003;
 
+/// Taken off a fact that has ended (seen only when the query asks about the past), so a
+/// current fact of similar strength ranks first: the whole recency boost.
+const ENDED_PENALTY: f64 = RECENCY;
+
 /// The recency boost halves every this many days.
 const HALF_LIFE_DAYS: f64 = 90.0;
 
@@ -423,7 +427,12 @@ pub fn recall(
             #[allow(clippy::cast_precision_loss, reason = "days, far below 2^52")]
             let age_days =
                 (opts.now.as_second() - f.valid_from.as_second()).max(0) as f64 / 86_400.0;
-            let total = fused + RECENCY * 0.5f64.powf(age_days / HALF_LIFE_DAYS);
+            let ended = if f.valid_to.is_some() {
+                ENDED_PENALTY
+            } else {
+                0.0
+            };
+            let total = fused + RECENCY * 0.5f64.powf(age_days / HALF_LIFE_DAYS) - ended;
             total.is_finite().then_some((total, f, via))
         })
         .collect();
@@ -719,6 +728,33 @@ fact = "sister"
         assert!(hit(&recall(&s, None, "Porto", &opts()).unwrap(), k["old_home"]).is_none());
         let hits = recall(&s, None, "Porto previously", &opts()).unwrap();
         assert!(hit(&hits, k["old_home"]).is_some_and(|h| h.via.entity));
+    }
+
+    #[test]
+    fn past_queries_rank_ended_facts_below_current_ones() {
+        let seed = Seed::parse(
+            r#"
+[[fact]]
+key = "now"
+text = "Before the trip, the user must renew the passport at the Lisbon office."
+kind = "instruction"
+created = "2026-01-01"
+
+[[fact]]
+key = "ended"
+text = "Pack light before the trip."
+kind = "instruction"
+created = "2026-04-01"
+valid_to = "2026-05-01"
+"#,
+        )
+        .unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let k = load_seed(&mut s, &seed).unwrap();
+        let q = "what should I do before the trip";
+        assert!(asks_past(q));
+        let hits = recall(&s, None, q, &opts()).unwrap();
+        assert_eq!(ids(&hits), [k["now"], k["ended"]], "{hits:#?}");
     }
 
     #[test]
