@@ -9,6 +9,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
+use url::Host;
+
 use super::{Client, Event, LlmError};
 use crate::config::{LlmConfig, Provider};
 
@@ -49,13 +51,18 @@ impl Router {
         self.slot_free.clone()
     }
 
-    /// Whether the local model takes images, per its `/models` within 1 s; false on any error
-    /// and when `local` is not in `order` (a screenshot could never reach it).
+    /// Whether the local model takes images, per its `/models` within 1 s; false on any error,
+    /// and when `local` is not in `order` or not on loopback (a screenshot could never reach it).
     pub async fn local_vision(&self) -> bool {
         if !self.cfg.order.iter().any(|n| n == LOCAL) {
             return false;
         }
-        let Some(p) = self.cfg.providers.get(LOCAL) else {
+        let Some(p) = self
+            .cfg
+            .providers
+            .get(LOCAL)
+            .filter(|p| sees_images(LOCAL, p))
+        else {
             return false;
         };
         let Ok(key) = p.key() else {
@@ -116,7 +123,7 @@ impl Router {
                 break;
             };
             let last_try = n + 1 == MAX_ATTEMPTS || !self.has_provider_after(from);
-            let sent = if name == LOCAL {
+            let sent = if sees_images(&name, p) {
                 body.clone()
             } else {
                 without_images(&body)
@@ -237,6 +244,17 @@ impl Router {
     }
 }
 
+/// Whether provider `name` may get images: it is [`LOCAL`] and its URL host is a loopback IP
+/// literal. Both: CPA is on loopback too, and a `local` elsewhere is someone else's server.
+fn sees_images(name: &str, p: &Provider) -> bool {
+    name == LOCAL
+        && match p.url.host() {
+            Some(Host::Ipv4(a)) => a.is_loopback(),
+            Some(Host::Ipv6(a)) => a.is_loopback(),
+            _ => false,
+        }
+}
+
 /// `body` with every multi-part message content flattened to text, each non-text part (an
 /// image) replaced by [`NO_CLOUD`]: what any provider but [`LOCAL`] is sent.
 fn without_images(body: &Value) -> Value {
@@ -304,5 +322,35 @@ async fn forward(
         biased;
         () = cancel.cancelled() => Err(Failure::Fatal(LlmError::Cancelled)),
         r = tx.send(ev) => r.map_err(|_| Failure::Fatal(LlmError::Cancelled)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn only_local_on_loopback_sees_images() {
+        let base = Config::default().llm.providers[LOCAL].clone();
+        let at = |u: &str| Provider {
+            url: u.parse().unwrap(),
+            ..base.clone()
+        };
+        for (name, url, want) in [
+            ("local", "http://127.0.0.1:8095/v1", true),
+            ("local", "http://127.8.9.10:1/v1", true),
+            ("local", "http://[::1]:8095/v1", true),
+            ("cpa", "http://127.0.0.1:8317/v1", false),
+            ("Local", "http://127.0.0.1:8095/v1", false),
+            ("local", "http://0.0.0.0:8095/v1", false),
+            ("local", "http://192.168.1.5:8095/v1", false),
+            ("local", "http://[::ffff:192.168.1.5]:8095/v1", false),
+            ("local", "https://example.com/v1", false),
+            // A name could resolve anywhere.
+            ("local", "http://localhost:8095/v1", false),
+        ] {
+            assert_eq!(sees_images(name, &at(url)), want, "{name} {url}");
+        }
     }
 }

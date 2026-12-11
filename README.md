@@ -27,7 +27,8 @@ cargo build --release   # target/release/{monod,monoctl}
   `~/.local/bin`. Don't run `agent-browser install`: mono uses Brave, not a downloaded Chrome.
 - `grim` and `monoline` for the `screen` tool. With `[screen] enabled = "auto"` (the default),
   monod offers it only when the local model's `/v1/models` reports image input at startup, and a
-  screenshot is only ever sent to the `local` provider; any other gets a line saying it can't.
+  screenshot is only ever sent to the provider named `local` with a loopback IP in its URL; any
+  other gets a line saying it can't.
 
 `monoctl doctor` checks the tools in the first item.
 

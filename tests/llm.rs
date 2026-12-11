@@ -604,3 +604,38 @@ async fn local_vision_times_out_at_one_second() {
     );
     hold.abort();
 }
+
+/// The fake, reached through a host that is not loopback: `0.0.0.0` connects to it on Linux.
+fn off_loopback(fake: &Fake) -> Provider {
+    let mut p = local(fake);
+    p.url = format!("http://0.0.0.0:{}/v1", fake.addr.port())
+        .parse()
+        .unwrap();
+    p
+}
+
+/// The ruling after review: `local` by name AND a loopback host. CPA is loopback too, and a
+/// `local` pointed elsewhere may be anyone's server.
+#[tokio::test(flavor = "current_thread")]
+async fn image_needs_local_name_and_loopback_host() {
+    let l = Fake::start(Script::text(&["x"])).await;
+    let c = Fake::start(Script::text(&["x"])).await;
+    assert_eq!(
+        image_turn(&router(off_loopback(&l), cpa(&c), 0))
+            .await
+            .unwrap(),
+        "local"
+    );
+    assert_eq!(l.requests().len(), 1);
+    assert_no_image(&l.requests()[0]);
+    assert!(c.requests().is_empty());
+    // The same server under its loopback address gets the image.
+    let l = Fake::start(Script::text(&["x"])).await;
+    image_turn(&router(local(&l), cpa(&c), 0)).await.unwrap();
+    assert!(l.requests()[0].to_string().contains("image_url"));
+    // And `screen` is never offered for a `local` off loopback.
+    let l = Fake::start(Script::default()).await;
+    l.set_models(json!({"data": [{"id": "q", "input_modalities": ["image"]}]}));
+    assert!(!router(off_loopback(&l), cpa(&c), 0).local_vision().await);
+    assert_eq!(l.models_hits(), 0);
+}
