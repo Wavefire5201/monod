@@ -890,7 +890,8 @@ struct Snapshot {
     relations: Vec<(i64, String, i64, Option<i64>)>,
     episodes: Vec<(Option<String>, String)>,
     profile: Vec<(String, String)>,
-    vectors: i64,
+    /// `(fact_id, model, vec)`: equal bytes after the restart mean kept, not recomputed.
+    vectors: Vec<(i64, String, Vec<u8>)>,
     jobs: Vec<JobStatus>,
 }
 
@@ -921,13 +922,21 @@ fn snapshot(db: &std::path::Path) -> Snapshot {
         .unwrap()
         .map(Result::unwrap)
         .collect();
+    let mut st = c
+        .prepare("SELECT fact_id, model, vec FROM facts_vec ORDER BY fact_id")
+        .unwrap();
+    let vectors = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
     Snapshot {
         facts: s.list(true).unwrap(),
         entities: s.entities().unwrap(),
         relations,
         episodes,
         profile: s.profile().unwrap(),
-        vectors: vec_count(db),
+        vectors,
         jobs: s.jobs(&s.job_ids().unwrap()).unwrap(),
     }
 }
@@ -982,6 +991,8 @@ async fn restart_keeps_everything() {
         [("people".to_owned(), "Mei (sister)".to_owned())]
     );
     assert_eq!(before.jobs.len(), 1);
+    assert_eq!(before.vectors.len(), 2);
+    assert!(before.vectors.iter().all(|(_, _, v)| v.len() == 256 * 4));
     drop(c);
     let dir = stop(d, "-TERM");
 
@@ -990,8 +1001,9 @@ async fn restart_keeps_everything() {
     assert_eq!(snapshot(&db_of(&d)), before);
     let mut c = Client::connect(&d.sock()).await;
     assert_eq!(status(&mut c).await.memory_facts, 2);
-    // Names Mei: relation words ("sister" → sister_of) don't expand (Task 5 ruling), and the
-    // first recall after a restart is FTS-only while the embedder loads.
+    // Names Mei so both facts match by keyword (FTS "Mei", and Mei's entity facts): the first
+    // recall after a restart is FTS-only while the embedder loads, and relation words
+    // ("sister" → sister_of) don't expand (Task 5 ruling).
     c.ask("c2", "what does my sister Mei do").await;
     timings(&c.turn().await);
     let msgs = messages(&second, 0);
