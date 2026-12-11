@@ -137,6 +137,42 @@ pub async fn get_capped(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Fetched, ToolError> {
+    fetch(ctx, url, max_bytes, timeout, Over::Fail, |_, _| Ok(())).await
+}
+
+/// Like [`get_capped`], but `check` sees the final URL and the `Content-Type` (or empty)
+/// before any body byte is read, and a body past `max_bytes` is cut to its first `max_bytes`
+/// bytes instead of failing.
+///
+/// # Errors
+/// As [`get_capped`] without `too large`, plus whatever `check` returns.
+pub async fn get_prefix(
+    ctx: &ToolCtx,
+    url: &Url,
+    max_bytes: usize,
+    timeout: Duration,
+    check: impl FnOnce(&Url, &str) -> Result<(), ToolError>,
+) -> Result<Fetched, ToolError> {
+    fetch(ctx, url, max_bytes, timeout, Over::Cut, check).await
+}
+
+/// What a body past the cap does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    /// `Failed("too large")`.
+    Fail,
+    /// Stops reading; the body is its first `max` bytes.
+    Cut,
+}
+
+async fn fetch(
+    ctx: &ToolCtx,
+    url: &Url,
+    max_bytes: usize,
+    timeout: Duration,
+    over: Over,
+    check: impl FnOnce(&Url, &str) -> Result<(), ToolError>,
+) -> Result<Fetched, ToolError> {
     let fetch = async {
         let (final_url, mut resp) = open(ctx, url).await?;
         let content_type = resp
@@ -145,8 +181,9 @@ pub async fn get_capped(
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
+        check(&final_url, &content_type)?;
         let mut body = Vec::new();
-        read_capped(&mut resp, max_bytes as u64, |c| {
+        read_capped(&mut resp, max_bytes as u64, over, |c| {
             body.extend_from_slice(c);
             Ok(())
         })
@@ -178,7 +215,7 @@ pub async fn download_to(
         let (_, mut resp) = open(ctx, url).await?;
         let mut part = PartFile::create(part_path(path))?;
         let file = &mut part.file;
-        let n = read_capped(&mut resp, max_bytes, |c| {
+        let n = read_capped(&mut resp, max_bytes, Over::Fail, |c| {
             file.write_all(c).map_err(io_failed)
         })
         .await?;
@@ -319,22 +356,34 @@ impl reqwest::dns::Resolve for NoDns {
     }
 }
 
-/// Reads the body chunk by chunk, stopping past `max` wire bytes.
+/// Reads the body chunk by chunk up to `max` wire bytes; past them it fails or, with
+/// [`Over::Cut`], hands on the part that fits and stops.
 async fn read_capped(
     resp: &mut reqwest::Response,
     max: u64,
+    over: Over,
     mut sink: impl FnMut(&[u8]) -> Result<(), ToolError>,
 ) -> Result<u64, ToolError> {
     let too_large = || ToolError::Failed("too large".into());
-    if resp.content_length().is_some_and(|n| n > max) {
+    if over == Over::Fail && resp.content_length().is_some_and(|n| n > max) {
         return Err(too_large());
     }
     let mut total = 0_u64;
     while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-        total += chunk.len() as u64;
-        if total > max {
-            return Err(too_large());
+        let room = max - total;
+        if chunk.len() as u64 > room {
+            if over == Over::Fail {
+                return Err(too_large());
+            }
+            // `room` is below this chunk's length, so it fits in usize.
+            sink(
+                chunk
+                    .get(..usize::try_from(room).unwrap_or(0))
+                    .unwrap_or_default(),
+            )?;
+            return Ok(max);
         }
+        total += chunk.len() as u64;
         sink(&chunk)?;
     }
     Ok(total)
@@ -780,6 +829,99 @@ mod tests {
         assert_eq!(e, ToolError::Failed("too large".into()));
         assert!(!server.await.unwrap(), "the whole 3 MB body was sent");
         assert!(sent.load(Ordering::SeqCst) < 3 << 20);
+    }
+
+    /// A raw server announcing a 5 MB PDF that sends the body only if the client stays past
+    /// the headers; it returns the body bytes it sent.
+    async fn pdf_server() -> (tokio::task::JoinHandle<usize>, Url) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = [0_u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut s, &mut req).await;
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\
+                  Content-Length: 5242880\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = [0_u8; 64];
+            let gone = tokio::time::timeout(Duration::from_secs(5), async {
+                matches!(
+                    tokio::io::AsyncReadExt::read(&mut s, &mut buf).await,
+                    Ok(0) | Err(_)
+                )
+            });
+            if gone.await.unwrap_or(false) {
+                return 0;
+            }
+            let body = vec![b'%'; 5 << 20];
+            if s.write_all(&body).await.is_ok() {
+                body.len()
+            } else {
+                0
+            }
+        });
+        (server, base)
+    }
+
+    #[tokio::test]
+    async fn prefix_checks_the_type_before_the_body() {
+        let (server, base) = pdf_server().await;
+        let c = ctx(exempt(&base));
+        let seen = std::cell::RefCell::new(None);
+        let t0 = Instant::now();
+        let e = get_prefix(&c, &base, 2 << 20, T, |u, ct| {
+            *seen.borrow_mut() = Some((u.clone(), ct.to_owned()));
+            Err(ToolError::Refused("not text".into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e, ToolError::Refused("not text".into()));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(server.await.unwrap(), 0, "body sent");
+        assert_eq!(seen.into_inner(), Some((base, "application/pdf".into())));
+    }
+
+    #[tokio::test]
+    async fn prefix_cuts_at_the_cap() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let ok = |_: &Url, _: &str| Ok(());
+        // By Content-Length and chunked: both 3 MiB, cut to 2 MiB.
+        for path in ["/sized", "/stream"] {
+            let got = get_prefix(&c, &at(&base, path), 2 << 20, T, ok)
+                .await
+                .unwrap();
+            assert_eq!(got.body.len(), 2 << 20, "{path}");
+        }
+        let got = get_prefix(&c, &at(&base, "/hop"), 3, T, ok).await.unwrap();
+        assert_eq!(
+            (got.body.as_slice(), got.final_url),
+            (&b"hel"[..], at(&base, "/"))
+        );
+        let got = get_prefix(&c, &base, 1000, T, ok).await.unwrap();
+        assert_eq!(got.body, b"hello");
+        // The other guards still hold, and get_capped still fails past its cap.
+        assert_eq!(
+            get_prefix(&ctx(NetPolicy::default()), &base, 1000, T, ok)
+                .await
+                .unwrap_err(),
+            refused_private()
+        );
+        assert_eq!(
+            get_prefix(&c, &at(&base, "/gzip"), 1000, T, ok)
+                .await
+                .unwrap_err(),
+            ToolError::Refused(ENCODED.into())
+        );
+        assert_eq!(
+            get_capped(&c, &at(&base, "/stream"), 2 << 20, T)
+                .await
+                .unwrap_err(),
+            ToolError::Failed("too large".into())
+        );
     }
 
     #[tokio::test]
