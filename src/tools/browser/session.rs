@@ -46,9 +46,12 @@ const START_POLL: Duration = Duration::from_millis(100);
 const PROFILE: &str = "browser-profile";
 /// `systemd-run` options of the browser unit. Brave's session bus is cut: with it, Chromium
 /// moves its processes into a scope of their own, out of `MemoryMax` (Task 3's probe).
-const UNIT_PROPS: [&str; 4] = [
+/// `RuntimeMaxSec` is a backstop for a unit every stop path missed.
+const UNIT_PROPS: [&str; 6] = [
     "-p",
     "MemoryMax=1500M",
+    "-p",
+    "RuntimeMaxSec=4h",
     "-E",
     "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent",
 ];
@@ -100,6 +103,8 @@ struct State {
     /// When the idle stop fires.
     deadline: Cell<Option<Instant>>,
     idle_task: RefCell<Option<JoinHandle<()>>>,
+    /// Wakes the idle task when the deadline moves earlier.
+    wake: tokio::sync::Notify,
     /// Refs of the last snapshot; cleared on navigation.
     refs: RefCell<HashMap<String, RefInfo>>,
     /// A web page is loaded (a `read` reached one).
@@ -192,6 +197,7 @@ impl Session {
         let active = unit_active(ctx).await?;
         if active && self.is_open() {
             self.touch();
+            self.watch_idle(ctx);
             return Ok(());
         }
         if self.is_open() {
@@ -206,27 +212,48 @@ impl Session {
             return Err(ToolError::Unavailable(BUSY_PORT.into()));
         }
         self.check_memory()?;
-        let proxy = Proxy::start(ctx.net.clone(), self.connect.clone(), Limits::default())
+        // Page traffic gets no `allow_hosts` exemption: that is for the tools' own fetches.
+        let mut net = ctx.net.clone();
+        net.allow_hosts.clear();
+        let proxy = Proxy::start(net, self.connect.clone(), Limits::default())
             .await
             .map_err(|e| ToolError::Failed(format!("browser proxy: {e}")))?;
         let profile = ctx.paths.state.join(PROFILE);
         seed_profile(&profile)?;
         private_dir(&sock_dir(ctx))?;
         let argv = brave_argv(cfg, &profile, proxy.port());
-        spawn_unit(ctx, Some(UNIT), &UNIT_PROPS, &argv).await?;
-        if !self.wait_port(cfg.cdp_port).await {
-            let _ = systemctl(ctx.run.as_ref(), "stop").await;
-            return Err(ToolError::Failed("the browser didn't open its port".into()));
-        }
+        // The session is recorded before the unit starts, with its idle task running, so a
+        // stop always finds it; the guard ends it if this future is dropped half way.
         let st = &self.state;
         *st.proxy.borrow_mut() = Some(proxy);
         *st.prefix.borrow_mut() = ab_prefix(ctx);
         st.idle.set(cfg.idle);
         st.stream_off.set(false);
         self.touch();
-        let task = tokio::task::spawn_local(idle_watch(st.clone(), ctx.run.clone()));
-        *st.idle_task.borrow_mut() = Some(task);
-        Ok(())
+        self.watch_idle(ctx);
+        let guard = StopOnDrop(Some(st.clone()));
+        let started = match spawn_unit(ctx, Some(UNIT), &UNIT_PROPS, &argv).await {
+            Ok(()) if self.wait_port(cfg.cdp_port).await => Ok(()),
+            Ok(()) => Err(ToolError::Failed("the browser didn't open its port".into())),
+            Err(e) => Err(e),
+        };
+        guard.disarm();
+        if started.is_err() {
+            let _ = systemctl(ctx.run.as_ref(), "stop").await;
+            self.forget(true);
+        }
+        started
+    }
+
+    /// Starts the idle task unless it is running.
+    fn watch_idle(&self, ctx: &ToolCtx) {
+        let mut task = self.state.idle_task.borrow_mut();
+        if task.as_ref().is_none_or(JoinHandle::is_finished) {
+            *task = Some(tokio::task::spawn_local(idle_watch(
+                self.state.clone(),
+                ctx.run.clone(),
+            )));
+        }
     }
 
     /// Runs `agent-browser --cdp <port> <args>` and returns its stdout. Before it, a daemon
@@ -367,7 +394,13 @@ impl Session {
         if let Some(t) = self.state.idle_task.borrow_mut().take() {
             t.abort();
         }
-        shut(&self.state, ctx.run.as_ref()).await
+        let r = shut(&self.state, ctx.run.as_ref()).await;
+        if r.is_err() {
+            // Still up: keep watching it.
+            self.touch();
+            self.watch_idle(ctx);
+        }
+        r
     }
 
     /// Requests the proxy refused so far.
@@ -422,26 +455,60 @@ fn tcp_open(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
-/// Waits out the idle deadline, which calls push back, then closes the session.
+/// Waits out the idle deadline, which calls push back, then closes the session. A failed
+/// stop keeps the session and is tried again one idle period later.
 async fn idle_watch(state: Rc<State>, run: Rc<dyn CommandRunner>) {
-    while let Some(d) = state.deadline.get() {
-        tokio::time::sleep_until(d).await;
-        if state.deadline.get().is_some_and(|d| d <= Instant::now()) {
-            break;
+    loop {
+        loop {
+            let Some(d) = state.deadline.get() else {
+                return;
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(d) => {}
+                () = state.wake.notified() => {}
+            }
+            if state.deadline.get().is_some_and(|d| d <= Instant::now()) {
+                break;
+            }
+        }
+        if state.proxy.borrow().is_none() {
+            return;
+        }
+        match shut(&state, run.as_ref()).await {
+            Ok(()) => {
+                // This task's own handle: dropped, not aborted.
+                drop(state.idle_task.borrow_mut().take());
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "stopping the idle browser failed; will retry");
+                state.deadline.set(Some(Instant::now() + state.idle.get()));
+            }
         }
     }
-    // This task's own handle: dropped, not aborted, so the stop below still runs.
-    drop(state.idle_task.borrow_mut().take());
-    if state.proxy.borrow().is_none() {
-        return;
+}
+
+/// Ends the session at once (through the idle task) unless disarmed: `ensure` holds one while
+/// the unit starts, in case its future is dropped.
+struct StopOnDrop(Option<Rc<State>>);
+
+impl StopOnDrop {
+    fn disarm(mut self) {
+        self.0 = None;
     }
-    if let Err(e) = shut(&state, run.as_ref()).await {
-        tracing::warn!(error = ?e, "stopping the idle browser failed");
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(st) = self.0.take() {
+            st.deadline.set(Some(Instant::now()));
+            st.wake.notify_one();
+        }
     }
 }
 
 /// `agent-browser close` (ends the daemon), then `systemctl --user stop mono-browser`, then
-/// the proxy.
+/// the proxy. When the stop fails the session stays recorded, so a later stop retries.
 async fn shut(state: &State, run: &dyn CommandRunner) -> Result<(), ToolError> {
     let mut close = state.prefix.borrow().clone();
     close.push("close".into());
@@ -449,9 +516,9 @@ async fn shut(state: &State, run: &dyn CommandRunner) -> Result<(), ToolError> {
         Ok(o) if o.status == 0 => {}
         other => tracing::debug!(?other, "agent-browser close"),
     }
-    let stopped = systemctl(run, "stop").await;
+    systemctl(run, "stop").await?;
     state.clear();
-    stopped.map(drop)
+    Ok(())
 }
 
 /// `systemctl --user is-active mono-browser` says `active`.
@@ -474,6 +541,14 @@ async fn systemctl(run: &dyn CommandRunner, verb: &str) -> Result<CmdOutput, Too
     Ok(out)
 }
 
+/// The `agent-browser` daemon's idle limit: a minute past the session's, at least 5 min, so
+/// it never idles out under a live session.
+fn daemon_idle_ms(idle: Duration) -> u128 {
+    (idle + Duration::from_secs(60))
+        .max(Duration::from_secs(300))
+        .as_millis()
+}
+
 /// `$XDG_RUNTIME_DIR/mono/agent-browser`: the daemon's sockets and its working directory.
 fn sock_dir(ctx: &ToolCtx) -> PathBuf {
     ctx.paths.runtime.join("agent-browser")
@@ -489,7 +564,7 @@ fn ab_prefix(ctx: &ToolCtx) -> Vec<String> {
         "-C".into(),
         sock.clone(),
         format!("AGENT_BROWSER_SOCKET_DIR={sock}"),
-        "AGENT_BROWSER_IDLE_TIMEOUT_MS=300000".into(),
+        format!("AGENT_BROWSER_IDLE_TIMEOUT_MS={}", daemon_idle_ms(cfg.idle)),
         "AGENT_BROWSER_NO_VERSION_CHECK=1".into(),
         cfg.agent_browser.clone(),
         "--cdp".into(),
@@ -542,8 +617,12 @@ fn seed_profile(profile: &Path) -> Result<(), ToolError> {
     merge_json(&profile.join("Default/Preferences"), PREFERENCES)
 }
 
-/// Writes `patch` (a JSON object literal) over the object in `file`, recursively.
+/// Writes `patch` (a JSON object literal) over the object in `file`, recursively. Only a
+/// regular file is read, and the result goes through a new temp file renamed into place, so a
+/// symlink at `file` is replaced, never followed.
 fn merge_json(file: &Path, patch: &str) -> Result<(), ToolError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
     fn merge(into: &mut serde_json::Value, from: serde_json::Value) {
         match (into, from) {
             (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
@@ -555,15 +634,32 @@ fn merge_json(file: &Path, patch: &str) -> Result<(), ToolError> {
         }
     }
     let failed = |e: String| ToolError::Failed(format!("{}: {e}", file.display()));
-    let mut doc = std::fs::read_to_string(file)
-        .ok()
+    let regular = std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file());
+    let mut doc = regular
+        .then(|| std::fs::read_to_string(file).ok())
+        .flatten()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .filter(serde_json::Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}));
     let patch: serde_json::Value =
         serde_json::from_str(patch).map_err(|e| failed(e.to_string()))?;
     merge(&mut doc, patch);
-    std::fs::write(file, doc.to_string()).map_err(|e| failed(e.to_string()))
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = file.with_file_name(format!(".{name}.mono-new"));
+    // A leftover from a crash, or anything planted there, goes first.
+    let _ = std::fs::remove_file(&tmp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(doc.to_string().as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, file));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed(e.to_string()));
+    }
+    Ok(())
 }
 
 /// The `agent-browser` daemon's pid, when its pid file names a live process.
@@ -698,7 +794,7 @@ pub(crate) mod testing {
                 "-C",
                 &sock,
                 &format!("AGENT_BROWSER_SOCKET_DIR={sock}"),
-                "AGENT_BROWSER_IDLE_TIMEOUT_MS=300000",
+                "AGENT_BROWSER_IDLE_TIMEOUT_MS=360000",
                 "AGENT_BROWSER_NO_VERSION_CHECK=1",
                 "agent-browser",
                 "--cdp",
@@ -724,6 +820,8 @@ pub(crate) mod testing {
                 "--unit=mono-browser",
                 "-p",
                 "MemoryMax=1500M",
+                "-p",
+                "RuntimeMaxSec=4h",
                 "-E",
                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent",
                 "--",
@@ -826,6 +924,172 @@ mod tests {
     use crate::tools::CmdOutput;
 
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn daemon_outlives_the_session_idle() {
+        let ms = |s| daemon_idle_ms(Duration::from_secs(s));
+        assert_eq!(ms(300), 360_000);
+        assert_eq!(ms(600), 660_000);
+        assert_eq!(ms(30), 300_000);
+        assert_eq!(ms(0), 300_000);
+    }
+
+    #[tokio::test]
+    async fn the_daemon_idle_follows_the_config() {
+        LocalSet::new()
+            .run_until(async {
+                let mut r = rig();
+                r.with_config(|c| c.browser.idle = Duration::from_secs(600));
+                let s = r.session();
+                s.ensure(&r.ctx).await.unwrap();
+                s.ab(&r.ctx, &["get", "url"], AB_TIMEOUT).await.unwrap();
+                let last = r.run.calls().last().cloned().unwrap();
+                assert!(last.contains(&"AGENT_BROWSER_IDLE_TIMEOUT_MS=660000".to_owned()));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_proxy_has_no_searxng_exemption() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        LocalSet::new()
+            .run_until(async {
+                let mut r = rig();
+                r.ctx.net = crate::tools::NetPolicy::fixed(&[(
+                    "searx.lan",
+                    "192.168.1.5".parse().unwrap(),
+                )]);
+                r.ctx.net.allow_hosts = vec!["searx.lan:8888".into(), "192.168.1.5:8888".into()];
+                let s = r.session();
+                s.ensure(&r.ctx).await.unwrap();
+                let port = s.proxy_port().unwrap();
+                for req in [
+                    "GET http://searx.lan:8888/search?q=x HTTP/1.1\r\n\r\n",
+                    "GET http://192.168.1.5:8888/ HTTP/1.1\r\n\r\n",
+                    "CONNECT searx.lan:8888 HTTP/1.1\r\n\r\n",
+                ] {
+                    let mut c = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                        .await
+                        .unwrap();
+                    c.write_all(req.as_bytes()).await.unwrap();
+                    let mut got = Vec::new();
+                    c.read_to_end(&mut got).await.unwrap();
+                    assert!(got.starts_with(b"HTTP/1.1 403 "), "{req}");
+                }
+                // The tool's own fetches keep it.
+                assert_eq!(r.ctx.net.allow_hosts.len(), 2);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn prefs_are_written_through_a_temp_file_never_a_symlink() {
+        LocalSet::new()
+            .run_until(async {
+                let r = rig();
+                let profile = r.ctx.paths.state.join("browser-profile");
+                std::fs::create_dir_all(profile.join("Default")).unwrap();
+                let victim = r.dir.path().join("victim.json");
+                std::fs::write(&victim, r#"{"secret":1}"#).unwrap();
+                std::os::unix::fs::symlink(&victim, profile.join("Local State")).unwrap();
+                r.session().ensure(&r.ctx).await.unwrap();
+                assert_eq!(std::fs::read_to_string(&victim).unwrap(), r#"{"secret":1}"#);
+                let meta = std::fs::symlink_metadata(profile.join("Local State")).unwrap();
+                assert!(meta.file_type().is_file());
+                let text = std::fs::read_to_string(profile.join("Local State")).unwrap();
+                assert!(!text.contains("secret"), "{text}");
+                assert!(text.contains("reporting_enabled"), "{text}");
+                let names: Vec<_> = std::fs::read_dir(&profile)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert!(!names.iter().any(|n| n.contains("mono-new")), "{names:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_start_stops_the_unit() {
+        LocalSet::new()
+            .run_until(async {
+                let r = rig();
+                r.ports.borrow_mut().clear();
+                r.ports.borrow_mut().push_back(false);
+                let s = r.session();
+                // The turn is cancelled while the browser is still starting.
+                let cut = tokio::time::timeout(Duration::from_secs(1), s.ensure(&r.ctx)).await;
+                assert!(cut.is_err());
+                assert!(r.run.calls().iter().any(|c| c[0] == "systemd-run"));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert_eq!(r.run.calls().last(), Some(&r.stop_unit()));
+                assert!(!s.is_open());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_keeps_the_session_for_a_retry() {
+        LocalSet::new()
+            .run_until(async {
+                let r = rig();
+                let s = r.session();
+                s.ensure(&r.ctx).await.unwrap();
+                r.run.script_when(
+                    "systemctl",
+                    "stop",
+                    CmdOutput {
+                        status: 1,
+                        stderr: "Failed to stop".into(),
+                        ..CmdOutput::default()
+                    },
+                );
+                assert!(matches!(s.stop(&r.ctx).await, Err(ToolError::Failed(_))));
+                assert!(s.is_open() && s.proxy_port().is_some());
+                // Still ours: reused, not replaced.
+                s.ensure(&r.ctx).await.unwrap();
+                let starts = r
+                    .run
+                    .calls()
+                    .iter()
+                    .filter(|c| c[0] == "systemd-run")
+                    .count();
+                assert_eq!(starts, 1);
+                r.run.script_when("systemctl", "stop", CmdOutput::default());
+                s.stop(&r.ctx).await.unwrap();
+                assert!(!s.is_open());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_idle_stop_is_retried() {
+        LocalSet::new()
+            .run_until(async {
+                let r = rig();
+                let s = r.session();
+                s.ensure(&r.ctx).await.unwrap();
+                let fail = CmdOutput {
+                    status: 1,
+                    ..CmdOutput::default()
+                };
+                r.run.script_when("systemctl", "stop", fail);
+                let stops = || {
+                    r.run
+                        .calls()
+                        .iter()
+                        .filter(|c| **c == r.stop_unit())
+                        .count()
+                };
+                tokio::time::sleep(Duration::from_secs(301)).await;
+                assert_eq!(stops(), 1);
+                assert!(s.is_open());
+                r.run.script_when("systemctl", "stop", CmdOutput::default());
+                tokio::time::sleep(Duration::from_secs(301)).await;
+                assert_eq!(stops(), 2);
+                assert!(!s.is_open());
+            })
+            .await;
+    }
 
     #[test]
     fn memory_floor_is_four_gigabytes() {

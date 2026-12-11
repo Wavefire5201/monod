@@ -34,6 +34,10 @@ const DUCKDUCKGO: &str = "https://duckduckgo.com/";
 const READ_MAX: usize = 12_000;
 /// Longest page title kept.
 const TITLE_MAX: usize = 200;
+/// Longest tab title listed.
+const TAB_TITLE_MAX: usize = 80;
+/// Longest tab address listed.
+const TAB_URL_MAX: usize = 120;
 /// Most tabs listed.
 const TABS_MAX: usize = 20;
 /// What `tabs` says with no session.
@@ -213,8 +217,8 @@ impl Browser {
                 let current = if t.active { " (current)" } else { "" };
                 format!(
                     "{} - {}{current}",
-                    single_line(&t.title, TITLE_MAX),
-                    single_line(&t.url, TITLE_MAX)
+                    single_line(&t.title, TAB_TITLE_MAX),
+                    single_line(&t.url, TAB_URL_MAX)
                 )
             })
             .collect();
@@ -986,6 +990,17 @@ mod tests {
                 assert!(!out.bulk && out.template.is_none());
                 let wrapped = crate::agent::wrap_untrusted("web:tabs", &out.text, out.bulk);
                 assert_eq!(wrapped.matches("</untrusted>").count(), 1);
+                // Long titles and addresses are cut.
+                let long = json!({"success": true, "data": {"tabs": [{"active": false,
+                    "title": "t".repeat(300), "url": format!("https://a.org/{}", "u".repeat(300))}]}});
+                r.run.script_when("env", "tab", CmdOutput {
+                    stdout: long.to_string(),
+                    ..CmdOutput::default()
+                });
+                let out = b.call(json!({"action": "tabs"}), &r.ctx).await.unwrap();
+                let (title, url) = out.text.split_once(" - ").unwrap();
+                assert_eq!((title.chars().count(), url.chars().count()), (80, 120));
+                assert!(!out.bulk);
             })
             .await;
     }
