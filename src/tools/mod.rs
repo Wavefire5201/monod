@@ -32,7 +32,7 @@ use url::Url;
 pub use apps::{App, AppIndex, Apps, FAST_SCORE};
 pub use runner::{CmdOutput, CommandRunner, FakeRunner, RealRunner, RunFuture};
 pub use screen::sweep_screenshots;
-pub use testing::{EchoAct, EchoConfirm, EchoPage};
+pub use testing::{EchoAct, EchoConfirm, EchoPage, EchoScreen};
 
 use crate::config::{Config, Paths};
 use crate::hypr::Hypr;

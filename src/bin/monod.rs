@@ -13,8 +13,8 @@ use mono::llm::{Client, Router};
 use mono::server::serve;
 use mono::state::State;
 use mono::tools::{
-    Apps, CmdOutput, CommandRunner, EchoAct, EchoConfirm, EchoPage, FakeRunner, Features,
-    RealRunner, Registry, ToolCtx,
+    Apps, CmdOutput, CommandRunner, EchoAct, EchoConfirm, EchoPage, EchoScreen, FakeRunner,
+    Features, RealRunner, Registry, ToolCtx,
 };
 
 const USAGE: &str = "usage: monod [--version | --help]\n\
@@ -81,6 +81,7 @@ async fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::Ll
         tools.register(Box::new(EchoConfirm));
         tools.register(Box::new(EchoAct));
         tools.register(Box::new(EchoPage));
+        tools.register(Box::new(EchoScreen));
     }
     let hypr = config
         .test

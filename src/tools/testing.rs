@@ -169,6 +169,69 @@ impl Tool for EchoPage {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ScreenAction {
+    Describe,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ScreenArgs {
+    /// Always `describe`.
+    action: ScreenAction,
+}
+
+/// 1x1 PNG handed on as the screenshot.
+const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+/// Read-tier stand-in for `screen.describe`: what the real tool returns (bulk text from
+/// `screen` plus an image for the next request) without running `grim`.
+#[derive(Debug, Clone, Copy)]
+pub struct EchoScreen;
+
+impl Tool for EchoScreen {
+    fn name(&self) -> &'static str {
+        "echo_screen"
+    }
+
+    fn description(&self) -> &'static str {
+        "Test tool: returns a screenshot."
+    }
+
+    fn capability(&self) -> &'static str {
+        "look at a test screenshot (a test tool)"
+    }
+
+    fn schema(&self) -> Value {
+        args_schema::<ScreenArgs>()
+    }
+
+    fn actions(&self) -> &'static [&'static str] {
+        &["describe"]
+    }
+
+    fn tier(&self, action: &str) -> Option<Tier> {
+        (action == "describe").then_some(Tier::Read)
+    }
+
+    fn label(&self, _args: &Value) -> String {
+        "Looking at the test screen".into()
+    }
+
+    fn call<'a>(&'a self, args: Value, _ctx: &'a ToolCtx) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let a: ScreenArgs =
+                serde_json::from_value(args).map_err(|e| ToolError::BadArgs(e.to_string()))?;
+            let ScreenAction::Describe = a.action;
+            Ok(ToolOutput {
+                image: Some(PIXEL.into()),
+                ..ToolOutput::bulk_from("screen", "Screenshot of DP-1 attached.")
+            })
+        })
+    }
+}
+
 /// Records its name in `log` on [`Tool::shutdown`], failing after when `fail`.
 #[cfg(test)]
 pub(crate) struct ShutdownProbe {
