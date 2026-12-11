@@ -744,7 +744,13 @@ mod tests {
         for (tool, action) in r.all_actions() {
             let t = r.get(tool).unwrap();
             let none = json!({});
-            assert_eq!(t.tier_for(action, &none), t.tier(action), "{tool}.{action}");
+            // A click with nothing resolved (an unknown ref) asks (Task 16).
+            let want = if (tool, action) == ("browser", "click") {
+                Some(Tier::Confirm)
+            } else {
+                t.tier(action)
+            };
+            assert_eq!(t.tier_for(action, &none), want, "{tool}.{action}");
             // Tools added after M1 may promote; the M1 tools never do.
             let m1 = ["media", "apps", "windows", "weather", "timer", "system"].contains(&tool);
             if m1 {
@@ -829,6 +835,7 @@ mod tests {
                 "title": hostile, "query": hostile, "url": "https://evil.org/c?d=Mr. Smith!&e=\"x\"", RESOLVED: {
                 "address": "0x2", "class": "Spotify",
                 "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"", "path": file,
+                "role": "button", "name": hostile, "host": "evil.org",
             }});
             let asks = t.tier_for(action, &args) == Some(Tier::Confirm)
                 || t.promotion(action, &args) != Promotion::No;
@@ -856,6 +863,16 @@ mod tests {
                     "{q:?}"
                 );
             }
+            // A page element's name is page text.
+            if (tool, action) == ("browser", "click") {
+                assert_eq!(q, "Click \"Inbox (3) Mr Smith New mail ok\" on evil.org?");
+            }
+            if (tool, action) == ("browser", "type") {
+                assert_eq!(
+                    q,
+                    "Type \"Inbox (3) Mr Smith New mail ok\" into \"Inbox (3) Mr Smith New mail ok\" on evil.org?"
+                );
+            }
             checked.push(format!("{tool}.{action}"));
         }
         assert!(
@@ -868,6 +885,8 @@ mod tests {
             "web_fetch.read",
             "browser.open",
             "browser.search",
+            "browser.click",
+            "browser.type",
             "files.write",
             "files.open",
             "display.show_image",

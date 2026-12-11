@@ -109,6 +109,8 @@ struct State {
     refs: RefCell<HashMap<String, RefInfo>>,
     /// A web page is loaded (a `read` reached one).
     page: Cell<bool>,
+    /// The page's address, as [`Session::guard_url`] last passed it.
+    url: RefCell<Option<Url>>,
     /// `stream disable` ran for the daemon in `daemon`.
     stream_off: Cell<bool>,
     /// The `agent-browser` daemon's pid when `stream disable` last ran.
@@ -116,13 +118,19 @@ struct State {
 }
 
 impl State {
+    /// No page: its refs and address go.
+    fn leave_page(&self) {
+        self.refs.borrow_mut().clear();
+        self.page.set(false);
+        *self.url.borrow_mut() = None;
+    }
+
     /// Back to no session: the proxy stops, refs and page go.
     fn clear(&self) {
         drop(self.proxy.borrow_mut().take());
         self.prefix.borrow_mut().clear();
         self.deadline.set(None);
-        self.refs.borrow_mut().clear();
-        self.page.set(false);
+        self.leave_page();
         self.stream_off.set(false);
         *self.daemon.borrow_mut() = None;
     }
@@ -180,11 +188,16 @@ impl Session {
     }
 
     /// The ref `r` from the last snapshot.
-    // `click` and `type` read it (Task 16).
-    #[allow(dead_code)]
     #[must_use]
     pub fn ref_info(&self, r: &str) -> Option<RefInfo> {
         self.state.refs.borrow().get(r).cloned()
+    }
+
+    /// The host of the page [`Self::guard_url`] last passed.
+    #[must_use]
+    pub fn page_host(&self) -> Option<String> {
+        let url = self.state.url.borrow();
+        url.as_ref()?.host_str().map(str::to_owned)
     }
 
     /// Starts the browser unless this process's unit is already up, then resets the idle
@@ -308,8 +321,7 @@ impl Session {
     /// `Refused(PRIVATE)` when the navigation failed after the proxy refused a local address
     /// (a redirect there); otherwise what [`Self::ab`] returns.
     pub async fn navigate(&self, ctx: &ToolCtx, url: &Url) -> Result<(), ToolError> {
-        self.state.refs.borrow_mut().clear();
-        self.state.page.set(false);
+        self.state.leave_page();
         let before = self.refused();
         match self.ab(ctx, &["open", url.as_str()], AB_TIMEOUT).await {
             Ok(_) => {
@@ -335,18 +347,22 @@ impl Session {
         let url = Url::parse(said.trim()).map_err(|_| ToolError::Failed("page address".into()))?;
         let refusal = match url.scheme() {
             "http" | "https" => match check_url(&ctx.net, &url).await {
-                Ok(_) => return Ok(Some(url)),
+                Ok(_) => {
+                    self.state.page.set(true);
+                    *self.state.url.borrow_mut() = Some(url.clone());
+                    return Ok(Some(url));
+                }
                 Err(ToolError::Refused(m)) => m,
                 Err(e) => return Err(e),
             },
             "about" | "chrome-error" => {
                 self.state.page.set(false);
+                *self.state.url.borrow_mut() = None;
                 return Ok(None);
             }
             _ => NOT_WEB.to_owned(),
         };
-        self.state.refs.borrow_mut().clear();
-        self.state.page.set(false);
+        self.state.leave_page();
         if let Err(e) = self.ab(ctx, &["open", "about:blank"], AB_TIMEOUT).await {
             tracing::warn!(error = ?e, "leaving a refused page failed");
         }
@@ -358,12 +374,47 @@ impl Session {
     /// # Errors
     /// `Failed` when the reply isn't snapshot JSON.
     pub async fn snapshot(&self, ctx: &ToolCtx) -> Result<String, ToolError> {
-        let raw = self
-            .ab(ctx, &["snapshot", "-c", "--json"], AB_TIMEOUT)
-            .await?;
+        self.snap(ctx, &["snapshot", "-c", "--json"]).await
+    }
+
+    /// The page's interactive elements only, as after an action; the refs are replaced.
+    ///
+    /// # Errors
+    /// As [`Self::snapshot`].
+    pub async fn snapshot_interactive(&self, ctx: &ToolCtx) -> Result<String, ToolError> {
+        self.snap(ctx, &["snapshot", "-i", "-c", "--json"]).await
+    }
+
+    async fn snap(&self, ctx: &ToolCtx, args: &[&str]) -> Result<String, ToolError> {
+        let raw = self.ab(ctx, args, AB_TIMEOUT).await?;
         let snap: Snapshot = parse_reply(&raw)?;
         *self.state.refs.borrow_mut() = snap.refs;
         Ok(snap.snapshot)
+    }
+
+    /// Runs an action that may change the page (`click`, `press Enter`, `back`, …), then
+    /// checks where it ended ([`Self::guard_url`], ruling #40). The old refs are dropped
+    /// first: they belong to the page before.
+    ///
+    /// # Errors
+    /// `Refused` for a local, private or non-web page, and `Refused(PRIVATE)` when the
+    /// action failed or reached an error page after the proxy refused a local address;
+    /// otherwise what [`Self::ab`] returns.
+    pub async fn act(&self, ctx: &ToolCtx, args: &[&str]) -> Result<Option<Url>, ToolError> {
+        self.state.refs.borrow_mut().clear();
+        let before = self.refused();
+        let done = self.ab(ctx, args, AB_TIMEOUT).await;
+        // Checked even when the action failed: it may have navigated first.
+        let here = self.guard_url(ctx).await;
+        let refused = self.refused() > before;
+        match (done, here) {
+            (_, Err(e @ ToolError::Refused(_))) => Err(e),
+            (Err(ToolError::Failed(_)), _) | (Ok(_), Ok(None)) if refused => {
+                Err(ToolError::Refused(PRIVATE.into()))
+            }
+            (Err(e), _) => Err(e),
+            (Ok(_), here) => here,
+        }
     }
 
     /// The agent profile's tabs.
