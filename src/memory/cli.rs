@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
@@ -162,6 +162,8 @@ pub fn load_embedder(paths: &Paths, spec: &ModelSpec) -> (Option<Box<dyn Embedde
 /// # Errors
 /// SQLite fails.
 pub fn export(store: &Store) -> Result<Value, MemoryError> {
+    // One snapshot for every query, so a writer committing mid-export can't tear it.
+    let _snapshot = store.db().unchecked_transaction()?;
     let facts = store.list(true)?;
     let entities: Vec<Value> = store
         .entities()?
@@ -229,8 +231,8 @@ pub fn export(store: &Store) -> Result<Value, MemoryError> {
     }))
 }
 
-/// Writes `json` to `path`, created 0600. An existing file is an error unless `force`; a
-/// symlink never is followed.
+/// Writes `json` to `path`, created 0600. An existing file is an error unless `force`; then
+/// a 0600 temp file in the same directory is renamed over it. Nothing follows a symlink.
 ///
 /// # Errors
 /// [`MemoryError::Io`]: the file exists (without `force`), is a symlink, or can't be written.
@@ -240,30 +242,49 @@ pub fn write_export(path: &Path, json: &Value, force: bool) -> Result<(), Memory
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
         return Err(MemoryError::Io(format!("{} is a symlink", path.display())));
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).mode(0o600);
-    if force {
-        opts.create(true);
-    } else {
-        opts.create_new(true);
-    }
-    let mut f = opts.open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            MemoryError::Io(format!("{} exists; use --force", path.display()))
-        } else {
-            io("creating", &e)
-        }
-    })?;
-    // `mode` only applies to a new file; tighten an old one before it gets the facts.
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| io("making private", &e))?;
-    f.set_len(0).map_err(|e| io("truncating", &e))?;
     let mut text =
         serde_json::to_string_pretty(json).map_err(|e| MemoryError::Invalid(e.to_string()))?;
     text.push('\n');
-    f.write_all(text.as_bytes())
-        .map_err(|e| io("writing", &e))?;
-    f.sync_all().map_err(|e| io("syncing", &e))
+    #[allow(clippy::cast_possible_wrap, reason = "a small flag set")]
+    let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+    let create = |p: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nofollow)
+            .open(p)
+    };
+    let write = |p: &Path| -> Result<(), MemoryError> {
+        let mut f = create(p).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                MemoryError::Io(format!("{} exists; use --force", path.display()))
+            } else {
+                io("creating", &e)
+            }
+        })?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| io("writing", &e))?;
+        f.sync_all().map_err(|e| io("syncing", &e))
+    };
+    if !force {
+        return write(path);
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let result =
+        write(&tmp).and_then(|()| std::fs::rename(&tmp, path).map_err(|e| io("replacing", &e)));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// One line from `input`; only `y`/`yes` (any case) is yes. EOF and errors are no.
@@ -287,7 +308,12 @@ pub enum Consent<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Forgot {
     /// This many rows were erased (the named facts and their earlier versions).
-    Done(usize),
+    Done {
+        /// Rows erased.
+        erased: usize,
+        /// The WAL checkpoint was blocked, so text may stay on disk for now.
+        text_may_remain: bool,
+    },
     /// The answer wasn't yes; nothing changed.
     Declined,
     /// Needs `--yes` or a terminal; nothing changed.
@@ -345,8 +371,11 @@ pub fn forget(
             return Ok(Forgot::Declined);
         }
     }
-    let n = store.forget(ids, Timestamp::now())?;
-    Ok(Forgot::Done(n))
+    let r = store.forget_report(ids, Timestamp::now())?;
+    Ok(Forgot::Done {
+        erased: r.erased,
+        text_may_remain: r.text_may_remain,
+    })
 }
 
 fn ids_vec(set: &BTreeSet<i64>) -> Vec<i64> {
@@ -443,6 +472,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
     use crate::memory::embed::{ModelFile, model_dir};
@@ -564,7 +594,13 @@ mod tests {
         assert!(shown.contains("Forget these? [y/N] "), "{shown}");
         let mut yes = Cursor::new(b"Y\n".to_vec());
         let r = forget(&mut s, &[new], Consent::Ask(&mut yes), &mut Vec::new()).unwrap();
-        assert_eq!(r, Forgot::Done(2));
+        assert_eq!(
+            r,
+            Forgot::Done {
+                erased: 2,
+                text_may_remain: false
+            }
+        );
         assert_eq!(s.count_valid().unwrap(), 0);
     }
 
@@ -594,6 +630,11 @@ mod tests {
         assert!(e.to_string().contains("--force"), "{e}");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_export(&p, &json!({"version": 1, "n": 2}), true).unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["out.json"], "no temp file left behind");
         assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
         let back: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(back["n"], 2);
@@ -665,5 +706,30 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         let info = inspect(&p).unwrap().unwrap();
         assert_eq!(info.loose, ["memory.db mode 0644"]);
+        for (name, m) in [("memory.db-wal", 0o640), ("memory.db-shm", 0o664)] {
+            let f = dir.path().join("mono").join(name);
+            assert!(f.exists(), "{name} exists while the store is open");
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+        std::fs::set_permissions(
+            dir.path().join("mono"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let info = inspect(&p).unwrap().unwrap();
+        assert_eq!(
+            info.loose,
+            [
+                "memory.db mode 0644",
+                "memory.db-wal mode 0640",
+                "memory.db-shm mode 0664",
+                "mono mode 0755"
+            ]
+        );
+        std::fs::set_permissions(
+            dir.path().join("mono"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
     }
 }

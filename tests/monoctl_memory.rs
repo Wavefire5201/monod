@@ -159,8 +159,15 @@ fn memory_forget_requires_yes() {
     assert!(out(&o).contains(SISTER));
     let o = run(d.path(), &["memory", "forget", "--yes", "1"]);
     assert!(o.status.success(), "{}", err(&o));
-    assert!(out(&o).contains(SISTER), "names the fact: {}", out(&o));
-    assert!(out(&o).contains("Forgot 1."), "{}", out(&o));
+    assert!(
+        err(&o).contains(SISTER),
+        "names the fact on stderr: {}",
+        err(&o)
+    );
+    assert_eq!(out(&o), "Forgot 1.\n", "stdout is only the result");
+    // Unrelated facts survive.
+    let rest = out(&run(d.path(), &["memory", "list"]));
+    assert!(rest.contains("The user lives in Lisbon."), "{rest}");
     let o = run(d.path(), &["memory", "list"]);
     assert!(!out(&o).contains(SISTER), "{}", out(&o));
     let o = run(d.path(), &["memory", "list", "--all"]);
@@ -187,10 +194,11 @@ fn memory_forget_takes_earlier_versions_along() {
     let d = seeded();
     let o = run(d.path(), &["memory", "forget", "--yes", "3"]);
     assert!(
-        out(&o).contains("The user lived in Porto.  (earlier version)"),
+        err(&o).contains("The user lived in Porto.  (earlier version)"),
         "{}",
-        out(&o)
+        err(&o)
     );
+    assert!(out(&run(d.path(), &["memory", "list"])).contains(SISTER));
     assert!(out(&o).contains("Forgot 2."), "{}", out(&o));
 }
 

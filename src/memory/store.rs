@@ -140,6 +140,15 @@ pub struct JobStatus {
     pub has_payload: bool,
 }
 
+/// What [`Store::forget_report`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgetReport {
+    /// Rows erased.
+    pub erased: usize,
+    /// The WAL could not be fully checkpointed, so erased text may linger in `-wal`.
+    pub text_may_remain: bool,
+}
+
 /// The memory database.
 pub struct Store {
     conn: Connection,
@@ -492,6 +501,20 @@ impl Store {
     /// # Errors
     /// SQLite fails.
     pub fn forget(&mut self, ids: &[i64], now: Timestamp) -> Result<usize, MemoryError> {
+        self.forget_report(ids, now).map(|r| r.erased)
+    }
+
+    /// [`Store::forget`], also saying whether the WAL checkpoint finished. When it didn't (a
+    /// reader held the WAL), the erased text may stay in the `-wal` file until a later
+    /// checkpoint.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn forget_report(
+        &mut self,
+        ids: &[i64],
+        now: Timestamp,
+    ) -> Result<ForgetReport, MemoryError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -542,17 +565,31 @@ impl Store {
             tx.execute_batch("INSERT INTO facts_fts(facts_fts) VALUES ('optimize');")?;
         }
         tx.commit()?;
+        let mut text_may_remain = false;
         if !targets.is_empty() {
             // Best effort: the forget is committed. A reader may keep the WAL from being
             // truncated; a later checkpoint clears it.
-            if let Err(e) = self
+            let row = self
                 .conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            {
-                tracing::debug!(error = %e, "memory: checkpoint after forget failed");
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                });
+            match row {
+                Ok((busy, log, done)) => text_may_remain = busy != 0 || log != done,
+                Err(e) => {
+                    text_may_remain = true;
+                    tracing::debug!(error = %e, "memory: checkpoint after forget failed");
+                }
             }
         }
-        Ok(targets.len())
+        Ok(ForgetReport {
+            erased: targets.len(),
+            text_may_remain,
+        })
     }
 
     /// The facts with these ids, in the given order; unknown ids are skipped.
@@ -1595,6 +1632,27 @@ mod tests {
         assert_eq!(w.forget(&[id], t(1)).unwrap(), 1);
         drop(tx);
         assert_eq!(r.count_valid().unwrap(), 0);
+    }
+
+    #[test]
+    fn forget_report_says_when_a_reader_kept_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let mut w = Store::open(&path).unwrap();
+        let a = w.insert_fact(&new("Works in Porto"), t(0)).unwrap();
+        let b = w.insert_fact(&new("Likes tea"), t(0)).unwrap();
+        let mut r = Store::open_reader(&path).unwrap();
+        let tx = r.conn().transaction().unwrap();
+        let _: i64 = tx
+            .query_row("SELECT count(*) FROM facts", [], |row| row.get(0))
+            .unwrap();
+        w.conn().busy_timeout(Duration::from_millis(10)).unwrap();
+        let held = w.forget_report(&[a], t(1)).unwrap();
+        assert_eq!(held.erased, 1);
+        assert!(held.text_may_remain, "{held:?}");
+        drop(tx);
+        let clean = w.forget_report(&[b], t(2)).unwrap();
+        assert_eq!((clean.erased, clean.text_may_remain), (1, false));
     }
 
     #[test]

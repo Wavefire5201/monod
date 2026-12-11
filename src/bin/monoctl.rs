@@ -406,11 +406,19 @@ fn memory_forget(args: &[String]) -> Result<ExitCode, String> {
     } else {
         Consent::Unavailable
     };
-    let done = cli::forget(&mut store, &ids, consent, &mut std::io::stdout())
+    let done = cli::forget(&mut store, &ids, consent, &mut std::io::stderr())
         .map_err(|e| e.to_string())?;
     Ok(match done {
-        Forgot::Done(n) => {
-            println!("Forgot {n}.");
+        Forgot::Done {
+            erased,
+            text_may_remain,
+        } => {
+            let note = if text_may_remain {
+                " Some text may stay on disk until mono checkpoints."
+            } else {
+                ""
+            };
+            println!("Forgot {erased}.{note}");
             ExitCode::SUCCESS
         }
         Forgot::Declined => {
@@ -638,12 +646,7 @@ fn memory_checks(status: Option<&StatusInfo>) -> Vec<(String, Check)> {
     };
     out.push(("memory".into(), db));
     if let Some(s) = status {
-        let monod = match s.memory.as_str() {
-            "on" => Check::Ok("on".into()),
-            m if m.starts_with("disabled") => Check::Fail(m.into()),
-            m => Check::Warn(m.into()),
-        };
-        out.push(("monod memory".into(), monod));
+        out.push(("monod memory".into(), monod_memory(&s.memory)));
     }
     let dir = mono::memory::embed::model_dir(&paths, POTION.name);
     let embedder = if mono::memory::embed::model_present(&dir, &POTION) {
@@ -653,6 +656,15 @@ fn memory_checks(status: Option<&StatusInfo>) -> Vec<(String, Check)> {
     };
     out.push(("embedder".into(), embedder));
     out
+}
+
+/// monod's own `status.memory`: `on` is fine, `disabled: …` fails, anything else (`off`) warns.
+fn monod_memory(state: &str) -> Check {
+    match state {
+        "on" => Check::Ok("on".into()),
+        m if m.starts_with("disabled") => Check::Fail(m.into()),
+        m => Check::Warn(m.into()),
+    }
 }
 
 /// The Hyprland socket answers `j/version`; no socket is `missing`, a broken one `fail`.
@@ -911,7 +923,16 @@ fn write_private(dest: &Path, secret: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::find_cpa_key;
+    use super::{Check, find_cpa_key, monod_memory};
+
+    #[test]
+    fn monod_memory_states_map_to_checks() {
+        assert_eq!(monod_memory("on").to_string(), "ok (on)");
+        assert_eq!(monod_memory("off").to_string(), "warn (off)");
+        let d = monod_memory("disabled: database");
+        assert!(matches!(d, Check::Fail(_)));
+        assert_eq!(d.to_string(), "fail (disabled: database)");
+    }
 
     const DECOY: &str =
         "openai-compatibility:\n  - name: up\n    api-keys:\n      - \"sk-upstream-secret\"\n";
