@@ -1,6 +1,6 @@
 """Where the time goes in a voice turn: a clip with the wake phrase (default "Hey Mono") and a question is played in real time,
 and every engine event is stamped relative to the moment the speech ended. Needs hex and the network.
-Run: .venv/bin/python tests/latency.py [--brain hermes|opencode|mono] [clip ...]   (clips: lat_ask_mono lat_fast_mono; with --wake hermes: lat_ask lat_fast)"""
+Run: .venv/bin/python tests/latency.py [clip ...]   (clips: lat_ask_mono lat_fast_mono; with --wake hermes: lat_ask lat_fast)"""
 import io
 import json
 import sys

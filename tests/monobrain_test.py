@@ -251,7 +251,7 @@ check("default socket path", monobrain.socket_path() == "/run/x/mono/mono.sock")
 
 # engine glue: an announce is spoken and shown when idle, and the latest waits for idle when busy
 import io  # noqa: E402
-from contextlib import redirect_stdout  # noqa: E402
+from contextlib import redirect_stderr, redirect_stdout  # noqa: E402
 import engine  # noqa: E402
 
 eng = engine.Engine.__new__(engine.Engine)
@@ -274,6 +274,30 @@ check("busy announce is held, latest wins", held == ("second", ["Timer is done."
 check("queued announce re-queued on idle", eng.cmds.get_nowait() == "_announce second")
 events = [json.loads(line) for line in out.getvalue().splitlines()]
 check("announce event emitted", {"type": "announce", "text": "Timer is done."} in events, events)
+
+from monobrain import yes_or_no  # noqa: E402
+for text, want in [("yes", "once"), ("go ahead", "once"), ("no", "deny"), ("wait", "deny"),
+                   ("yes but not that", "deny"), ("maybe", None), ("", None)]:
+    check(f"yes_or_no({text!r}) = {want}", yes_or_no(text) == want, yes_or_no(text))
+
+for old in (["--brain", "mono"], ["--llm", "cpa"], ["--no-fast-lane"], ["--chat-model", "x"], ["--fast-model", "x"]):
+    try:
+        with redirect_stderr(io.StringIO()):
+            engine.parse_args(old)
+        check(f"{old[0]} is rejected", False)
+    except SystemExit as e:
+        check(f"{old[0]} is rejected", e.code == 2, e.code)
+
+e2 = engine.Engine.__new__(engine.Engine)
+e2.cmds = __import__("queue").Queue()
+check("no chat -> no brain", e2.make_brain(engine.parse_args(["--no-chat"])) == (None, ""))
+check("--file -> no brain", e2.make_brain(engine.parse_args(["--file", "x.wav"])) == (None, ""))
+os.environ["MONO_SOCKET"] = dead
+brain, label = e2.make_brain(engine.parse_args([]))
+check("chat -> mono", isinstance(brain, monobrain.MonoBrain) and label == "mono", label)
+brain.stop()
+ROOT = Path(__file__).resolve().parent.parent
+check("removed brains are gone", not any((ROOT / f).exists() for f in ("agent.py", "chat.py", "fast" + "lane.py")))
 
 fake.close()
 print("FAIL" if fails else "PASS")

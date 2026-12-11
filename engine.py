@@ -3,12 +3,12 @@
 Events: ready, wake {keyword}, listen (a follow-up turn started without the wake word),
 state {idle|listening|finishing|thinking|replying|followup_pending|followup, window?}, level {rms},
 partial {text}, final {text, cancelled}, reply {text} (streamed, full text so far),
-reply_end {text}, reply_error {message}, tool {label, detail} (Hermes started a tool),
-approval {text} (Hermes asks permission; the next utterance answers yes or no), end (conversation over), error {message},
+reply_end {text}, reply_error {message}, tool {label, detail} (mono started a tool),
+approval {text} (mono asks permission; the next utterance answers yes or no), end (conversation over), error {message},
 announce {text} (mono said something unprompted while idle), display {kind, ref} (mono wants something shown),
 rejected {where: wake|barge_in|followup, score} (the speaker check turned a voice away; --speaker me).
 followup_pending: the reply is complete but still being spoken; the follow-up ring shows full and holds until
-state followup (with window) starts it draining. ready {phrases, model} carries the brain label ("mono", "hermes", ...).
+state followup (with window) starts it draining. ready {phrases, model} carries the brain label (always "mono").
 Stdin commands: "trigger" (fake a wake), "cancel", "ask <text>" (type instead of speak).
 """
 
@@ -29,10 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
-from agent import HermesAgent, load_config as hermes_config, yes_or_no
-from fastlane import Router
-from monobrain import MonoBrain
-from chat import PROVIDERS, Chat
+from monobrain import MonoBrain, yes_or_no
 from speech import DEFAULT_VOICE, Speaker
 from wake import PHRASES, SR, WakeDetector, make_vad, strip_wake
 
@@ -249,7 +246,7 @@ class Engine:
         self.voice_id = self.load_voice_id(args)
         self.chat, self.brain_label = self.make_brain(args)
         self.queued_announce = None  # latest announcement that arrived mid-conversation, spoken once idle
-        self.approving = False  # Hermes asked for permission; the next utterance answers it
+        self.approving = False  # mono asked for permission; the next utterance answers it
         self.cmds = queue.Queue()
         # Replies are spoken too. The mic hears the speakers, so while it talks only the wake phrase (barge-in)
         # is listened for, and the follow-up window opens once it has finished.
@@ -299,24 +296,14 @@ class Engine:
         return False
 
     def make_brain(self, args):
-        brain = args.brain if args.chat else "none"
-        if brain == "auto":
-            brain = "hermes" if hermes_config() else "opencode"
-        if brain == "hermes":
-            agent = Router(HermesAgent(), args.fast_model, args.llm) if args.fast_lane else HermesAgent()
-            agent.on_tool = lambda label, detail: emit("tool", label=label, detail=detail[:200])
-            agent.on_approval = lambda question, _ev: self.cmds.put("_approval " + question)
-            return agent, agent.label
-        if brain == "mono":
-            mono = MonoBrain()
-            mono.on_tool = lambda label, detail: emit("tool", label=label, detail=detail[:200])
-            mono.on_approval = lambda question, _ev: self.cmds.put("_approval " + question)
-            mono.on_display = lambda kind, ref: emit("display", what=kind, ref=ref)
-            mono.on_announce = lambda text: self.cmds.put("_announce " + text)
-            return mono, mono.label
-        if brain == "opencode":
-            return Chat(args.chat_model, provider=args.llm), args.chat_model
-        return None, ""
+        if not args.chat:
+            return None, ""
+        mono = MonoBrain()
+        mono.on_tool = lambda label, detail: emit("tool", label=label, detail=detail[:200])
+        mono.on_approval = lambda question, _ev: self.cmds.put("_approval " + question)
+        mono.on_display = lambda kind, ref: emit("display", what=kind, ref=ref)
+        mono.on_announce = lambda text: self.cmds.put("_announce " + text)
+        return mono, mono.label
 
     def reset_listen(self):
         self.utt = []
@@ -474,7 +461,7 @@ class Engine:
         self.approving = False
         self.set_mode("thinking")  # the run resumes (or wraps up after a no) on the same stream
         if not self.chat.answer(choice):
-            emit("reply_error", message="Couldn't send your answer to Hermes.")
+            emit("reply_error", message="Couldn't send your answer to mono.")
             self.cmds.put("_followup 8")
 
     def start_followup(self, words, window=None):
@@ -630,7 +617,7 @@ class Engine:
     def read_stdin(self):
         for line in sys.stdin:
             self.cmds.put(line.strip())
-        # EOF: the overlay (our parent) is gone, so stop holding the mic, and stop any Hermes run still going.
+        # EOF: the overlay (our parent) is gone, so stop holding the mic, and stop any mono run still going.
         if not self.args.keep_alive:
             if self.chat:
                 self.chat.stop(wait=True)
@@ -685,20 +672,6 @@ def parse_args(argv=None):
     ap.add_argument("--max-seconds", type=float, default=30.0)
     ap.add_argument("--partial-every", type=float, default=0.45)
     ap.add_argument("--keep-alive", action="store_true", help="keep listening after stdin closes")
-    ap.add_argument("--brain", choices=["auto", "hermes", "opencode", "mono"], default="auto",
-                    help="hermes: the Hermes Agent API (tools, memory) from ~/.config/hermes-wake/hermes.env; "
-                         "opencode: plain chat with --chat-model; mono: monod over its socket ($MONO_SOCKET); auto: hermes when configured")
-    ap.add_argument("--llm", choices=PROVIDERS, default="local",
-                    help="gateway for the fast lane and --brain opencode: go (OpenCode Go); local (the Qwen4 Strata server "
-                         "on :8095, ~4x faster first token, Go whenever its one slot is busy); cpa (the local CLIProxyAPI "
-                         "on :8317, ChatGPT/Copilot logins, ~0.4 s slower per call). Hermes picks its own.")
-    ap.add_argument("--chat-model", default="gpt-5.6-luna",
-                    help="OpenCode Go model for --brain opencode and the fast lane (free option: subq-savant-1.4-free)")
-    ap.add_argument("--fast-model", default=None,
-                    help="model for the fast lane (default: claude-haiku-5-5 on go and as local's fallback; gpt-5.6-luna on "
-                         "cpa, which has no Claude)")
-    ap.add_argument("--no-fast-lane", dest="fast_lane", action="store_false",
-                    help="send desktop requests (volume, media, RAM, timers) to Hermes too")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
     ap.add_argument("--voice", default=DEFAULT_VOICE,
                     help="Phonon voice that reads replies aloud (Hadley, Miles, Maeve, Harper, ...; "
@@ -710,8 +683,6 @@ def parse_args(argv=None):
     ap.add_argument("--file", help="feed a WAV instead of the mic (testing)")
     ap.add_argument("--realtime", action="store_true", help="with --file, pace at real time")
     args = ap.parse_args(argv)
-    if args.fast_model is None:
-        args.fast_model = "gpt-5.6-luna" if args.llm == "cpa" else "claude-haiku-5-5"
     if args.device and args.device.isdigit():
         args.device = int(args.device)
     if args.file:
