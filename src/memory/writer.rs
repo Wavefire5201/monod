@@ -84,7 +84,7 @@ const IDENTITY_PREDS: [&str; 12] = [
     "name_of",
 ];
 /// Words a `.` follows without ending a sentence.
-const ABBREVIATIONS: [&str; 10] = [
+pub(crate) const ABBREVIATIONS: [&str; 10] = [
     "dr", "mr", "mrs", "ms", "st", "jr", "sr", "prof", "vs", "etc",
 ];
 
@@ -845,7 +845,7 @@ fn first_sentences(s: &str, max: usize) -> &str {
 
 /// Whether `text` states the user's own name (N1): a known phrase, "<Name> is the user",
 /// or the appositive "the user, <Name>,".
-fn names_the_user(text: &str) -> bool {
+pub(crate) fn names_the_user(text: &str) -> bool {
     let t = super::normalize(text).replace('\u{2019}', "'");
     if NAMES_THE_USER.iter().any(|p| t.contains(p)) {
         return true;

@@ -1,4 +1,4 @@
-The user's name is Sam.
+The user's name is Sam. Sam likes tea.
 §
 The user's sister Mei lives in Porto.
 §

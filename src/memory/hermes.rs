@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -17,7 +18,7 @@ use rusqlite::{OptionalExtension as _, params};
 use sha2::{Digest as _, Sha256};
 
 use super::secrets::looks_secret;
-use super::writer::{Job, JobSource, LINE_MAX, Line, Outcome, Role};
+use super::writer::{ABBREVIATIONS, Job, JobSource, LINE_MAX, Line, Outcome, Role, names_the_user};
 use super::{JobStatus, MemoryError, Store, normalize};
 
 /// The largest file read. Hermes caps them at a few thousand characters.
@@ -80,13 +81,14 @@ pub struct HermesEntry {
 /// holding only `§`, trimmed; empty ones and repeats (after [`normalize`]) are dropped.
 ///
 /// # Errors
-/// Neither file exists, one can't be read, or one isn't in the format above: not UTF-8,
-/// JSON, over 256 KiB, or an entry longer than [`LINE_MAX`] characters.
+/// Neither file exists, one isn't a regular file or can't be read, or one isn't in the
+/// format above: not UTF-8, JSON, over 256 KiB, or no entry of at most [`LINE_MAX`]
+/// characters. Single oversized entries are kept; [`enqueue`] skips them.
 pub fn parse_dir(path: &Path) -> Result<Vec<HermesEntry>, MemoryError> {
     let has_files = |d: &Path| {
         [HermesFile::User, HermesFile::Notes]
             .iter()
-            .any(|f| d.join(f.name()).is_file())
+            .any(|f| std::fs::symlink_metadata(d.join(f.name())).is_ok())
     };
     let nested = path.join("memories");
     let dir = if !has_files(path) && has_files(&nested) {
@@ -118,11 +120,34 @@ pub fn parse_dir(path: &Path) -> Result<Vec<HermesEntry>, MemoryError> {
 /// The file's text, or `None` when it doesn't exist.
 fn read(path: &Path, file: HermesFile) -> Result<Option<String>, MemoryError> {
     let name = file.name();
-    let f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let not_regular = || MemoryError::Invalid(format!("{name} isn't a regular file"));
+    // Checked before opening, and opened non-blocking and checked again, so a FIFO or a
+    // device never blocks the read.
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(not_regular()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(MemoryError::Io(format!("{name} is a broken link")));
+            }
+            return Ok(None);
+        }
         Err(e) => return Err(MemoryError::Io(format!("opening {name}: {e}"))),
-    };
+    }
+    #[allow(clippy::cast_possible_wrap, reason = "a small flag set")]
+    let nonblock = rustix::fs::OFlags::NONBLOCK.bits() as i32;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nonblock)
+        .open(path)
+        .map_err(|e| MemoryError::Io(format!("opening {name}: {e}")))?;
+    if !f
+        .metadata()
+        .map_err(|e| MemoryError::Io(format!("opening {name}: {e}")))?
+        .is_file()
+    {
+        return Err(not_regular());
+    }
     let mut bytes = Vec::new();
     f.take(FILE_MAX + 1)
         .read_to_end(&mut bytes)
@@ -134,6 +159,7 @@ fn read(path: &Path, file: HermesFile) -> Result<Option<String>, MemoryError> {
     }
     let text = String::from_utf8(bytes)
         .ok()
+        .map(|t| t.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(t))
         .filter(|t| !t.contains('\0'))
         .ok_or_else(|| MemoryError::Invalid(format!("{name} isn't UTF-8 text; {FORMAT_HINT}")))?;
     if text.trim_start().starts_with(['{', '[']) {
@@ -162,21 +188,61 @@ fn parse_text(file: HermesFile, text: &str) -> Result<Vec<HermesEntry>, MemoryEr
         if t.is_empty() {
             continue;
         }
-        let n = out.len() + 1;
-        let len = t.chars().count();
-        if len > LINE_MAX {
-            return Err(MemoryError::Invalid(format!(
-                "{} entry {n} is {len} characters, over {LINE_MAX}; {FORMAT_HINT}",
-                file.name()
-            )));
-        }
         out.push(HermesEntry {
             file,
-            n,
+            n: out.len() + 1,
             text: t.to_owned(),
         });
     }
+    // One blob with no delimiter, or nothing but oversized entries: not this format.
+    if !out.is_empty() && out.iter().all(too_long) {
+        return Err(MemoryError::Invalid(format!(
+            "{} has no entry of at most {LINE_MAX} characters; {FORMAT_HINT}",
+            file.name()
+        )));
+    }
     Ok(out)
+}
+
+/// Longer than a writer line may be.
+fn too_long(e: &HermesEntry) -> bool {
+    e.text.chars().count() > LINE_MAX
+}
+
+/// `text` without its sentences that name the user (N1), the rest joined by spaces; `text`
+/// itself when none does. A sentence ends at `.`, `!` or `?` before whitespace or the end,
+/// except a `.` after a common abbreviation ("Dr.").
+#[must_use]
+pub fn drop_user_name(text: &str) -> String {
+    let mut sentences = Vec::new();
+    let (mut start, mut word) = (0, 0);
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if matches!(c, '.' | '!' | '?') {
+            let ends = chars.peek().is_none_or(|(_, c)| c.is_whitespace());
+            let abbr = c == '.' && ABBREVIATIONS.contains(&text[word..i].to_lowercase().as_str());
+            if ends && !abbr {
+                sentences.push(&text[start..i + c.len_utf8()]);
+                start = i + c.len_utf8();
+            }
+        } else if c.is_whitespace() {
+            word = i + c.len_utf8();
+        }
+    }
+    sentences.push(&text[start..]);
+    let sentences: Vec<&str> = sentences
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !sentences.iter().any(|s| names_the_user(s)) {
+        return text.to_owned();
+    }
+    sentences
+        .into_iter()
+        .filter(|s| !names_the_user(s))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `hermes:` and the hex SHA-256 of the file's tag, a newline and the normalized text.
@@ -189,7 +255,8 @@ pub fn entry_key(e: &HermesEntry) -> String {
     })
 }
 
-/// The writer job of `e`: one user line holding the entry.
+/// The writer job of `e`: one user line holding the entry without the sentences that name
+/// the user ([`drop_user_name`]).
 #[must_use]
 pub fn job(e: &HermesEntry, now: Timestamp) -> Job {
     Job {
@@ -199,7 +266,7 @@ pub fn job(e: &HermesEntry, now: Timestamp) -> Job {
         ended: now,
         lines: vec![Line {
             role: Role::User,
-            text: e.text.clone(),
+            text: drop_user_name(&e.text),
         }],
     }
 }
@@ -209,6 +276,10 @@ pub fn job(e: &HermesEntry, now: Timestamp) -> Job {
 pub enum Queued {
     /// It looks like a secret, so it was never queued.
     Secret,
+    /// Every sentence of it names the user (N1), so it was never queued.
+    NamesUser,
+    /// It is longer than [`LINE_MAX`] characters, so it was never queued.
+    TooLong,
     /// An earlier import wrote it.
     Imported,
     /// Queued now as this job.
@@ -225,8 +296,21 @@ impl Queued {
     pub fn job(self) -> Option<i64> {
         match self {
             Self::New(id) | Self::Waiting(id) | Self::Retried(id) => Some(id),
-            Self::Secret | Self::Imported => None,
+            Self::Secret | Self::NamesUser | Self::TooLong | Self::Imported => None,
         }
+    }
+}
+
+/// Why `e` is never queued, if it isn't.
+fn skip(e: &HermesEntry) -> Option<Queued> {
+    if too_long(e) {
+        Some(Queued::TooLong)
+    } else if looks_secret(&e.text) {
+        Some(Queued::Secret)
+    } else if drop_user_name(&e.text).is_empty() {
+        Some(Queued::NamesUser)
+    } else {
+        None
     }
 }
 
@@ -246,7 +330,8 @@ fn existing(store: &Store, key: &str) -> Result<Option<JobStatus>, MemoryError> 
     })
 }
 
-/// Queues every entry that doesn't look like a secret under [`entry_key`]. A key already
+/// Queues every entry that isn't too long, doesn't look like a secret and says more than
+/// the user's name under [`entry_key`], without its sentences naming the user. A key already
 /// queued is waited for, a written one skipped, and one whose job was given up (out of
 /// attempts, or a day of transport failures) is queued again with a fresh payload.
 ///
@@ -259,8 +344,8 @@ pub fn enqueue(
 ) -> Result<Vec<Queued>, MemoryError> {
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
-        if looks_secret(&e.text) {
-            out.push(Queued::Secret);
+        if let Some(q) = skip(e) {
+            out.push(q);
             continue;
         }
         let key = entry_key(e);
@@ -291,7 +376,8 @@ pub fn enqueue(
     Ok(out)
 }
 
-/// What `--dry-run` prints: entries and secret-looking ones per file and, when the database
+/// What `--dry-run` prints: entries per file and those [`enqueue`] would skip (secrets,
+/// only the user's name, too long) and, when the database
 /// exists, how many an earlier run already queued or wrote. Never entry text.
 ///
 /// # Errors
@@ -301,8 +387,13 @@ pub fn dry_run(entries: &[HermesEntry], store: Option<&Store>) -> Result<String,
     let (mut imported, mut queued, mut todo) = (0, 0, 0);
     for file in [HermesFile::User, HermesFile::Notes] {
         let mine: Vec<&HermesEntry> = entries.iter().filter(|e| e.file == file).collect();
-        let secrets = mine.iter().filter(|e| looks_secret(&e.text)).count();
-        let _ = writeln!(
+        let count = |q: Queued| mine.iter().filter(|e| skip(e) == Some(q)).count();
+        let (secrets, names, long) = (
+            count(Queued::Secret),
+            count(Queued::NamesUser),
+            count(Queued::TooLong),
+        );
+        let _ = write!(
             out,
             "{}: {} entries, {secrets} {}",
             file.name(),
@@ -313,7 +404,15 @@ pub fn dry_run(entries: &[HermesEntry], store: Option<&Store>) -> Result<String,
                 "look like secrets"
             }
         );
-        for e in mine.into_iter().filter(|e| !looks_secret(&e.text)) {
+        if names > 0 {
+            let verb = if names == 1 { "names" } else { "name" };
+            let _ = write!(out, ", {names} only {verb} the user");
+        }
+        if long > 0 {
+            let _ = write!(out, ", {long} too long");
+        }
+        out.push('\n');
+        for e in mine.into_iter().filter(|e| skip(e).is_none()) {
             match store
                 .map(|s| existing(s, &entry_key(e)))
                 .transpose()?
@@ -394,6 +493,8 @@ pub fn place(e: &HermesEntry) -> String {
 pub fn queued_line(e: &HermesEntry, q: Queued) -> Option<String> {
     let what = match q {
         Queued::Secret => "skipped (looks like a secret)",
+        Queued::NamesUser => "skipped (only names the user)",
+        Queued::TooLong => "skipped (too long)",
         Queued::Imported => "skipped (already imported)",
         Queued::Waiting(_) => "already queued",
         Queued::Retried(_) => "queued again (failed before)",
@@ -444,6 +545,21 @@ pub fn done_lines(
     Ok(out)
 }
 
+/// The closing line of an import.
+#[must_use]
+pub fn totals(facts: usize, written: usize, skipped: usize, failed: usize, still: usize) -> String {
+    let fact = if facts == 1 { "fact" } else { "facts" };
+    let entry = if written == 1 { "entry" } else { "entries" };
+    let mut out = format!("added {facts} {fact} from {written} {entry}, skipped {skipped}");
+    if failed > 0 {
+        let _ = write!(out, ", failed {failed}");
+    }
+    if still > 0 {
+        let _ = write!(out, "; {still} still queued, monod will finish them");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -477,7 +593,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                entry(User, 1, "The user's name is Sam."),
+                entry(User, 1, "The user's name is Sam. Sam likes tea."),
                 entry(User, 2, "The user's sister Mei lives in Porto."),
                 entry(
                     User,
@@ -562,6 +678,175 @@ mod tests {
                 other => panic!("{what}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn sentences_naming_the_user_are_dropped_before_queueing() {
+        let e = entry(
+            HermesFile::User,
+            1,
+            "The user's name is Sam. Sam likes tea.",
+        );
+        assert_eq!(job(&e, now()).lines[0].text, "Sam likes tea.");
+        let doc = entry(
+            HermesFile::User,
+            2,
+            "Dr. Lee is the user's doctor. Call the user Sam! Mei is the user's sister?",
+        );
+        assert_eq!(
+            job(&doc, now()).lines[0].text,
+            "Dr. Lee is the user's doctor. Mei is the user's sister?"
+        );
+        // Nothing dropped: the text is queued as it is, line breaks and all.
+        let two = entry(HermesFile::Notes, 1, "Line one\nline two. Still here.");
+        assert_eq!(job(&two, now()).lines[0].text, two.text);
+        // Only the name: skipped and reported, never queued.
+        let only = entry(HermesFile::User, 3, "The user's name is Sam.");
+        let mut s = Store::open_in_memory().unwrap();
+        let q = enqueue(&mut s, &[e.clone(), only.clone()], now()).unwrap();
+        assert_eq!(q, [Queued::New(1), Queued::NamesUser]);
+        assert_eq!(
+            queued_line(&only, Queued::NamesUser).unwrap(),
+            "skipped (only names the user): USER.md entry 3"
+        );
+        let payloads: String = s
+            .db()
+            .prepare("SELECT group_concat(payload) FROM pending_writes")
+            .unwrap()
+            .query_row([], |r| r.get(0))
+            .unwrap();
+        assert!(!payloads.contains("name is Sam"), "{payloads}");
+        assert!(payloads.contains("Sam likes tea."), "{payloads}");
+        // The key is the whole entry's, so the filter can change without a re-import.
+        assert_eq!(s.jobs(&[1]).unwrap()[0].source_key, entry_key(&e));
+        assert_eq!(
+            dry_run(&[e, only], None).unwrap(),
+            "USER.md: 2 entries, 0 look like secrets, 1 only names the user\n\
+             MEMORY.md: 0 entries, 0 look like secrets\n\
+             would queue 1\n"
+        );
+    }
+
+    #[test]
+    fn an_oversized_entry_is_skipped_not_fatal() {
+        let d = tempfile::TempDir::new().unwrap();
+        let long = "word ".repeat(240);
+        std::fs::write(
+            d.path().join("USER.md"),
+            format!("Short one.\n§\n{long}\n§\nShort two."),
+        )
+        .unwrap();
+        let es = parse_dir(d.path()).unwrap();
+        assert_eq!(es.len(), 3);
+        let mut s = Store::open_in_memory().unwrap();
+        let q = enqueue(&mut s, &es, now()).unwrap();
+        assert_eq!(q, [Queued::New(1), Queued::TooLong, Queued::New(2)]);
+        assert_eq!(
+            queued_line(&es[1], Queued::TooLong).unwrap(),
+            "skipped (too long): USER.md entry 2"
+        );
+        assert_eq!(
+            dry_run(&es, None).unwrap(),
+            "USER.md: 3 entries, 0 look like secrets, 1 too long\n\
+             MEMORY.md: 0 entries, 0 look like secrets\n\
+             would queue 2\n"
+        );
+        // Every entry oversized: not the format.
+        std::fs::write(d.path().join("USER.md"), format!("{long}\n§\n{long}")).unwrap();
+        match parse_dir(d.path()) {
+            Err(MemoryError::Invalid(m)) => assert!(m.contains("USER.md"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_leading_bom_is_stripped() {
+        let d = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            d.path().join("USER.md"),
+            "\u{feff}§\nNote one.\n§\nNote two.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_dir(d.path()).unwrap(),
+            [
+                entry(HermesFile::User, 1, "Note one."),
+                entry(HermesFile::User, 2, "Note two."),
+            ]
+        );
+        let key = |text: &str| {
+            std::fs::write(d.path().join("USER.md"), text).unwrap();
+            entry_key(&parse_dir(d.path()).unwrap()[0])
+        };
+        assert_eq!(key("\u{feff}Mei is a nurse.\n"), key("Mei is a nurse.\n"));
+        std::fs::write(d.path().join("USER.md"), "\u{feff}{\"a\": 1}").unwrap();
+        assert!(matches!(parse_dir(d.path()), Err(MemoryError::Invalid(m)) if m.contains("JSON")));
+    }
+
+    /// `parse_dir` on another thread, failing instead of hanging if it blocks.
+    fn parse_within(path: &Path) -> Result<Vec<HermesEntry>, MemoryError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.to_path_buf();
+        std::thread::spawn(move || tx.send(parse_dir(&p)));
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("parse_dir blocked")
+    }
+
+    #[test]
+    fn non_regular_files_are_refused_without_blocking() {
+        let d = tempfile::TempDir::new().unwrap();
+        let fifo = d.path().join("USER.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(d.path().join("MEMORY.md"), "Note one.").unwrap();
+        match parse_within(d.path()) {
+            Err(MemoryError::Invalid(m)) => {
+                assert_eq!(m, "USER.md isn't a regular file");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A FIFO alone still counts as there, so the message names it.
+        std::fs::remove_file(d.path().join("MEMORY.md")).unwrap();
+        assert!(
+            matches!(parse_within(d.path()), Err(MemoryError::Invalid(m)) if m.contains("regular"))
+        );
+        // A link to a device, and a directory.
+        std::fs::remove_file(&fifo).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &fifo).unwrap();
+        assert!(
+            matches!(parse_within(d.path()), Err(MemoryError::Invalid(m)) if m.contains("regular"))
+        );
+        std::fs::remove_file(&fifo).unwrap();
+        std::fs::create_dir(&fifo).unwrap();
+        assert!(
+            matches!(parse_within(d.path()), Err(MemoryError::Invalid(m)) if m.contains("regular"))
+        );
+        // A link to a regular file is fine.
+        std::fs::remove_dir(&fifo).unwrap();
+        std::fs::write(d.path().join("real.md"), "Note one.").unwrap();
+        std::os::unix::fs::symlink(d.path().join("real.md"), &fifo).unwrap();
+        assert_eq!(parse_within(d.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn totals_pluralise() {
+        assert_eq!(
+            totals(1, 1, 1, 0, 0),
+            "added 1 fact from 1 entry, skipped 1"
+        );
+        assert_eq!(
+            totals(0, 0, 7, 0, 0),
+            "added 0 facts from 0 entries, skipped 7"
+        );
+        assert_eq!(
+            totals(4, 6, 1, 1, 2),
+            "added 4 facts from 6 entries, skipped 1, failed 1; 2 still queued, monod will finish them"
+        );
     }
 
     #[test]

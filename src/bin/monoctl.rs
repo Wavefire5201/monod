@@ -1,6 +1,5 @@
 //! `monoctl` entry point.
 
-use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -575,18 +574,10 @@ fn wait_for_writes(
         }
         waiting = still;
     }
-    let mut total = format!("added {facts} facts from {written} entries, skipped {skipped}");
-    if failed > 0 {
-        let _ = write!(total, ", failed {failed}");
-    }
-    if !waiting.is_empty() {
-        let _ = write!(
-            total,
-            "; {} still queued, monod will finish them",
-            waiting.len()
-        );
-    }
-    println!("{total}");
+    println!(
+        "{}",
+        hermes::totals(facts, written, skipped, failed, waiting.len())
+    );
     Ok(if failed > 0 {
         ExitCode::FAILURE
     } else {

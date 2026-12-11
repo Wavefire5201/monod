@@ -186,16 +186,19 @@ async fn import_idempotent() {
             )
         })
         .collect();
-    assert_eq!(
-        sources[0],
-        ("hermes_user".into(), "The user's name is Sam.".into())
-    );
+    assert_eq!(sources[0], ("hermes_user".into(), "Sam likes tea.".into()));
     assert_eq!(
         sources[2].1,
         "The user's lease renews under § 4 of the contract\nevery March."
     );
     assert_eq!(sources[3], ("hermes_notes".into(), SHORT.into()));
-    assert!(!reqs.iter().any(|r| r.to_string().contains("hunter2")));
+    for r in &reqs {
+        let body = r.to_string();
+        assert!(
+            !body.contains("hunter2") && !body.contains("name is Sam"),
+            "{body}"
+        );
+    }
 
     // Again: every entry was imported, and the model hears nothing more.
     let o = import(dir, &[]).await;
