@@ -3,6 +3,7 @@
 mod apps;
 mod browser;
 mod clipboard;
+mod desktop;
 mod desktop_entry;
 pub(crate) mod detach;
 pub(crate) mod display;
@@ -446,6 +447,7 @@ impl Registry {
             Box::new(files::Files::from_env()),
             Box::new(clipboard::Clipboard),
             Box::new(notify::Notify),
+            Box::new(desktop::Desktop),
             Box::new(weather::Weather::default()),
             Box::new(timer::Timer::from_env()),
             Box::new(system::System::default()),

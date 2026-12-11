@@ -14,13 +14,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::desktop::monoline_bool;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
 use crate::hypr::HMonitor;
 
 /// Limit for `grim`.
 const GRIM_TIMEOUT: Duration = Duration::from_secs(5);
-/// Limit for `monoline ipc lock isLocked`.
-const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 /// Widest screenshot sent, in pixels.
 const MAX_WIDTH: f64 = 1280.0;
 /// Most characters of `question`.
@@ -107,23 +106,10 @@ impl Screen {
     }
 }
 
-/// monoline's `lock isLocked`. Its exit status means nothing (ruling #28), so only stdout
-/// `true` or `false` is an answer; anything else, or no answer within [`LOCK_TIMEOUT`], is
-/// `Unavailable`.
+/// monoline's `lock isLocked`: only a zero exit with stdout `true` or `false` is an answer
+/// (ruling #28).
 async fn monoline_locked(ctx: &ToolCtx) -> Result<bool, ToolError> {
-    let argv = ["monoline", "ipc", "lock", "isLocked"].map(String::from);
-    let out = match ctx.run.run(&argv, LOCK_TIMEOUT).await {
-        Ok(o) => o,
-        Err(ToolError::Timeout | ToolError::Unavailable(_)) => {
-            return Err(ToolError::Unavailable("monoline".into()));
-        }
-        Err(e) => return Err(e),
-    };
-    match out.stdout.trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(ToolError::Unavailable("monoline".into())),
-    }
+    monoline_bool(ctx, "lock", "isLocked").await
 }
 
 /// Runs `grim` on `m` into `screen-<n>.jpg` in the runtime dir (tmpfs, 0700) and returns the
@@ -528,13 +514,9 @@ mod tests {
             f.script("grim", CmdOutput::default());
             let ctx = ctx_in(f.clone(), cache.path());
             let r = screen_at(root.path()).shoot(&ctx, &desk()).await;
-            if status == 1 {
-                // `false` on stdout is the answer whatever the exit status.
-                assert_eq!(grim_calls(&f.calls()), 1, "{out:?}");
-            } else {
-                assert_eq!(r, Err(ToolError::Unavailable("monoline".into())), "{out:?}");
-                assert_eq!(grim_calls(&f.calls()), 0, "{out:?}");
-            }
+            // A non-zero exit spoils even a clean `false` (the shared strict check).
+            assert_eq!(r, Err(ToolError::Unavailable("monoline".into())), "{out:?}");
+            assert_eq!(grim_calls(&f.calls()), 0, "{out:?}");
         }
         // monoline missing.
         let f = Rc::new(FakeRunner::new());

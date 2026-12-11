@@ -383,6 +383,53 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Search the launcher, set do not disturb, change the brightness.",
+      "name": "desktop",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "launcher_search",
+              "dnd",
+              "brightness"
+            ],
+            "type": "string"
+          },
+          "direction": {
+            "description": "For brightness.",
+            "enum": [
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "on": {
+            "description": "For dnd: true turns it on.",
+            "type": "boolean"
+          },
+          "step": {
+            "description": "Brightness percent, 1 to 50; default 10.",
+            "format": "uint8",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "text": {
+            "description": "Launcher text, up to 100 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Current weather and a short forecast for the user's location or a named place.",
       "name": "weather",
       "parameters": {
