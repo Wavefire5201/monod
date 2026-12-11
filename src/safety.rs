@@ -314,8 +314,9 @@ impl FileGuard {
     }
 
     /// Checks an existing file or directory against the read list and returns its canonical path.
-    /// A relative path is tried under each read root, then each write root that lies in the
-    /// read list; the first one where it exists is checked, and a refusal there is the answer.
+    /// A relative path is tried under each write root that lies in the read list (mono's own
+    /// notes win), then each read root in order; the first one where it exists is checked, and
+    /// a refusal there is the answer.
     ///
     /// # Errors
     /// `BadArgs` for a `..` component, before any lookup: resolving one could walk through a
@@ -337,9 +338,9 @@ impl FileGuard {
             p
         } else {
             let mut roots = self
-                .allow
+                .write
                 .iter()
-                .chain(&self.write)
+                .chain(&self.allow)
                 .map(|r| r.join(&p))
                 .filter(|c| readable(c));
             let first = roots.next().ok_or(refused(OUTSIDE))?;
@@ -657,11 +658,11 @@ mod tests {
             g.check_existing(Path::new("f.txt")).unwrap(),
             docs.join("f.txt")
         );
-        // The first root still wins when both have it.
+        // The write root wins when both have it.
         fs::write(docs.join("notes.txt"), "x").unwrap();
         assert_eq!(
             g.check_existing(Path::new("notes.txt")).unwrap(),
-            t.root.join("notes.txt")
+            docs.join("notes.txt")
         );
         assert_eq!(
             g.check_existing(Path::new("gone.txt")),
@@ -671,6 +672,38 @@ mod tests {
         assert_eq!(
             g.check_existing(Path::new("link")),
             Err(ToolError::Refused(OUTSIDE.into()))
+        );
+    }
+
+    #[test]
+    fn a_bare_name_prefers_monos_own_notes() {
+        // Write root ~/Docs/Mono inside read root ~/Docs, after another read root that has
+        // the same name: mono's own notes win, then the read roots in order.
+        let t = tree();
+        let docs = t.home.join("Docs");
+        let mono = docs.join("Mono");
+        fs::create_dir(&mono).unwrap();
+        fs::write(mono.join("notes.txt"), "mine").unwrap();
+        fs::write(mono.join("only.txt"), "o").unwrap();
+        let g = guard(&t, &[&t.root, &docs], &[&mono]);
+        assert_eq!(
+            g.check_existing(Path::new("notes.txt")).unwrap(),
+            mono.join("notes.txt")
+        );
+        assert_eq!(
+            g.check_existing(Path::new("only.txt")).unwrap(),
+            mono.join("only.txt")
+        );
+        assert_eq!(
+            g.check_existing(Path::new("f.txt")).unwrap(),
+            docs.join("f.txt")
+        );
+        // Without it in the write root, the read roots go in order.
+        fs::remove_file(mono.join("notes.txt")).unwrap();
+        fs::write(docs.join("notes.txt"), "docs").unwrap();
+        assert_eq!(
+            g.check_existing(Path::new("notes.txt")).unwrap(),
+            t.root.join("notes.txt")
         );
     }
 
