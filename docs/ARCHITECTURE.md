@@ -185,9 +185,11 @@ keep it.
 
 **Trust.** Recalled memories are treated as the user's own words (N3): they don't taint the
 turn. They also don't vouch for URLs, since `Taint` takes only the user's words this turn and
-wrapped tool results. The residual risk: a poisoned fact recalled into an untainted turn can steer
-a `read` action (a search, a page read of a URL the user named), the same class as a hostile
-window title in M2. The writer never sees tool output, so a page can't plant one directly.
+wrapped tool results. The residual risk: a poisoned fact recalled into an untainted turn can
+steer a Read-tier call that sends data out, such as a `web_search` query or a `web_fetch` of a
+URL the user named, with words the fact chose. Read-tier calls run without asking, so nothing
+stops that turn. It is the same class as a hostile window title in M2. The writer never sees
+tool output, so a page can't plant a fact through it directly.
 
 **Import.** `monoctl memory import-hermes` reads a copy of Hermes Agent's `USER.md` and
 `MEMORY.md` (entries split on a line holding only `§`) and queues each entry through the same

@@ -9,7 +9,8 @@ ExecStart=%h/.local/bin/monod
 Restart=on-failure
 RestartSec=2
 # A fixed mmap threshold stops glibc raising it after the embedder's first unload; otherwise the
-# reload's 30 MB buffers land on the heap and RSS stays at ~93 MB after the next unload.
+# reload's 30 MB buffers land on the heap and RSS stays at ~93 MB after the next unload
+# (measured by the ignored potion_slot_rss_cycle test).
 Environment=MALLOC_MMAP_THRESHOLD_=131072
 
 # Directories are created by systemd before the sandbox is set up, so they may start missing.

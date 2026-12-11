@@ -4,8 +4,8 @@
 //! - `recall_eval_fts_entity` (CI): keywords and entities alone, then with the test
 //!   `HashEmbedder`. Every category but paraphrase reaches 90% hit@8, and nothing forbidden is
 //!   ever recalled.
-//! - `recall_eval_potion` (ignored): the real model from the cache. 90% hit@8 overall, 80% on
-//!   paraphrases, nothing forbidden. `just eval-recall`.
+//! - `recall_eval_potion` (ignored): the real model from the cache. 90% hit@8 overall, 60% on
+//!   paraphrases (potion-base-8M measured 9 of 14), nothing forbidden. `just eval-recall`.
 //! - `recall_bench` (ignored): 10k facts on disk, the real model, 200 queries, p95 ≤ 50 ms.
 //!   `just bench-recall`, in release.
 //!

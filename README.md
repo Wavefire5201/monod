@@ -92,8 +92,9 @@ read-only home, private `/tmp`, `MemoryDenyWriteExecute`. Writable paths are `%t
 and `~/Documents/Mono` (for `files.write`; a changed `[files] write` needs the same
 `ReadWritePaths` edit, and the `ExecStartPre=+` mkdir creates the directory because a missing `-`
 path stays read-only under `ProtectHome=read-only`). `Environment=MALLOC_MMAP_THRESHOLD_=131072`
-lets the embedder's memory go back to the system: without it a model reload after an idle unload
-stays at about 93 MB RSS.
+lets the embedder's memory go back to the system: without it, a reload after an idle unload stayed
+at 93 MB RSS after the next unload, against 26 MB with it (the ignored `potion_slot_rss_cycle`
+test in `src/memory/embed.rs`, debug build).
 
 Children inherit the sandbox. GUI and browser children (Brave's JIT needs writable-executable
 memory, and a browser would blow the cgroup cap) go through `systemd-run --user`, so they run in
@@ -130,10 +131,13 @@ monod remembers facts across conversations in `$XDG_STATE_HOME/mono/memory.db` (
   keeps them.
 - **In the background:** after a conversation ends (`end`, eviction, or shutdown), one
   structured-output call to the model extracts facts, people and places, and a one-sentence
-  summary. The queue lives in the database, so a restart loses nothing. The call waits for the
-  local model's slot to be free and goes to the next provider after 10 minutes, or at once when
-  the local server is down. Only the user's words and plain replies reach it, never tool results,
-  window titles or recalled memories.
+  summary. The queue lives in the database, so a restart loses nothing. The call sees the user's
+  words and plain replies (never tool results, window titles or recalled memories), plus the
+  stored profile (`location`, `units`, `voice`, `people`) and up to 20 related known facts. It
+  goes to the providers in `llm.order`: it waits for the local model's slot to be free, and goes
+  to the next provider after 10 minutes, or at once when the local server is down or not in the
+  order. With `order = ["cpa"]` (or a busy or down local model) all of that is sent to the remote
+  provider.
 
 Before each model turn, recall puts up to 8 relevant facts (400 tokens) in the last user message.
 It never calls a model and gives up after 150 ms.
@@ -158,7 +162,8 @@ monoctl memory import-hermes PATH [--dry-run] [--no-wait] [--quiet]
 monoctl memory fetch-model
 ```
 
-These open the database directly, so they work with monod stopped. `forget` erases the text and
+All but `fetch-model` open the database directly, so they work with monod stopped. Then
+`import-hermes` only queues (pass `--no-wait`), and monod writes the entries when it next runs. `forget` erases the text and
 vector (no undo): the row stays only as an id. `import-hermes` reads a **copy** of a Hermes Agent
 `memories/` directory (`USER.md`, `MEMORY.md`) and queues each entry for monod's writer, keyed by
 a hash of its content, so a second run adds nothing; it waits for the writes unless `--no-wait`.
