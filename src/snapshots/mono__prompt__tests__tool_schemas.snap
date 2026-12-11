@@ -191,6 +191,42 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Show a picture or play a video on screen from one of url, path or query, or close it.",
+      "name": "display",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "show_image",
+              "play_video",
+              "close"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "File in the user's folders.",
+            "type": "string"
+          },
+          "query": {
+            "description": "What to search for.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Web address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Find, read, create or open files in the user's folders.",
       "name": "files",
       "parameters": {

@@ -4,6 +4,7 @@ mod apps;
 mod clipboard;
 mod desktop_entry;
 mod detach;
+mod display;
 mod files;
 mod html_text;
 mod media;
@@ -424,6 +425,7 @@ impl Registry {
             Box::new(windows::Windows),
             Box::new(web_search::WebSearch),
             Box::new(web_fetch::WebFetch),
+            Box::new(display::Display::from_env()),
             Box::new(files::Files::from_env()),
             Box::new(clipboard::Clipboard),
             Box::new(notify::Notify),
@@ -860,6 +862,8 @@ mod tests {
             "web_fetch.read",
             "files.write",
             "files.open",
+            "display.show_image",
+            "display.play_video",
         ] {
             assert!(
                 checked.contains(&promoted.to_owned()),

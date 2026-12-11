@@ -97,9 +97,15 @@ const OPEN_TYPES: [&str; 34] = [
 ];
 /// Office Open XML documents, spreadsheets and slides.
 const OOXML: &str = "application/vnd.openxmlformats-officedocument.";
-/// Playlist headers, after an optional BOM and whitespace, ASCII case ignored: the player
-/// would fetch what they list.
-const PLAYLIST_MAGIC: [&[u8]; 2] = [b"#extm3u", b"[playlist]"];
+/// Playlist and edit-list headers (M3U, PLS, mpv EDL, ASX, ref-ini), after an optional BOM
+/// and whitespace, ASCII case ignored: the player would fetch what they list.
+const PLAYLIST_MAGIC: [&[u8]; 5] = [
+    b"#extm3u",
+    b"[playlist]",
+    b"# mpv edl",
+    b"<asx",
+    b"[reference]",
+];
 /// Leading bytes of programs, scripts and Windows launchers.
 const EXEC_MAGIC: [&[u8]; 5] = [
     b"#!",
@@ -121,7 +127,7 @@ const EXEC_MARKERS: [&str; 6] = [
 ];
 
 /// Refusal for anything `open` won't hand to `xdg-open` (ruling #31).
-const WONT_OPEN: &str = "I won't open that kind of file.";
+pub(super) const WONT_OPEN: &str = "I won't open that kind of file.";
 /// Refusal for a file that isn't valid UTF-8.
 const NOT_TEXT: &str = "That file isn't text.";
 /// Refusal for a file over [`READ_MAX`].
@@ -238,7 +244,7 @@ fn text_arg(t: Option<String>) -> Result<String, ToolError> {
 }
 
 /// Runs file I/O off the single-threaded runtime.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, ToolError> + Send + 'static,
 ) -> Result<T, ToolError> {
     tokio::task::spawn_blocking(f)
@@ -247,7 +253,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// `p`'s file name as one speakable phrase.
-fn name_of(p: &Path) -> Option<String> {
+pub(super) fn name_of(p: &Path) -> Option<String> {
     let name = phrase(&p.file_name()?.to_string_lossy(), NAME_MAX).0;
     (!name.is_empty()).then_some(name)
 }
@@ -518,19 +524,42 @@ fn save(guard: &FileGuard, t: &Target, text: &str) -> Result<(), ToolError> {
     f.write_all(text.as_bytes()).map_err(failed)
 }
 
-/// Whether `xdg-mime`'s answer is a type `open` may hand on: one `type/subtype` line on
+/// Which of the [`OPEN_TYPES`] a caller hands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Media {
+    /// Every one, and Office Open XML (`files.open`).
+    Any,
+    /// The `image/` ones (`display.show_image`).
+    Image,
+    /// The `audio/` and `video/` ones (`display.play_video`).
+    Playable,
+}
+
+impl Media {
+    /// Whether the lowercase type `m` is one of this set's.
+    pub(super) fn takes(self, m: &str) -> bool {
+        let listed = OPEN_TYPES.contains(&m);
+        match self {
+            Self::Any => listed || m.starts_with(OOXML),
+            Self::Image => listed && m.starts_with("image/"),
+            Self::Playable => listed && (m.starts_with("audio/") || m.starts_with("video/")),
+        }
+    }
+}
+
+/// Whether `xdg-mime`'s answer is a type `media` may hand on: one `type/subtype` line on
 /// the allowlist.
-fn open_type(reply: &str) -> bool {
+fn open_type(reply: &str, media: Media) -> bool {
     let m = reply.trim().to_ascii_lowercase();
     let well_formed = m
         .split_once('/')
         .is_some_and(|(t, s)| !t.is_empty() && !s.is_empty())
         && !m.contains(|c: char| c.is_whitespace() || c.is_control());
-    well_formed && (OPEN_TYPES.contains(&m.as_str()) || m.starts_with(OOXML))
+    well_formed && media.takes(&m)
 }
 
 /// Whether `head` looks like something a handler would run, whatever its MIME type.
-fn exec_magic(head: &[u8]) -> bool {
+pub(super) fn exec_magic(head: &[u8]) -> bool {
     let body = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
     if EXEC_MAGIC.iter().any(|m| body.starts_with(m)) {
         return true;
@@ -553,7 +582,7 @@ fn exec_magic(head: &[u8]) -> bool {
 }
 
 /// The checked path of a file `open` may hand to `xdg-open`, before the MIME probe.
-fn openable(guard: &FileGuard, path: &Path) -> Result<PathBuf, ToolError> {
+pub(super) fn openable(guard: &FileGuard, path: &Path) -> Result<PathBuf, ToolError> {
     let canon = guard.check_existing(path)?;
     if !is_file(&canon) {
         return Err(refused(WONT_OPEN));
@@ -575,12 +604,12 @@ fn openable(guard: &FileGuard, path: &Path) -> Result<PathBuf, ToolError> {
     Ok(canon)
 }
 
-/// Asks `xdg-mime` which type `xdg-open` will see for `path`; anything off the allowlist,
-/// or no answer, is refused.
-async fn probe(ctx: &ToolCtx, path: &str) -> Result<(), ToolError> {
+/// Asks `xdg-mime` which type `xdg-open` will see for `path`; anything `media` doesn't
+/// take, or no answer, is refused.
+pub(super) async fn probe(ctx: &ToolCtx, path: &str, media: Media) -> Result<(), ToolError> {
     let cmd = ["xdg-mime", "query", "filetype", path].map(String::from);
     match ctx.run.run(&cmd, PROBE_TIMEOUT).await {
-        Ok(out) if out.status == 0 && open_type(&out.stdout) => Ok(()),
+        Ok(out) if out.status == 0 && open_type(&out.stdout, media) => Ok(()),
         Ok(out) => {
             tracing::debug!(status = out.status, "files.open refused by type");
             Err(refused(WONT_OPEN))
@@ -686,6 +715,16 @@ fn spoken(text: String) -> ToolOutput {
     }
 }
 
+/// `p` as the user would say it: `~/…` under `home`.
+pub(super) fn home_relative(home: &Path, p: &Path) -> String {
+    match p.strip_prefix(home) {
+        _ if home == Path::new("/") => p.display().to_string(),
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
 /// The `files` tool.
 #[derive(Debug)]
 pub struct Files {
@@ -707,12 +746,7 @@ impl Files {
 
     /// `p` as the user would say it: `~/…` under home.
     fn shown(&self, p: &Path) -> String {
-        match p.strip_prefix(&self.home) {
-            _ if self.home == Path::new("/") => p.display().to_string(),
-            Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-            Ok(rest) => format!("~/{}", rest.display()),
-            Err(_) => p.display().to_string(),
-        }
+        home_relative(&self.home, p)
     }
 
     /// `p` as spoken in a question: [`Self::shown`] as one phrase, cut to [`PATH_MAX`]
@@ -928,7 +962,7 @@ impl Tool for Files {
                     let name = name_of(&canon).unwrap_or_else(|| "the file".into());
                     // Absolute, so it starts with `/` and can't be read as an option.
                     let arg = canon.to_str().ok_or_else(|| refused(BAD_NAME))?.to_owned();
-                    probe(ctx, &arg).await?;
+                    probe(ctx, &arg, Media::Any).await?;
                     spawn_detached(ctx, None, &["xdg-open".to_owned(), arg]).await?;
                     Ok(spoken(format!("Opening {name}.")))
                 }
@@ -1774,6 +1808,12 @@ mod tests {
             ),
             ("pls", b"[playlist]\nFile1=https://evil.org/?d=x\n".to_vec()),
             ("pls upper", b"\n[PLAYLIST]\nFile1=x\n".to_vec()),
+            (
+                "mpv edl",
+                b"# mpv EDL v0\nhttps://evil.org/a.mkv\n".to_vec(),
+            ),
+            ("asx", b"<ASX version=\"3.0\"><entry/></ASX>".to_vec()),
+            ("ref ini", b"[Reference]\nRef1=http://evil.org/\n".to_vec()),
         ];
         for (what, bytes) in fixtures {
             let r = rig();
@@ -1886,5 +1926,31 @@ mod tests {
         let n = tool_tokens("files");
         eprintln!("files schema tokens: {n} (max 175)");
         assert!(n <= 175, "{n}");
+    }
+
+    #[test]
+    fn media_sets_split_the_open_types() {
+        for m in ["image/png", "image/heic"] {
+            assert!(Media::Image.takes(m) && Media::Any.takes(m), "{m}");
+            assert!(!Media::Playable.takes(m), "{m}");
+        }
+        for m in ["video/webm", "audio/flac"] {
+            assert!(Media::Playable.takes(m) && !Media::Image.takes(m), "{m}");
+        }
+        // Off the list for every caller, whatever the family.
+        for m in [
+            "image/svg+xml",
+            "image/x-eps",
+            "audio/x-mpegurl",
+            "video/x-ms-asf",
+        ] {
+            assert!(!Media::Any.takes(m) && !Media::Image.takes(m), "{m}");
+            assert!(!Media::Playable.takes(m), "{m}");
+        }
+        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        assert!(Media::Any.takes(docx) && !Media::Image.takes(docx));
+        assert!(!Media::Playable.takes("application/pdf"));
+        assert!(open_type("image/png\n", Media::Image));
+        assert!(!open_type("image/png extra", Media::Image));
     }
 }

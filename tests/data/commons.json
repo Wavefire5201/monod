@@ -1,0 +1,65 @@
+{
+  "batchcomplete": "",
+  "continue": {
+    "gsroffset": 3,
+    "continue": "gsroffset||"
+  },
+  "query": {
+    "pages": {
+      "1002": {
+        "pageid": 1002,
+        "ns": 6,
+        "title": "File:Red panda (placeholder).jpg",
+        "index": 2,
+        "imagerepository": "local",
+        "imageinfo": [
+          {
+            "thumburl": "{base}thumb/red-panda.jpg",
+            "thumbwidth": 1280,
+            "thumbheight": 853,
+            "url": "{base}full/red-panda.jpg",
+            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Red_panda_(placeholder).jpg",
+            "descriptionshorturl": "https://commons.wikimedia.org/w/index.php?curid=1002",
+            "mime": "image/jpeg"
+          }
+        ]
+      },
+      "1001": {
+        "pageid": 1001,
+        "ns": 6,
+        "title": "File:Red panda survey (placeholder).pdf",
+        "index": 1,
+        "imagerepository": "local",
+        "imageinfo": [
+          {
+            "thumburl": "{base}thumb/survey.pdf.jpg",
+            "thumbwidth": 1280,
+            "thumbheight": 1811,
+            "url": "{base}full/survey.pdf",
+            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Red_panda_survey_(placeholder).pdf",
+            "descriptionshorturl": "https://commons.wikimedia.org/w/index.php?curid=1001",
+            "mime": "application/pdf"
+          }
+        ]
+      },
+      "1003": {
+        "pageid": 1003,
+        "ns": 6,
+        "title": "File:Red panda asleep (placeholder).png",
+        "index": 3,
+        "imagerepository": "local",
+        "imageinfo": [
+          {
+            "thumburl": "{base}thumb/asleep.png",
+            "thumbwidth": 1280,
+            "thumbheight": 960,
+            "url": "{base}full/asleep.png",
+            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Red_panda_asleep_(placeholder).png",
+            "descriptionshorturl": "https://commons.wikimedia.org/w/index.php?curid=1003",
+            "mime": "image/png"
+          }
+        ]
+      }
+    }
+  }
+}
