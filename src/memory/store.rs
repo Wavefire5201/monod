@@ -427,9 +427,14 @@ impl Store {
         }
         tx.commit()?;
         if !targets.is_empty() {
-            // A reader may keep the WAL from being truncated; the next checkpoint clears it.
-            self.conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            // Best effort: the forget is committed. A reader may keep the WAL from being
+            // truncated; a later checkpoint clears it.
+            if let Err(e) = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            {
+                tracing::debug!(error = %e, "memory: checkpoint after forget failed");
+            }
         }
         Ok(targets.len())
     }
@@ -884,6 +889,24 @@ mod tests {
             edit(&mut s, "Lives in Porto").is_err(),
             "a tombstone stays blank"
         );
+    }
+
+    #[test]
+    fn forget_succeeds_while_a_reader_blocks_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let mut w = Store::open(&path).unwrap();
+        let id = w.insert_fact(&new("Works in Porto"), t(0)).unwrap();
+        let mut r = Store::open_reader(&path).unwrap();
+        let tx = r.conn().transaction().unwrap();
+        let n: i64 = tx
+            .query_row("SELECT count(*) FROM facts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        w.conn().busy_timeout(Duration::from_millis(10)).unwrap();
+        assert_eq!(w.forget(&[id], t(1)).unwrap(), 1);
+        drop(tx);
+        assert_eq!(r.count_valid().unwrap(), 0);
     }
 
     #[test]
