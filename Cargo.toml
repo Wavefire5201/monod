@@ -19,6 +19,11 @@ path = "src/bin/monod.rs"
 name = "monoctl"
 path = "src/bin/monoctl.rs"
 
+# Run by hand against a live model; tests never run it (evals/README.md).
+[[example]]
+name = "eval"
+path = "evals/run.rs"
+
 [dependencies]
 base64 = "0.23.1"
 futures-util = "0.3.34"

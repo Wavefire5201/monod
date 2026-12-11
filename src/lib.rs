@@ -6,6 +6,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod agent;
 pub mod config;
 pub mod conversation;
+pub mod eval;
 pub mod fastpath;
 pub mod handler;
 pub mod hypr;

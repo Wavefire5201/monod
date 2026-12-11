@@ -244,6 +244,17 @@ pub async fn run_turn(
     })
 }
 
+/// One model request: the system prompt, `history`, this turn's `msgs`, the tool schemas and
+/// `max_tokens`. The eval harness builds its requests with this too.
+#[must_use]
+pub fn request_body(ctx: &AgentCtx, history: &VecDeque<Value>, msgs: &[Value]) -> Value {
+    let mut all = Vec::with_capacity(1 + history.len() + msgs.len());
+    all.push(json!({"role": "system", "content": ctx.system}));
+    all.extend(history.iter().cloned());
+    all.extend(msgs.iter().cloned());
+    json!({"messages": all, "tools": ctx.schemas, "max_tokens": MAX_TOKENS})
+}
+
 /// What a fast-path tool result means: the reply to speak and the tool message for history,
 /// or `None` to hand the original text to the agent. Only errors raised before anything ran
 /// (bad arguments, nothing found) fall through; after an action ran, the turn ends so it
@@ -519,7 +530,8 @@ impl Run<'_> {
         let mut provider = String::new();
         for round in 1..=MAX_ROUNDS {
             self.rounds = round;
-            let (mut said, calls, p, finish) = self.stream(self.body(history, &msgs)).await?;
+            let (mut said, calls, p, finish) =
+                self.stream(request_body(ctx, history, &msgs)).await?;
             provider = p;
             if calls.is_empty() {
                 if finish == "length" {
@@ -645,14 +657,6 @@ impl Run<'_> {
         };
         self.say(&reply).await?;
         Ok(Some((reply, ran)))
-    }
-
-    fn body(&self, history: &VecDeque<Value>, msgs: &[Value]) -> Value {
-        let mut all = Vec::with_capacity(1 + history.len() + msgs.len());
-        all.push(json!({"role": "system", "content": self.ctx.system}));
-        all.extend(history.iter().cloned());
-        all.extend(msgs.iter().cloned());
-        json!({"messages": all, "tools": self.ctx.schemas, "max_tokens": MAX_TOKENS})
     }
 
     async fn emit(&self, msg: ServerMsg) -> Result<(), TurnError> {
@@ -1027,7 +1031,7 @@ impl Run<'_> {
 
 /// The assistant message announcing `calls`. Invalid argument JSON is replaced by `{}`:
 /// chat templates parse it, and the tool message already says what was wrong.
-fn assistant_calls(said: &str, calls: &[ToolCall]) -> Value {
+pub(crate) fn assistant_calls(said: &str, calls: &[ToolCall]) -> Value {
     let calls: Vec<Value> = calls
         .iter()
         .map(|c| {

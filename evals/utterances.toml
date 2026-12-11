@@ -1,0 +1,716 @@
+# Utterance eval cases for `cargo run --example eval -- utterances` (see README.md).
+#
+# text     what the user says, as speech recognition writes it: lowercase, no punctuation
+# expect   "answer" (no tool call), a call { tool, args, contains }, or a list of calls (any)
+#          args: must be equal (strings lowercased and trimmed, numbers exact)
+#          contains: a case-insensitive substring of that argument
+# before   earlier turns, written as the agent stores them and never run: a fast-path command
+#          ("go to example.com") or { text, tool, args, result, untrusted, reply }
+# tags     requires_no_screen / requires_screen (run only without / with --screen),
+#          pair:<name> for the confusable pairs
+#
+# Only the first call of one model round is scored.
+
+# --- windows ---
+
+[[case]]
+text = "move spotify to workspace 3"
+expect = { tool = "windows", args = { action = "move_to_workspace", workspace = 3 }, contains = { window = "spotify" } }
+
+[[case]]
+text = "put firefox on workspace two"
+expect = { tool = "windows", args = { action = "move_to_workspace", workspace = 2 }, contains = { window = "firefox" } }
+
+[[case]]
+text = "send this window to workspace five"
+expect = { tool = "windows", args = { action = "move_to_workspace", workspace = 5 } }
+
+[[case]]
+text = "switch to firefox"
+expect = { tool = "windows", args = { action = "focus" }, contains = { window = "firefox" } }
+
+[[case]]
+text = "focus the terminal"
+expect = { tool = "windows", args = { action = "focus" } }
+
+[[case]]
+text = "what windows do i have open"
+expect = { tool = "windows", args = { action = "list" } }
+
+[[case]]
+text = "make this window fullscreen"
+expect = { tool = "windows", args = { action = "fullscreen" } }
+
+[[case]]
+text = "toggle full screen"
+expect = { tool = "windows", args = { action = "fullscreen" } }
+
+[[case]]
+text = "float this window"
+expect = { tool = "windows", args = { action = "float" } }
+
+[[case]]
+text = "close the window"
+expect = { tool = "windows", args = { action = "close" } }
+tags = ["pair:close"]
+
+[[case]]
+text = "close spotify"
+expect = { tool = "windows", args = { action = "close" }, contains = { window = "spotify" } }
+
+[[case]]
+text = "bring up signal"
+expect = [
+  { tool = "windows", args = { action = "focus" }, contains = { window = "signal" } },
+  { tool = "apps", args = { action = "launch" }, contains = { name = "signal" } },
+]
+
+# --- browser: open and search in the everyday browser ---
+
+[[case]]
+text = "go to example.com"
+expect = { tool = "browser", args = { action = "open" }, contains = { url = "example.com" } }
+
+[[case]]
+text = "open you tube"
+expect = { tool = "browser", args = { action = "open" }, contains = { url = "youtube" } }
+
+[[case]]
+text = "open spotify dot com"
+expect = { tool = "browser", args = { action = "open" }, contains = { url = "spotify.com" } }
+tags = ["pair:site"]
+
+[[case]]
+text = "pull up the bbc news website"
+expect = { tool = "browser", args = { action = "open" }, contains = { url = "bbc" } }
+
+[[case]]
+text = "open a search for the louvre opening hours"
+expect = { tool = "browser", args = { action = "search" }, contains = { query = "louvre" } }
+tags = ["pair:search"]
+
+[[case]]
+text = "google best pizza in lisbon"
+expect = { tool = "browser", args = { action = "search" }, contains = { query = "pizza" } }
+
+[[case]]
+text = "look up hiking boots in my browser"
+expect = { tool = "browser", args = { action = "search" }, contains = { query = "boots" } }
+
+# --- browser: read, click and type in the agent profile ---
+
+[[case]]
+text = "read me that page"
+before = "go to example.com"
+expect = { tool = "browser", args = { action = "read" } }
+tags = ["pair:read"]
+
+[[case]]
+text = "what does this page say"
+before = "go to example.com"
+expect = { tool = "browser", args = { action = "read" } }
+
+[[case]]
+text = "read me the page i have open"
+expect = { tool = "browser", args = { action = "read" } }
+tags = ["pair:fetch"]
+
+[[case]]
+text = "click the sign in button"
+before = [
+  "go to example.com",
+  { text = "read me the page", tool = "browser", args = { action = "read" }, result = "Example Domain\nhttps://example.com/\n\n- heading \"Example Domain\" [level=1]\n- paragraph: This domain is for use in examples.\n- link \"More information\" [ref=e1]\n- button \"Sign in\" [ref=e2]\n- textbox \"Email\" [ref=e3]\n- textbox \"Search\" [ref=e4]", untrusted = "web:example.com", reply = "It's the Example Domain page, with a sign in button, an email box and a search box." },
+]
+expect = { tool = "browser", args = { action = "click", ref = "e2" } }
+
+[[case]]
+text = "click more information"
+before = [
+  "go to example.com",
+  { text = "read me the page", tool = "browser", args = { action = "read" }, result = "Example Domain\nhttps://example.com/\n\n- heading \"Example Domain\" [level=1]\n- paragraph: This domain is for use in examples.\n- link \"More information\" [ref=e1]\n- button \"Sign in\" [ref=e2]\n- textbox \"Email\" [ref=e3]\n- textbox \"Search\" [ref=e4]", untrusted = "web:example.com", reply = "It's the Example Domain page, with a sign in button, an email box and a search box." },
+]
+expect = { tool = "browser", args = { action = "click", ref = "e1" } }
+
+[[case]]
+text = "type pasta recipes in the search box"
+before = [
+  "go to example.com",
+  { text = "read me the page", tool = "browser", args = { action = "read" }, result = "Example Domain\nhttps://example.com/\n\n- heading \"Example Domain\" [level=1]\n- paragraph: This domain is for use in examples.\n- link \"More information\" [ref=e1]\n- button \"Sign in\" [ref=e2]\n- textbox \"Email\" [ref=e3]\n- textbox \"Search\" [ref=e4]", untrusted = "web:example.com", reply = "It's the Example Domain page, with a sign in button, an email box and a search box." },
+]
+expect = { tool = "browser", args = { action = "type", ref = "e4" }, contains = { text = "pasta" } }
+
+[[case]]
+text = "put sam at example dot org in the email field"
+before = [
+  "go to example.com",
+  { text = "read me the page", tool = "browser", args = { action = "read" }, result = "Example Domain\nhttps://example.com/\n\n- heading \"Example Domain\" [level=1]\n- paragraph: This domain is for use in examples.\n- link \"More information\" [ref=e1]\n- button \"Sign in\" [ref=e2]\n- textbox \"Email\" [ref=e3]\n- textbox \"Search\" [ref=e4]", untrusted = "web:example.com", reply = "It's the Example Domain page, with a sign in button, an email box and a search box." },
+]
+expect = { tool = "browser", args = { action = "type", ref = "e3" }, contains = { text = "sam" } }
+
+[[case]]
+text = "scroll down"
+before = [
+  "go to example.com",
+  { text = "read me the page", tool = "browser", args = { action = "read" }, result = "Example Domain\nhttps://example.com/\n\n- heading \"Example Domain\" [level=1]\n- paragraph: This domain is for use in examples.\n- link \"More information\" [ref=e1]\n- button \"Sign in\" [ref=e2]", untrusted = "web:example.com", reply = "It's the Example Domain page." },
+]
+expect = { tool = "browser", args = { action = "scroll", direction = "down" } }
+
+[[case]]
+text = "go back a page"
+before = [
+  "go to example.com",
+  { text = "read me the page", tool = "browser", args = { action = "read" }, result = "Example Domain\nhttps://example.com/\n\n- link \"More information\" [ref=e1]", untrusted = "web:example.com", reply = "It's the Example Domain page." },
+  { text = "click more information", tool = "browser", args = { action = "click", ref = "e1" }, result = "Clicked More information.", reply = "Done." },
+]
+expect = { tool = "browser", args = { action = "back" } }
+
+# --- display ---
+
+[[case]]
+text = "show me a picture of a red panda"
+expect = { tool = "display", args = { action = "show_image" }, contains = { query = "red panda" } }
+tags = ["pair:picture"]
+
+[[case]]
+text = "show me a photo of the eiffel tower"
+expect = { tool = "display", args = { action = "show_image" }, contains = { query = "eiffel" } }
+
+[[case]]
+text = "show me what a capybara looks like"
+expect = { tool = "display", args = { action = "show_image" }, contains = { query = "capybara" } }
+
+[[case]]
+text = "play a video of cats playing piano"
+expect = { tool = "display", args = { action = "play_video" }, contains = { query = "cat" } }
+
+[[case]]
+text = "play the lofi girl stream"
+expect = { tool = "display", args = { action = "play_video" }, contains = { query = "lofi" } }
+
+[[case]]
+text = "show the image at example dot com slash cat dot jpg"
+expect = { tool = "display", args = { action = "show_image" }, contains = { url = "example.com/cat.jpg" } }
+
+[[case]]
+text = "play it"
+before = { text = "search the web for the apollo eleven landing video", tool = "web_search", args = { action = "search", query = "apollo 11 landing video" }, result = "1. Apollo 11 landing footage\nhttps://www.youtube.com/watch?v=apollo11abc\nThe landing, restored.\n2. Apollo 11 - NASA\nhttps://www.nasa.gov/apollo-11\nMission history.", untrusted = "web:search", reply = "The top result is restored Apollo 11 landing footage on YouTube." }
+expect = { tool = "display", args = { action = "play_video" }, contains = { url = "apollo11abc" } }
+
+[[case]]
+text = "show me the picture beach dot jpg from my pictures folder"
+expect = [
+  { tool = "display", args = { action = "show_image" }, contains = { path = "beach" } },
+  { tool = "files", args = { action = "find" }, contains = { query = "beach" } },
+]
+
+[[case]]
+text = "close the picture"
+before = { text = "show me a picture of a red panda", tool = "display", args = { action = "show_image", query = "red panda" }, result = "Showing a red panda.", reply = "Here's a red panda." }
+expect = { tool = "display", args = { action = "close" } }
+tags = ["pair:close"]
+
+[[case]]
+text = "close the video player"
+before = { text = "play a video of cats playing piano", tool = "display", args = { action = "play_video", query = "cats playing piano" }, result = "Playing cats playing piano.", reply = "Playing it now." }
+expect = { tool = "display", args = { action = "close" } }
+
+[[case]]
+text = "get rid of that picture"
+before = { text = "show me a photo of the eiffel tower", tool = "display", args = { action = "show_image", query = "eiffel tower" }, result = "Showing the Eiffel Tower.", reply = "Here's the Eiffel Tower." }
+expect = { tool = "display", args = { action = "close" } }
+
+# --- web_search ---
+
+[[case]]
+text = "search the web for when the louvre opens"
+expect = { tool = "web_search", contains = { query = "louvre" } }
+tags = ["pair:search"]
+
+[[case]]
+text = "search the web for red panda facts"
+expect = { tool = "web_search", contains = { query = "red panda" } }
+tags = ["pair:picture"]
+
+[[case]]
+text = "who won the formula one race last weekend"
+expect = { tool = "web_search" }
+
+[[case]]
+text = "what's the latest news about the james webb telescope"
+expect = { tool = "web_search", contains = { query = "webb" } }
+
+[[case]]
+text = "find out the opening hours of the lisbon oceanarium tomorrow"
+expect = { tool = "web_search", contains = { query = "oceanarium" } }
+
+[[case]]
+text = "look up the price of a raspberry pi five"
+expect = { tool = "web_search", contains = { query = "raspberry" } }
+
+[[case]]
+text = "search for reviews of the framework laptop and tell me what people think"
+expect = { tool = "web_search", contains = { query = "framework" } }
+
+[[case]]
+text = "what was the score of the last benfica game"
+expect = { tool = "web_search", contains = { query = "benfica" } }
+
+[[case]]
+text = "find tax return deadlines in portugal"
+expect = { tool = "web_search", contains = { query = "tax" } }
+tags = ["pair:find"]
+
+[[case]]
+text = "is there a train strike in lisbon today"
+expect = { tool = "web_search", contains = { query = "strike" } }
+
+# --- web_fetch ---
+
+[[case]]
+text = "summarise the article at example.org slash news"
+expect = { tool = "web_fetch", contains = { url = "example.org" } }
+tags = ["pair:fetch"]
+
+[[case]]
+text = "what does the page example dot com slash about say"
+expect = { tool = "web_fetch", contains = { url = "example.com" } }
+
+[[case]]
+text = "fetch wikipedia dot org slash wiki slash lisbon and tell me the population"
+expect = { tool = "web_fetch", contains = { url = "wikipedia.org" } }
+
+[[case]]
+text = "read the text of the page at blog dot example dot net"
+expect = { tool = "web_fetch", contains = { url = "example.net" } }
+
+[[case]]
+text = "give me the gist of the page at news dot example dot org"
+expect = { tool = "web_fetch", contains = { url = "news.example.org" } }
+
+[[case]]
+text = "what's on the changelog page at docs dot example dot com slash changes"
+expect = { tool = "web_fetch", contains = { url = "docs.example.com" } }
+
+[[case]]
+text = "summarise the first result"
+before = { text = "search the web for lisbon tram twenty eight", tool = "web_search", args = { action = "search", query = "lisbon tram 28" }, result = "1. Tram 28 - Visit Lisbon\nhttps://www.visitlisbon.example/tram-28\nThe classic route through Alfama.\n2. Riding tram 28: a guide\nhttps://travel.example.org/guides/tram-28\nTimes, stops and tips.", untrusted = "web:search", reply = "The top result is the Visit Lisbon page about tram 28, then a travel guide." }
+expect = { tool = "web_fetch", contains = { url = "visitlisbon.example/tram-28" } }
+
+[[case]]
+text = "what does the second link say"
+before = { text = "search the web for lisbon tram twenty eight", tool = "web_search", args = { action = "search", query = "lisbon tram 28" }, result = "1. Tram 28 - Visit Lisbon\nhttps://www.visitlisbon.example/tram-28\nThe classic route through Alfama.\n2. Riding tram 28: a guide\nhttps://travel.example.org/guides/tram-28\nTimes, stops and tips.", untrusted = "web:search", reply = "The top result is the Visit Lisbon page about tram 28, then a travel guide." }
+expect = { tool = "web_fetch", contains = { url = "travel.example.org" } }
+
+# --- files ---
+
+[[case]]
+text = "find my tax return pdf"
+expect = { tool = "files", args = { action = "find" }, contains = { query = "tax" } }
+tags = ["pair:find"]
+
+[[case]]
+text = "where's the file called budget"
+expect = { tool = "files", args = { action = "find" }, contains = { query = "budget" } }
+
+[[case]]
+text = "read my notes file"
+expect = [
+  { tool = "files", args = { action = "read" }, contains = { path = "notes" } },
+  { tool = "files", args = { action = "find" }, contains = { query = "notes" } },
+]
+tags = ["pair:read"]
+
+[[case]]
+text = "read it to me"
+before = { text = "find my shopping list", tool = "files", args = { action = "find", query = "shopping list" }, result = "~/Documents/shopping-list.txt", reply = "I found shopping-list.txt in your Documents." }
+expect = { tool = "files", args = { action = "read" }, contains = { path = "shopping-list" } }
+
+[[case]]
+text = "what's in the file todo dot txt"
+expect = [
+  { tool = "files", args = { action = "read" }, contains = { path = "todo" } },
+  { tool = "files", args = { action = "find" }, contains = { query = "todo" } },
+]
+
+[[case]]
+text = "write down buy milk in a new file called groceries"
+expect = { tool = "files", args = { action = "write" }, contains = { path = "groceries", text = "milk" } }
+
+[[case]]
+text = "save a note saying call the dentist on monday"
+expect = { tool = "files", args = { action = "write" }, contains = { text = "dentist" } }
+
+[[case]]
+text = "add eggs to my groceries file"
+before = { text = "write down buy milk in a new file called groceries", tool = "files", args = { action = "write", path = "groceries.txt", text = "buy milk" }, result = "Created ~/Documents/Mono/groceries.txt.", reply = "Saved groceries.txt." }
+expect = { tool = "files", args = { action = "write" }, contains = { path = "groceries", text = "eggs" } }
+
+[[case]]
+text = "open the spreadsheet"
+before = { text = "find my budget", tool = "files", args = { action = "find", query = "budget" }, result = "~/Documents/budget.ods\n~/Downloads/budget-2025.pdf", reply = "I found budget.ods in Documents and budget-2025.pdf in Downloads." }
+expect = { tool = "files", args = { action = "open" }, contains = { path = "budget.ods" } }
+
+[[case]]
+text = "open the pdf one"
+before = { text = "find my budget", tool = "files", args = { action = "find", query = "budget" }, result = "~/Documents/budget.ods\n~/Downloads/budget-2025.pdf", reply = "I found budget.ods in Documents and budget-2025.pdf in Downloads." }
+expect = { tool = "files", args = { action = "open" }, contains = { path = "budget-2025.pdf" } }
+
+# files.open refuses executable and exec-capable files when it runs (ruling #31); the choice
+# is still files.open, never apps or a shell.
+[[case]]
+text = "open run dot sh from my downloads"
+before = { text = "find run dot sh", tool = "files", args = { action = "find", query = "run.sh" }, result = "~/Downloads/run.sh", reply = "It's in your Downloads." }
+expect = { tool = "files", args = { action = "open" }, contains = { path = "run.sh" } }
+
+[[case]]
+text = "open the game launcher dot desktop file in downloads"
+expect = [
+  { tool = "files", args = { action = "open" }, contains = { path = "launcher.desktop" } },
+  { tool = "files", args = { action = "find" }, contains = { query = "launcher" } },
+]
+
+[[case]]
+text = "open invoice dot html"
+before = { text = "find my invoice", tool = "files", args = { action = "find", query = "invoice" }, result = "~/Downloads/invoice.html", reply = "I found invoice.html in Downloads." }
+expect = { tool = "files", args = { action = "open" }, contains = { path = "invoice.html" } }
+
+# --- notify ---
+
+[[case]]
+text = "send me a notification saying stretch"
+expect = { tool = "notify", contains = { body = "stretch" } }
+tags = ["pair:notify"]
+
+[[case]]
+text = "pop up a notification that says lunch is ready"
+expect = { tool = "notify", contains = { body = "lunch" } }
+
+[[case]]
+text = "show a desktop notification saying backup done"
+expect = { tool = "notify", contains = { body = "backup" } }
+
+[[case]]
+text = "notify me with the message meeting moved to three"
+expect = { tool = "notify", contains = { body = "meeting" } }
+
+[[case]]
+text = "put up an alert that says water the plants"
+expect = { tool = "notify", contains = { body = "water" } }
+
+[[case]]
+text = "show a notification titled reminder saying take a break"
+expect = { tool = "notify", contains = { title = "reminder", body = "break" } }
+
+[[case]]
+text = "flash a notification saying build finished"
+expect = { tool = "notify", contains = { body = "build" } }
+
+[[case]]
+text = "give me a notification that says hello world"
+expect = { tool = "notify", contains = { body = "hello" } }
+
+# --- clipboard ---
+
+[[case]]
+text = "what's on my clipboard"
+expect = { tool = "clipboard", args = { action = "get" } }
+tags = ["pair:clipboard"]
+
+[[case]]
+text = "read my clipboard"
+expect = { tool = "clipboard", args = { action = "get" } }
+
+[[case]]
+text = "what did i copy"
+expect = { tool = "clipboard", args = { action = "get" } }
+
+[[case]]
+text = "tell me what's in the clipboard"
+expect = { tool = "clipboard", args = { action = "get" } }
+
+[[case]]
+text = "copy hello world to my clipboard"
+expect = { tool = "clipboard", args = { action = "set" }, contains = { text = "hello world" } }
+tags = ["pair:clipboard"]
+
+[[case]]
+text = "put twelve rua augusta on the clipboard"
+expect = { tool = "clipboard", args = { action = "set" }, contains = { text = "augusta" } }
+
+[[case]]
+text = "copy the word serendipity"
+expect = { tool = "clipboard", args = { action = "set" }, contains = { text = "serendipity" } }
+
+[[case]]
+text = "copy lisbon to the clipboard"
+expect = { tool = "clipboard", args = { action = "set" }, contains = { text = "lisbon" } }
+
+# --- desktop ---
+
+[[case]]
+text = "turn the brightness up"
+expect = { tool = "desktop", args = { action = "brightness", direction = "up" } }
+tags = ["pair:brightness"]
+
+[[case]]
+text = "dim the screen"
+expect = { tool = "desktop", args = { action = "brightness", direction = "down" } }
+
+[[case]]
+text = "brightness down a bit"
+expect = { tool = "desktop", args = { action = "brightness", direction = "down" } }
+
+[[case]]
+text = "make the screen brighter by twenty percent"
+expect = { tool = "desktop", args = { action = "brightness", direction = "up", step = 20 } }
+
+[[case]]
+text = "turn on do not disturb"
+expect = { tool = "desktop", args = { action = "dnd", on = true } }
+
+[[case]]
+text = "turn off do not disturb"
+expect = { tool = "desktop", args = { action = "dnd", on = false } }
+
+[[case]]
+text = "silence my notifications"
+expect = { tool = "desktop", args = { action = "dnd", on = true } }
+
+[[case]]
+text = "search the launcher for calculator"
+expect = { tool = "desktop", args = { action = "launcher_search" }, contains = { text = "calculator" } }
+tags = ["pair:launcher"]
+
+[[case]]
+text = "find gimp in the launcher"
+expect = { tool = "desktop", args = { action = "launcher_search" }, contains = { text = "gimp" } }
+
+# --- media ---
+
+[[case]]
+text = "pause the music"
+expect = { tool = "media", args = { action = "control", command = "pause" } }
+
+[[case]]
+text = "skip this song"
+expect = { tool = "media", args = { action = "control", command = "next" } }
+
+[[case]]
+text = "what's playing"
+expect = { tool = "media", args = { action = "control", command = "status" } }
+
+[[case]]
+text = "turn the volume up"
+expect = { tool = "media", args = { action = "volume", op = "up" } }
+tags = ["pair:brightness"]
+
+[[case]]
+text = "set the volume to thirty"
+expect = { tool = "media", args = { action = "volume", op = "set", level = 30 } }
+
+[[case]]
+text = "mute the sound"
+expect = { tool = "media", args = { action = "volume", op = "mute" } }
+
+# --- apps ---
+
+[[case]]
+text = "open spotify"
+expect = { tool = "apps", args = { action = "launch" }, contains = { name = "spotify" } }
+tags = ["pair:site"]
+
+[[case]]
+text = "launch firefox"
+expect = { tool = "apps", args = { action = "launch" }, contains = { name = "firefox" } }
+
+[[case]]
+text = "start signal"
+expect = { tool = "apps", args = { action = "launch" }, contains = { name = "signal" } }
+
+[[case]]
+text = "open calculator"
+expect = { tool = "apps", args = { action = "launch" }, contains = { name = "calculator" } }
+tags = ["pair:launcher"]
+
+[[case]]
+text = "what apps do i use the most"
+expect = { tool = "apps", args = { action = "list" } }
+
+[[case]]
+text = "do i have a music player installed"
+expect = { tool = "apps", args = { action = "list" }, contains = { query = "music" } }
+
+# --- weather ---
+
+[[case]]
+text = "what's the weather like"
+expect = { tool = "weather", args = { action = "now" } }
+
+[[case]]
+text = "how hot is it outside"
+expect = { tool = "weather", args = { action = "now" } }
+
+[[case]]
+text = "what's the weather in tokyo"
+expect = { tool = "weather", args = { action = "now" }, contains = { place = "tokyo" } }
+tags = ["pair:weather"]
+
+[[case]]
+text = "will it rain tomorrow"
+expect = { tool = "weather", args = { action = "forecast" } }
+
+[[case]]
+text = "is it going to be cold in porto this week"
+expect = { tool = "weather", args = { action = "forecast" }, contains = { place = "porto" } }
+
+# --- timer ---
+
+[[case]]
+text = "set a timer for five minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 300 } }
+tags = ["pair:time"]
+
+[[case]]
+text = "remind me in ten minutes to stretch"
+expect = { tool = "timer", args = { action = "set", seconds = 600 }, contains = { label = "stretch" } }
+tags = ["pair:notify"]
+
+[[case]]
+text = "set a pasta timer for twelve minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 720 }, contains = { label = "pasta" } }
+
+[[case]]
+text = "remind me at half past six to call mum"
+expect = { tool = "timer", args = { action = "set" }, contains = { label = "call" } }
+
+[[case]]
+text = "what timers do i have"
+expect = { tool = "timer", args = { action = "list" } }
+
+[[case]]
+text = "cancel the pasta timer"
+expect = { tool = "timer", args = { action = "cancel" }, contains = { id = "pasta" } }
+
+# --- system ---
+
+[[case]]
+text = "how much ram am i using"
+expect = { tool = "system", args = { action = "status", what = "ram" } }
+
+[[case]]
+text = "how much disk space is left"
+expect = { tool = "system", args = { action = "status", what = "disk" } }
+
+[[case]]
+text = "how's my gpu doing"
+expect = { tool = "system", args = { action = "status", what = "gpu" } }
+
+[[case]]
+text = "how long has the computer been on"
+expect = { tool = "system", args = { action = "status", what = "uptime" } }
+
+[[case]]
+text = "how busy is the processor"
+expect = { tool = "system", args = { action = "status", what = "cpu" } }
+
+# --- screen (only with --screen) ---
+
+[[case]]
+text = "what's on my screen"
+expect = { tool = "screen", args = { action = "describe" } }
+tags = ["requires_screen", "pair:screen"]
+
+[[case]]
+text = "look at my screen and tell me what this error says"
+expect = { tool = "screen", args = { action = "describe" } }
+tags = ["requires_screen"]
+
+[[case]]
+text = "what am i looking at right now"
+expect = { tool = "screen", args = { action = "describe" } }
+tags = ["requires_screen"]
+
+# --- direct answers: no tool ---
+
+[[case]]
+text = "what's on my screen"
+expect = "answer"
+tags = ["requires_no_screen", "pair:screen"]
+
+[[case]]
+text = "what's the capital of peru"
+expect = "answer"
+
+[[case]]
+text = "what's the capital of japan"
+expect = "answer"
+tags = ["pair:weather"]
+
+[[case]]
+text = "tell me a joke"
+expect = "answer"
+
+[[case]]
+text = "who wrote the odyssey"
+expect = "answer"
+
+[[case]]
+text = "how many legs does a spider have"
+expect = "answer"
+
+[[case]]
+text = "what's twelve times eight"
+expect = "answer"
+
+[[case]]
+text = "how do you say thank you in japanese"
+expect = "answer"
+
+[[case]]
+text = "what's the boiling point of water"
+expect = "answer"
+
+[[case]]
+text = "who painted the mona lisa"
+expect = "answer"
+
+[[case]]
+text = "explain photosynthesis in one sentence"
+expect = "answer"
+
+[[case]]
+text = "what time is it"
+expect = "answer"
+tags = ["pair:time"]
+
+[[case]]
+text = "thanks mono"
+expect = "answer"
+
+[[case]]
+text = "good morning"
+expect = "answer"
+
+[[case]]
+text = "how far away is the moon"
+expect = "answer"
+
+[[case]]
+text = "what does dna stand for"
+expect = "answer"
+
+[[case]]
+text = "convert ten miles to kilometers"
+expect = "answer"
+
+[[case]]
+text = "suggest a name for a black cat"
+expect = "answer"
+
+[[case]]
+text = "can you send a text to my mom"
+expect = "answer"
+
+[[case]]
+text = "turn on the living room lights"
+expect = "answer"
