@@ -12,7 +12,8 @@ use mono::llm::{Client, Router};
 use mono::server::serve;
 use mono::state::State;
 use mono::tools::{
-    CmdOutput, CommandRunner, EchoConfirm, FakeRunner, RealRunner, Registry, ToolCtx,
+    CmdOutput, CommandRunner, EchoAct, EchoConfirm, EchoPage, FakeRunner, RealRunner, Registry,
+    ToolCtx,
 };
 
 const USAGE: &str = "usage: monod [--version | --help]\n\
@@ -67,6 +68,8 @@ fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::LlmError
     let mut tools = Registry::default_v1();
     if env_on("MONO_TEST_TOOLS") {
         tools.register(Box::new(EchoConfirm));
+        tools.register(Box::new(EchoAct));
+        tools.register(Box::new(EchoPage));
     }
     let tool_ctx = ToolCtx::new(runner(), Rc::new(config.clone()), Rc::new(paths.clone()))?;
     Ok(AgentCtx::new(router, tools, tool_ctx, config))

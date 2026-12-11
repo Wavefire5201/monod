@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
+use crate::safety::Promotion;
 use crate::text::single_line;
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -55,25 +56,116 @@ impl Tool for EchoConfirm {
     }
 
     fn label(&self, args: &Value) -> String {
-        let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-        format!("Echo {}", single_line(text, 60))
+        echo_label(args)
     }
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> ToolFuture<'a> {
-        Box::pin(async move {
-            let args: Args =
-                serde_json::from_value(args).map_err(|e| ToolError::BadArgs(e.to_string()))?;
-            let Action::Run = args.action;
-            let out = ctx
-                .run
-                .run(&["echo".into(), args.text], Duration::from_secs(2))
-                .await?;
-            let text = out.stdout.trim();
-            Ok(ToolOutput {
-                text: if text.is_empty() { "done" } else { text }.into(),
-                ..ToolOutput::default()
-            })
-        })
+        Box::pin(echo(args, ctx))
+    }
+}
+
+fn parse(args: Value) -> Result<String, ToolError> {
+    let args: Args = serde_json::from_value(args).map_err(|e| ToolError::BadArgs(e.to_string()))?;
+    let Action::Run = args.action;
+    Ok(args.text)
+}
+
+fn echo_label(args: &Value) -> String {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+    format!("Echo {}", single_line(text, 60))
+}
+
+/// Runs `echo <text>` through the command runner.
+async fn echo(args: Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
+    let text = parse(args)?;
+    let out = ctx
+        .run
+        .run(&["echo".into(), text], Duration::from_secs(2))
+        .await?;
+    let text = out.stdout.trim();
+    Ok(ToolOutput {
+        text: if text.is_empty() { "done" } else { text }.into(),
+        ..ToolOutput::default()
+    })
+}
+
+/// Act-tier tool that taint always promotes; runs `echo <text>` like [`EchoConfirm`].
+#[derive(Debug, Clone, Copy)]
+pub struct EchoAct;
+
+impl Tool for EchoAct {
+    fn name(&self) -> &'static str {
+        "echo_act"
+    }
+
+    fn description(&self) -> &'static str {
+        "Test tool: echoes text."
+    }
+
+    fn capability(&self) -> &'static str {
+        "echo text back (a test tool)"
+    }
+
+    fn schema(&self) -> Value {
+        args_schema::<Args>()
+    }
+
+    fn actions(&self) -> &'static [&'static str] {
+        &["run"]
+    }
+
+    fn tier(&self, action: &str) -> Option<Tier> {
+        (action == "run").then_some(Tier::Act)
+    }
+
+    fn label(&self, args: &Value) -> String {
+        echo_label(args)
+    }
+
+    fn promotion(&self, _action: &str, _args: &Value) -> Promotion {
+        Promotion::Always
+    }
+
+    fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> ToolFuture<'a> {
+        Box::pin(echo(args, ctx))
+    }
+}
+
+/// Read-tier tool that returns its `text` as a web page (bulk outside text from `web:test`).
+#[derive(Debug, Clone, Copy)]
+pub struct EchoPage;
+
+impl Tool for EchoPage {
+    fn name(&self) -> &'static str {
+        "echo_page"
+    }
+
+    fn description(&self) -> &'static str {
+        "Test tool: returns text as a web page."
+    }
+
+    fn capability(&self) -> &'static str {
+        "read a test page (a test tool)"
+    }
+
+    fn schema(&self) -> Value {
+        args_schema::<Args>()
+    }
+
+    fn actions(&self) -> &'static [&'static str] {
+        &["run"]
+    }
+
+    fn tier(&self, action: &str) -> Option<Tier> {
+        (action == "run").then_some(Tier::Read)
+    }
+
+    fn label(&self, _args: &Value) -> String {
+        "Reading the test page".into()
+    }
+
+    fn call<'a>(&'a self, args: Value, _ctx: &'a ToolCtx) -> ToolFuture<'a> {
+        Box::pin(async move { Ok(ToolOutput::bulk_from("web:test", parse(args)?)) })
     }
 }
 

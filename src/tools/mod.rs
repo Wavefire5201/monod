@@ -20,7 +20,7 @@ use url::Url;
 
 pub use apps::{App, AppIndex, Apps, FAST_SCORE};
 pub use runner::{CmdOutput, CommandRunner, FakeRunner, RealRunner, RunFuture};
-pub use testing::EchoConfirm;
+pub use testing::{EchoAct, EchoConfirm, EchoPage};
 
 use crate::config::{Config, Paths};
 use crate::protocol::DisplayKind;
