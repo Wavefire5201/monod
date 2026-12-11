@@ -836,7 +836,10 @@ mod tests {
             );
             assert!(q.chars().next().is_some_and(char::is_uppercase), "{q:?}");
             if (tool, action) == ("files", "open") {
-                assert!(q.starts_with("Open Inbox (3) Mr Smith"), "{q:?}");
+                assert!(
+                    q.starts_with("Open ~/Documents/Mono/Inbox (3) Mr Smith"),
+                    "{q:?}"
+                );
             }
             if (tool, action) == ("files", "write") {
                 assert!(
