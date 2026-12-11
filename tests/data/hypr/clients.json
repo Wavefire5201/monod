@@ -1,0 +1,16 @@
+[
+  {"address":"0x5a1b2c3d4e50","mapped":true,"hidden":false,"visible":true,"at":[0,0],"size":[1280,720],
+   "workspace":{"address":"1","id":1,"type":"normal","name":"1"},"floating":false,"monitor":0,
+   "class":"kitty","initialClass":"kitty","title":"Placeholder terminal","initialTitle":"kitty",
+   "pid":1001,"xwayland":false,"pinned":false,"fullscreen":0,"fullscreenClient":0,"grouped":[],
+   "focusHistoryID":0,"stableId":"1"},
+  {"address":"0x5a1b2c3d4e60","mapped":true,"hidden":false,"visible":false,"at":[0,0],"size":[1280,720],
+   "workspace":{"address":"5","id":5,"type":"normal","name":"5"},"floating":true,"monitor":0,
+   "class":"brave-browser","initialClass":"brave-browser","title":"Placeholder page - Brave",
+   "initialTitle":"Brave","pid":1002,"xwayland":false,"pinned":false,"fullscreen":2,"fullscreenClient":0,
+   "grouped":[],"focusHistoryID":1,"stableId":"2"},
+  {"address":"0x5a1b2c3d4e70","mapped":false,"hidden":true,"visible":false,"at":[0,0],"size":[0,0],
+   "workspace":{"address":"-1","id":-1,"type":"normal","name":""},"floating":false,"monitor":-1,
+   "class":"","initialClass":"","title":"","initialTitle":"","pid":1003,"xwayland":true,"pinned":false,
+   "fullscreen":0,"fullscreenClient":0,"grouped":[],"focusHistoryID":2,"stableId":"3"}
+]

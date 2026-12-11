@@ -23,6 +23,7 @@ pub use runner::{CmdOutput, CommandRunner, FakeRunner, RealRunner, RunFuture};
 pub use testing::{EchoAct, EchoConfirm, EchoPage};
 
 use crate::config::{Config, Paths};
+use crate::hypr::Hypr;
 use crate::protocol::DisplayKind;
 use crate::safety::Promotion;
 
@@ -293,6 +294,8 @@ pub struct ToolCtx {
     pub net: NetPolicy,
     /// Current time in the local zone.
     pub clock: Rc<dyn Fn() -> jiff::Zoned>,
+    /// Hyprland socket; [`Hypr::none`] unless the daemon sets it (ruling #22).
+    pub hypr: Rc<Hypr>,
 }
 
 impl ToolCtx {
@@ -313,6 +316,7 @@ impl ToolCtx {
             endpoints: Endpoints::default(),
             net: NetPolicy::default(),
             clock: Rc::new(jiff::Zoned::now),
+            hypr: Rc::new(Hypr::none()),
         })
     }
 
@@ -320,6 +324,13 @@ impl ToolCtx {
     #[must_use]
     pub fn with_clock(mut self, clock: Rc<dyn Fn() -> jiff::Zoned>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Replaces the Hyprland socket (monod, tests with a fake).
+    #[must_use]
+    pub fn with_hypr(mut self, hypr: Hypr) -> Self {
+        self.hypr = Rc::new(hypr);
         self
     }
 
@@ -833,6 +844,20 @@ mod tests {
             crate::prompt::count_tokens(&s.to_string())
         );
         assert_eq!(tool_tokens("nope"), usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn ctx_new_has_no_socket() {
+        // Whatever the developer's environment holds, `new` never reaches Hyprland (ruling #22).
+        let ctx = test_ctx(Rc::new(FakeRunner::new()));
+        assert_eq!(
+            ctx.hypr.request("j/activewindow").await,
+            Err(crate::hypr::HyprError::NoSocket)
+        );
+        assert_eq!(
+            ctx.hypr.active_window().await,
+            Err(crate::hypr::HyprError::NoSocket)
+        );
     }
 
     #[test]

@@ -827,6 +827,40 @@ mod taint_tests {
     }
 
     #[test]
+    fn window_title_neither_vouches_nor_taints() {
+        use crate::config::Clock;
+        use crate::prompt::context_block;
+        let now = jiff::Zoned::now();
+        let block = context_block(
+            &now,
+            Clock::H24,
+            None,
+            Some(("firefox", "see https://e.org/page now")),
+            &[],
+        );
+        assert!(block.contains("https://e.org/page"));
+        let h = history(&[json!({"role": "user", "content": format!("{block}open it")})]);
+        let t = Taint::from_history(&h);
+        assert!(!t.active && t.sources.is_empty());
+        assert!(!t.saw("https://e.org/page"));
+        assert_eq!(
+            effective_tier(&Fetch, "get", &get("https://e.org/page"), &t),
+            Tier::Read
+        );
+        // Once something else taints, the title still does not vouch for its URL.
+        let h = history(&[
+            json!({"role": "user", "content": format!("{block}open it")}),
+            tool_msg(&wrap_untrusted("web:x", "page", true)),
+        ]);
+        let t = Taint::from_history(&h);
+        assert!(t.active && !t.saw("https://e.org/page"));
+        assert_eq!(
+            effective_tier(&Fetch, "get", &get("https://e.org/page"), &t),
+            Tier::Confirm
+        );
+    }
+
+    #[test]
     fn seen_within_turn() {
         let mut t = Taint::default();
         t.note(&ToolOutput::bulk_from(

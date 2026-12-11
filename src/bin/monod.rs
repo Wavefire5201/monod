@@ -8,6 +8,7 @@ use std::time::Duration;
 use mono::agent::AgentCtx;
 use mono::config::{Config, Paths};
 use mono::handler::ConversationManager;
+use mono::hypr::Hypr;
 use mono::llm::{Client, Router};
 use mono::server::serve;
 use mono::state::State;
@@ -71,7 +72,13 @@ fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::LlmError
         tools.register(Box::new(EchoAct));
         tools.register(Box::new(EchoPage));
     }
-    let tool_ctx = ToolCtx::new(runner(), Rc::new(config.clone()), Rc::new(paths.clone()))?;
+    let hypr = config
+        .test
+        .hypr_socket
+        .clone()
+        .map_or_else(Hypr::from_env, Hypr::at);
+    let tool_ctx =
+        ToolCtx::new(runner(), Rc::new(config.clone()), Rc::new(paths.clone()))?.with_hypr(hypr);
     Ok(AgentCtx::new(router, tools, tool_ctx, config))
 }
 

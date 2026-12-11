@@ -77,6 +77,11 @@ fn spawn(fake: &Fake, turn_timeout: f64) -> Daemon {
 
 /// [`spawn`] with the fake runner's scripted replies.
 fn spawn_with(fake: &Fake, turn_timeout: f64, replies: &Value) -> Daemon {
+    spawn_full(fake, turn_timeout, replies, None)
+}
+
+/// [`spawn_with`] with `[test] hypr_socket` set.
+fn spawn_full(fake: &Fake, turn_timeout: f64, replies: &Value, hypr: Option<&Path>) -> Daemon {
     let dir = TempDir::new().unwrap();
     let run = dir.path().join("run");
     std::fs::create_dir_all(&run).unwrap();
@@ -106,9 +111,14 @@ open_meteo = "{root}"
 geocoding = "{root}"
 ddg = "{root}"
 commons = "{root}"
+{hypr}
 "#,
             base = fake.base_url(),
             root = fake.root_url(),
+            hypr = hypr.map_or_else(String::new, |p| format!(
+                "hypr_socket = {:?}",
+                p.display().to_string()
+            )),
         ),
     )
     .unwrap();
@@ -227,6 +237,72 @@ fn tool_msgs(fake: &Fake, i: usize) -> Vec<Value> {
 
 fn args(v: &Value) -> String {
     v.to_string()
+}
+
+#[path = "support/fake_hypr.rs"]
+mod fake_hypr;
+
+fn user_message(fake: &Fake, i: usize) -> String {
+    let req = &fake.requests()[i];
+    let msgs = req["messages"].as_array().unwrap();
+    msgs.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn system_message(fake: &Fake, i: usize) -> String {
+    fake.requests()[i]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn context_has_window() {
+    let dir = TempDir::new().unwrap();
+    let hypr = fake_hypr::FakeHypr::start(dir.path());
+    let win = json!({"address": "0x1", "class": "kitty", "initialClass": "kitty",
+        "title": "notes", "workspace": {"id": 1, "name": "1"}, "floating": false,
+        "fullscreen": 0, "focusHistoryID": 0, "mapped": true, "hidden": false, "pid": 7});
+    hypr.reply("j/activewindow", &win.to_string());
+    let fake = Fake::start(Script::text(&["ok"])).await;
+    let d = spawn_full(&fake, 5.0, &json!([]), Some(hypr.path()));
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "hello").await;
+    c.turn().await;
+    // Nothing focused: no window line, same system message.
+    let none = fake_hypr::FakeHypr::start(&TempDir::new().unwrap().keep());
+    none.reply("j/activewindow", "{}");
+    let fake2 = Fake::start(Script::text(&["ok"])).await;
+    let d2 = spawn_full(&fake2, 5.0, &json!([]), Some(none.path()));
+    let mut c2 = Client::connect(&d2.sock()).await;
+    c2.ask("c1", "hello").await;
+    c2.turn().await;
+    let user = user_message(&fake, 0);
+    assert!(
+        user.contains("\nwindow: <untrusted source=\"window\">kitty — notes</untrusted>\n"),
+        "{user}"
+    );
+    assert!(user.ends_with("</context>\nhello"), "{user}");
+    assert!(!user_message(&fake2, 0).contains("window:"));
+    assert_eq!(system_message(&fake, 0), system_message(&fake2, 0));
+    assert_eq!(hypr.requests(), ["j/activewindow"]);
+}
+
+#[tokio::test]
+async fn context_without_hyprland_has_no_window() {
+    let fake = Fake::start(Script::text(&["ok"])).await;
+    let d = spawn_full(
+        &fake,
+        5.0,
+        &json!([]),
+        Some(Path::new("/nonexistent/.socket.sock")),
+    );
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "hello").await;
+    c.turn().await;
+    assert!(!user_message(&fake, 0).contains("window:"));
 }
 
 #[tokio::test]

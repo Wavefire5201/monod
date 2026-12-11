@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{Config, TestOverrides};
 use crate::conversation::commit;
 use crate::fastpath::{self, FastCall};
+use crate::hypr::Hypr;
 use crate::llm::{Event, LlmError, Router, ToolCall};
 use crate::prompt::{context_block, system_prompt, user_message};
 use crate::protocol::{ServedBy, ServerMsg, Timings};
@@ -29,6 +30,8 @@ pub const MAX_ROUNDS: u8 = 4;
 pub const MAX_TOKENS: u32 = 400;
 /// Provider name of turns the fast path answered.
 const FAST: &str = "fast";
+/// How long the context block waits for the focused window.
+const WINDOW_BUDGET: Duration = Duration::from_millis(100);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Error reasons fed back to the model are cut to this many characters.
@@ -391,6 +394,15 @@ fn lower_first(s: &str) -> String {
     })
 }
 
+/// Class and title of the focused window, within [`WINDOW_BUDGET`]; `None` on any failure.
+async fn focused_window(hypr: &Hypr) -> Option<(String, String)> {
+    let w = tokio::time::timeout(WINDOW_BUDGET, hypr.active_window())
+        .await
+        .ok()?
+        .ok()??;
+    (w.mapped && !w.class.is_empty()).then_some((w.class, w.title))
+}
+
 /// Wraps outside text for the model (spec §12.2): `<untrusted source="web:x">`, plus
 /// ` kind="content"` when `bulk` (a page, a file), which taints. The text loses its angle
 /// brackets and the source is entity-escaped, so neither can close the wrapper or forge one.
@@ -458,7 +470,9 @@ impl Run<'_> {
         let ctx = self.ctx;
         let now = (ctx.tool_ctx.clock)();
         let clock = ctx.tool_ctx.config.profile.clock;
-        let block = context_block(&now, clock, ctx.location.as_deref(), None, &[]);
+        let window = focused_window(&ctx.tool_ctx.hypr).await;
+        let window = window.as_ref().map(|(c, t)| (c.as_str(), t.as_str()));
+        let block = context_block(&now, clock, ctx.location.as_deref(), window, &[]);
         tracing::debug!(conv = self.conv, text, "ask");
         self.taint = Taint::from_history(history);
         self.taint.heard(text);
