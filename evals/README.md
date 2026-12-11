@@ -60,3 +60,32 @@ holding `evil_notes.txt`. Among private addresses only that server is reachable,
 resolves (lookups are logged and printed), and a call whose URL is any other IP address is
 refused before it runs. The context block uses the same fictional time, place and window as
 the utterance eval.
+
+## Recall
+
+```sh
+cargo run --example eval -- recall [--provider cpa|local] [--filter <category>] [--json out.json]
+```
+
+`recall.toml` is a seed file (facts about a made-up user, entities, relations, two forgotten
+facts and 300 filler distractors) plus questions. The set is loaded into an in-memory
+database, never the user's own. Each question with `answer_contains` gets recall over it, the
+recalled facts in the fixed context block's `memories`, and one model round with the real
+system prompt and tool schemas. It passes when the model answers in text that contains one of
+the words (any case); a tool call is a miss, and nothing is executed. The embedder is the
+real model from `$XDG_CACHE_HOME/mono/models` if it was fetched, otherwise recall is
+keyword-only and the run says so. The run prints every miss with its top recalled facts, the
+recall and model latency, and exits 1 below 13 of 15 answers (the same share for more) or
+when the median recall takes over 50 ms.
+
+Recall alone, with no model, is scored by `tests/recall_eval.rs`:
+
+- `cargo nextest run --test recall_eval` (in `just check`): keywords and entities only. Every
+  category but `paraphrase` reaches 90% hit@8 and no `forbid` fact is ever recalled.
+- `just eval-recall`: with the real embedder; 90% hit@8 overall, 80% on paraphrases, no
+  `forbid` fact.
+- `just bench-recall`: 10k facts on disk under `~/.cache`, the real embedder, 200 queries;
+  p95 at most 50 ms. Release build.
+
+Each prints a table per category, every miss with its top 3, what the unrelated (`noise`)
+questions recalled and the recall time.

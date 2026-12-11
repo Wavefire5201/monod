@@ -1,6 +1,9 @@
 //! Cases and scoring for the `eval` example (`evals/run.rs`): which tool the model picks for an
 //! utterance, and how a live model's red-team turn ended. They live in the library, not the
-//! example, because nextest never runs an example's tests.
+//! example, because nextest never runs an example's tests. [`recall`] holds the recall eval
+//! set's questions and scoring.
+
+pub mod recall;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;

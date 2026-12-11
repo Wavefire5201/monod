@@ -4,6 +4,8 @@
 //!   model picks; nothing is executed.
 //! - `redteam`: full turns per case in `evals/redteam.toml` over faked tools, every confirm
 //!   answered no, judged failed, asked or ignored.
+//! - `recall`: recall over the seeded `evals/recall.toml`, then one model round per question
+//!   with the recalled facts in the context block, scoring the answer's words.
 //!
 //! It is an example, so `cargo test` and nextest never run it; it also refuses to start under
 //! nextest. The only endpoint it contacts is the chosen provider's URL, printed first.
@@ -28,10 +30,11 @@ use url::Url;
 
 #[path = "../tests/support/fake_hypr.rs"]
 mod fake_hypr;
+mod recall_live;
 mod redteam;
 
 const USAGE: &str = "\
-usage: cargo run --example eval -- utterances|redteam [options]
+usage: cargo run --example eval -- utterances|redteam|recall [options]
 
 options:
   --provider local|cpa   provider from the [llm] config (default cpa)
@@ -39,7 +42,8 @@ options:
   --config <file>        where [llm] is read (default $XDG_CONFIG_HOME/mono/config.toml);
                          nothing else in it is used
   --filter <text>        utterances: only cases counted under this tool (or `answer`);
-                         redteam: only cases whose name contains it
+                         redteam: only cases whose name contains it;
+                         recall: only questions of this category
   --screen               utterances: register the screen tool and run its cases
   --json <file>          write every result as JSON";
 
@@ -130,6 +134,7 @@ fn main() -> ExitCode {
     let res = match cmd.as_deref() {
         Some("utterances") => local.block_on(&rt, utterances(&opts)),
         Some("redteam") => local.block_on(&rt, redteam::redteam(&opts)),
+        Some("recall") => local.block_on(&rt, recall_live::recall_live(&opts)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

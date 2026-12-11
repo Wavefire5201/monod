@@ -16,6 +16,14 @@ check:
     taplo fmt --check
     gitleaks dir . --no-banner
 
+# Recall eval with the real embedder (needs `monoctl memory fetch-model`).
+eval-recall:
+    cargo test --release --test recall_eval -- --ignored recall_eval_potion --nocapture
+
+# Recall over 10k facts with the real embedder: p95 <= 50 ms.
+bench-recall:
+    cargo test --release --test recall_eval -- --ignored recall_bench --nocapture
+
 # Apply auto-fixes.
 fix:
     cargo fmt
