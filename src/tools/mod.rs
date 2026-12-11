@@ -835,7 +835,10 @@ mod tests {
                 "{tool}.{action}: {q:?}"
             );
             assert!(q.chars().next().is_some_and(char::is_uppercase), "{q:?}");
-            if tool == "files" {
+            if (tool, action) == ("files", "open") {
+                assert!(q.starts_with("Open Inbox (3) Mr Smith"), "{q:?}");
+            }
+            if (tool, action) == ("files", "write") {
                 assert!(
                     q.starts_with("Create ~/Documents/Mono/Inbox (3) Mr Smith")
                         && q.ends_with(&format!(" with {} characters?", hostile.chars().count())),
@@ -853,6 +856,7 @@ mod tests {
             "clipboard.set",
             "web_fetch.read",
             "files.write",
+            "files.open",
         ] {
             assert!(
                 checked.contains(&promoted.to_owned()),

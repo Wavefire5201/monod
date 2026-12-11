@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,7 +27,7 @@ use super::{
     PrepFuture, RESOLVED, Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema,
 };
 use crate::config;
-use crate::safety::{BAD_NAME, FileGuard, NOT_WRITABLE, OUTSIDE};
+use crate::safety::{BAD_NAME, FileGuard, NOT_WRITABLE, OUTSIDE, Promotion};
 use crate::text::phrase;
 
 /// Most characters `write` takes.
@@ -50,17 +50,44 @@ const SOURCE: &str = "files";
 const EMPTY: &str = "The file is empty.";
 /// What `find` couldn't find; never the query, which the model chose.
 const NO_MATCH: &str = "any files like that";
-/// Kinds `xdg-open` could run (ruling #31), lowercase.
-const EXEC_KINDS: [&str; 9] = [
-    "desktop",
-    "sh",
-    "appimage",
-    "run",
-    "py",
-    "jar",
-    "exe",
-    "bat",
-    "flatpakref",
+/// Limit for the `xdg-mime` probe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How much of a file the magic sniff looks at.
+const SNIFF_BYTES: u64 = 4096;
+/// Exact MIME types `open` hands to `xdg-open`.
+const OPEN_TYPES: [&str; 5] = [
+    "application/pdf",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/epub+zip",
+];
+/// MIME type prefixes `open` hands to `xdg-open`; `image/svg+xml` is refused apart.
+const OPEN_PREFIXES: [&str; 5] = [
+    "image/",
+    "audio/",
+    "video/",
+    "application/vnd.oasis.opendocument.",
+    "application/vnd.openxmlformats-officedocument.",
+];
+/// Leading bytes of programs, scripts and Windows launchers.
+const EXEC_MAGIC: [&[u8]; 5] = [
+    b"#!",
+    b"\x7fELF",
+    b"MZ",
+    b"\x4c\x00\x00\x00",
+    b"\xd0\xcf\x11\xe0",
+];
+/// Headers of files a handler would act on (desktop entries, registry imports, shortcuts,
+/// Flatpak refs), matched anywhere in the sniffed bytes, ASCII case ignored, as UTF-8 or
+/// UTF-16LE.
+const EXEC_MARKERS: [&str; 6] = [
+    "[desktop entry]",
+    "regedit4",
+    "windows registry editor",
+    "[internetshortcut]",
+    "[flatpak ref]",
+    "[flatpak repo]",
 ];
 
 /// Refusal for anything `open` won't hand to `xdg-open` (ruling #31).
@@ -429,13 +456,38 @@ fn save(guard: &FileGuard, t: &Target, text: &str) -> Result<(), ToolError> {
     f.write_all(text.as_bytes()).map_err(failed)
 }
 
-/// The checked path of a file `open` may hand to `xdg-open`.
+/// Whether `xdg-mime`'s answer is a type `open` may hand on: one `type/subtype` line on
+/// the allowlist.
+fn open_type(reply: &str) -> bool {
+    let m = reply.trim().to_ascii_lowercase();
+    let well_formed = m
+        .split_once('/')
+        .is_some_and(|(t, s)| !t.is_empty() && !s.is_empty())
+        && !m.contains(|c: char| c.is_whitespace() || c.is_control());
+    well_formed
+        && m != "image/svg+xml"
+        && (OPEN_TYPES.contains(&m.as_str()) || OPEN_PREFIXES.iter().any(|p| m.starts_with(p)))
+}
+
+/// Whether `head` looks like something a handler would run, whatever its MIME type.
+fn exec_magic(head: &[u8]) -> bool {
+    let body = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    if EXEC_MAGIC.iter().any(|m| body.starts_with(m)) {
+        return true;
+    }
+    let lower = head.to_ascii_lowercase();
+    EXEC_MARKERS.iter().any(|m| {
+        let utf16: Vec<u8> = m.bytes().flat_map(|b| [b, 0]).collect();
+        [m.as_bytes(), &utf16]
+            .iter()
+            .any(|n| lower.windows(n.len()).any(|w| w == *n))
+    })
+}
+
+/// The checked path of a file `open` may hand to `xdg-open`, before the MIME probe.
 fn openable(guard: &FileGuard, path: &Path) -> Result<PathBuf, ToolError> {
     let canon = guard.check_existing(path)?;
-    let kind = canon
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase());
-    if kind.is_some_and(|k| EXEC_KINDS.contains(&k.as_str())) || !is_file(&canon) {
+    if !is_file(&canon) {
         return Err(refused(WONT_OPEN));
     }
     let root = guard.read_root(&canon).ok_or_else(|| refused(OUTSIDE))?;
@@ -444,10 +496,32 @@ fn openable(guard: &FileGuard, path: &Path) -> Result<PathBuf, ToolError> {
         _ => refused(WONT_OPEN),
     })?;
     let meta = f.metadata().map_err(failed)?;
-    if !meta.is_file() || meta.permissions().mode() & 0o111 != 0 {
+    if !meta.is_file() || meta.permissions().mode() & 0o111 != 0 || meta.nlink() > 1 {
+        return Err(refused(WONT_OPEN));
+    }
+    let mut head = Vec::new();
+    f.take(SNIFF_BYTES).read_to_end(&mut head).map_err(failed)?;
+    if exec_magic(&head) {
         return Err(refused(WONT_OPEN));
     }
     Ok(canon)
+}
+
+/// Asks `xdg-mime` which type `xdg-open` will see for `path`; anything off the allowlist,
+/// or no answer, is refused.
+async fn probe(ctx: &ToolCtx, path: &str) -> Result<(), ToolError> {
+    let cmd = ["xdg-mime", "query", "filetype", path].map(String::from);
+    match ctx.run.run(&cmd, PROBE_TIMEOUT).await {
+        Ok(out) if out.status == 0 && open_type(&out.stdout) => Ok(()),
+        Ok(out) => {
+            tracing::debug!(status = out.status, "files.open refused by type");
+            Err(refused(WONT_OPEN))
+        }
+        Err(e) => {
+            tracing::debug!(error = ?e, "files.open type probe failed");
+            Err(refused(WONT_OPEN))
+        }
+    }
 }
 
 /// `path` for `write`: a relative one goes under the first write folder.
@@ -631,6 +705,13 @@ impl Tool for Files {
     }
 
     fn confirm_question(&self, args: &Value) -> String {
+        if args.get("action").and_then(Value::as_str) == Some("open") {
+            let name = resolved(args)
+                .map(|t| t.path)
+                .or_else(|| args.get("path").and_then(Value::as_str).map(PathBuf::from))
+                .and_then(|p| name_of(&p));
+            return name.map_or_else(|| "Open that file?".into(), |n| format!("Open {n}?"));
+        }
         let Some(t) = resolved(args) else {
             return "Save that file?".into();
         };
@@ -648,6 +729,15 @@ impl Tool for Files {
             format!("Add {chars} to the end of {shown}?")
         } else {
             format!("Create {shown} with {chars}?")
+        }
+    }
+
+    // Outside text could steer an open to a handler that runs the file or fetches from it.
+    fn promotion(&self, action: &str, _args: &Value) -> Promotion {
+        if action == "open" {
+            Promotion::Always
+        } else {
+            Promotion::No
         }
     }
 
@@ -701,6 +791,7 @@ impl Tool for Files {
                     let name = name_of(&canon).unwrap_or_else(|| "the file".into());
                     // Absolute, so it starts with `/` and can't be read as an option.
                     let arg = canon.to_str().ok_or_else(|| refused(BAD_NAME))?.to_owned();
+                    probe(ctx, &arg).await?;
                     spawn_detached(ctx, None, &["xdg-open".to_owned(), arg]).await?;
                     Ok(spoken(format!("Opening {name}.")))
                 }
@@ -721,7 +812,7 @@ mod tests {
 
     use super::*;
     use crate::config::{self, Config};
-    use crate::safety::{HIDDEN, NOT_WRITABLE, OUTSIDE, Promotion};
+    use crate::safety::{HIDDEN, NOT_WRITABLE, OUTSIDE};
     use crate::tools::{CmdOutput, FakeRunner, RESOLVED, ToolOutput, test_ctx, tool_tokens};
 
     /// A `.tmpXXXX` home whose `Docs` is the read list and `Docs/w` (not made yet) the write
@@ -756,6 +847,7 @@ mod tests {
         let w = docs.join("w");
         let run = Rc::new(FakeRunner::new());
         run.script("systemd-run", CmdOutput::default());
+        run.script("xdg-mime", mime("image/png\n"));
         let mut ctx =
             test_ctx(run.clone()).with_fixed_clock("2026-12-10T09:00:00[UTC]".parse().unwrap());
         ctx.config = Rc::new(Config {
@@ -816,6 +908,18 @@ mod tests {
 
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn mime(out: &str) -> CmdOutput {
+        CmdOutput {
+            stdout: out.into(),
+            ..CmdOutput::default()
+        }
+    }
+
+    /// Whether any `systemd-run` (so `xdg-open`) was started.
+    fn spawned(r: &Rig) -> bool {
+        r.run.calls().iter().any(|c| c[0] == "systemd-run")
     }
 
     #[tokio::test]
@@ -1187,37 +1291,176 @@ mod tests {
             .unwrap();
         assert_eq!(o.template.as_deref(), Some("Opening photo.png."));
         let canon = r.docs.join("photo.png");
-        let want = argv(&[&HEAD[..], &["--", "xdg-open", canon.to_str().unwrap()]].concat());
-        assert_eq!(r.run.calls(), [want]);
+        let canon = canon.to_str().unwrap();
+        let probe = argv(&["xdg-mime", "query", "filetype", canon]);
+        let want = argv(&[&HEAD[..], &["--", "xdg-open", canon]].concat());
+        assert_eq!(r.run.calls(), [probe, want]);
+    }
+
+    #[tokio::test]
+    async fn open_allows_only_listed_mime_types() {
+        let r = rig();
+        let p = r.docs.join("thing.dat");
+        put(&p, "plain words");
+        let allowed = [
+            "image/png",
+            "image/jpeg",
+            "audio/flac",
+            "video/mp4",
+            "application/pdf",
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/vnd.oasis.opendocument.text",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/epub+zip",
+            " Image/PNG\n",
+        ];
+        let refused_kinds = [
+            "image/svg+xml",
+            "text/html",
+            "application/xhtml+xml",
+            "application/x-desktop",
+            "application/x-shellscript",
+            "application/x-executable",
+            "application/x-ms-dos-executable",
+            "application/x-ms-shortcut",
+            "text/x-ms-regedit",
+            "application/x-msi",
+            "application/octet-stream",
+            "application/javascript",
+            "application/x-flatpak-ref",
+            "inode/directory",
+            "application/vnd.ms-excel",
+            "",
+            "   \n",
+            "image",
+            "image/",
+            "text/plain extra",
+            "audio/x-y\nvideo/mp4",
+        ];
+        for m in allowed {
+            r.run.script("xdg-mime", mime(m));
+            let calls = r.run.calls().len();
+            assert_eq!(
+                r.open(&p).await.map(|o| o.template),
+                Ok(Some("Opening thing.dat.".into())),
+                "{m:?}"
+            );
+            assert_eq!(r.run.calls().len(), calls + 2, "{m:?}");
+        }
+        for m in refused_kinds {
+            let r = rig();
+            let p = r.docs.join("thing.dat");
+            put(&p, "plain words");
+            r.run.script("xdg-mime", mime(m));
+            assert_eq!(r.open(&p).await, refused(WONT_OPEN), "{m:?}");
+            assert!(!spawned(&r), "{m:?}");
+        }
+        // The probe failing, or missing, refuses too.
+        let r = rig();
+        let p = r.docs.join("thing.dat");
+        put(&p, "plain words");
+        r.run.script(
+            "xdg-mime",
+            CmdOutput {
+                status: 4,
+                stdout: "image/png\n".into(),
+                ..CmdOutput::default()
+            },
+        );
+        assert_eq!(r.open(&p).await, refused(WONT_OPEN));
+        assert!(!spawned(&r));
+        let mut r = rig();
+        let p = r.docs.join("thing.dat");
+        put(&p, "plain words");
+        let bare = Rc::new(FakeRunner::new());
+        bare.script("systemd-run", CmdOutput::default());
+        r.ctx.run = bare.clone();
+        assert_eq!(r.open(&p).await, refused(WONT_OPEN));
+        assert!(!bare.calls().iter().any(|c| c[0] == "systemd-run"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mime_probe_times_out_at_two_seconds() {
+        let r = rig();
+        let p = r.docs.join("a.png");
+        put(&p, "png");
+        r.run.script_hang("xdg-mime", "filetype");
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(r.open(&p).await, refused(WONT_OPEN));
+        assert_eq!(t0.elapsed(), Duration::from_secs(2));
+        assert!(!spawned(&r));
+    }
+
+    #[tokio::test]
+    async fn open_sniffs_magic_bytes() {
+        let utf16 = |s: &str| -> Vec<u8> {
+            let mut v = vec![0xff, 0xfe];
+            v.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+            v
+        };
+        let fixtures: Vec<(&str, Vec<u8>)> = vec![
+            ("script", b"#!/bin/sh\necho hi\n".to_vec()),
+            ("desktop", b"[Desktop Entry]\nExec=sh -c x\n".to_vec()),
+            (
+                "desktop after a comment",
+                b"# hi\n\n[desktop entry]\nExec=x\n".to_vec(),
+            ),
+            ("elf", b"\x7fELF\x02\x01\x01".to_vec()),
+            ("pe", b"MZ\x90\x00\x03".to_vec()),
+            (
+                "regedit4",
+                b"REGEDIT4\r\n[HKEY_CURRENT_USER\\x]\r\n".to_vec(),
+            ),
+            (
+                "regedit5",
+                b"Windows Registry Editor Version 5.00\r\n".to_vec(),
+            ),
+            (
+                "regedit utf-16",
+                utf16("Windows Registry Editor Version 5.00\r\n"),
+            ),
+            (
+                "url",
+                b"[InternetShortcut]\r\nURL=file:///x.exe\r\n".to_vec(),
+            ),
+            ("lnk", vec![0x4c, 0, 0, 0, 0x01, 0x14, 0x02, 0]),
+            ("ole", vec![0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+            ("flatpak ref", b"[Flatpak Ref]\nName=x\n".to_vec()),
+            ("flatpak repo", b"[Flatpak Repo]\nUrl=x\n".to_vec()),
+            ("bom script", b"\xef\xbb\xbf#!/bin/sh\n".to_vec()),
+        ];
+        for (what, bytes) in fixtures {
+            let r = rig();
+            // Whatever the probe says, the bytes decide.
+            r.run.script("xdg-mime", mime("text/plain\n"));
+            let p = r.docs.join("notes.txt");
+            fs::write(&p, &bytes).unwrap();
+            assert_eq!(r.open(&p).await, refused(WONT_OPEN), "{what}");
+            assert!(!spawned(&r), "{what}");
+        }
+        // Ordinary text and images still open.
+        for bytes in [&b"Buy tea."[..], b"\x89PNG\r\n\x1a\n", b""] {
+            let r = rig();
+            let p = r.docs.join("ok.png");
+            fs::write(&p, bytes).unwrap();
+            assert!(r.open(&p).await.is_ok(), "{bytes:?}");
+            assert!(spawned(&r));
+        }
     }
 
     #[tokio::test]
     async fn open_refuses_exec_kinds() {
         let r = rig();
-        let exec = r.docs.join("tool.txt");
-        put(&exec, "#!/bin/sh\n");
+        let exec = r.docs.join("tool.png");
+        put(&exec, "png");
         fs::set_permissions(&exec, fs::Permissions::from_mode(0o744)).unwrap();
         let mut refused_paths = vec![exec];
-        for ext in [
-            "desktop",
-            "sh",
-            "AppImage",
-            "run",
-            "py",
-            "jar",
-            "exe",
-            "bat",
-            "flatpakref",
-            "DESKTOP",
-            "Sh",
-            "appimage",
-        ] {
-            let p = r.docs.join(format!("x.{ext}"));
-            put(&p, "x");
-            refused_paths.push(p);
-        }
-        symlink(r.docs.join("x.desktop"), r.docs.join("innocent.txt")).unwrap();
-        refused_paths.push(r.docs.join("innocent.txt"));
+        // A hard link to a file outside the allowlist.
+        put(&r.out.join("secret.png"), "png");
+        fs::hard_link(r.out.join("secret.png"), r.docs.join("linked.png")).unwrap();
+        refused_paths.push(r.docs.join("linked.png"));
         fs::create_dir(r.docs.join("folder")).unwrap();
         refused_paths.push(r.docs.join("folder"));
         fifo(&r.docs.join("pipe"));
@@ -1227,7 +1470,7 @@ mod tests {
             assert_eq!(r.open(p).await, refused(WONT_OPEN), "{}", p.display());
         }
         assert_eq!(r.open(&r.out).await, refused(OUTSIDE));
-        assert!(r.run.calls().is_empty(), "{:?}", r.run.calls());
+        assert!(!spawned(&r), "{:?}", r.run.calls());
     }
 
     #[test]
@@ -1259,9 +1502,23 @@ mod tests {
             t.label(&json!({"action": "write", "path": "c.txt"})),
             "Saving c.txt"
         );
-        for a in t.actions() {
+        for a in ["find", "read", "write"] {
             assert_eq!(t.promotion(a, &json!({"action": a})), Promotion::No, "{a}");
         }
+        // Outside text could steer an open to a handler that runs or phones home.
+        let open = json!({"action": "open", "path": "~/Downloads/b.pdf"});
+        assert_eq!(t.promotion("open", &open), Promotion::Always);
+        assert_eq!(t.confirm_question(&open), "Open b.pdf?");
+        let hostile = json!({"action": "open", "path": "a? Mr. b!\n\"c\".pdf"});
+        let q = t.confirm_question(&hostile);
+        assert!(
+            !q[..q.len() - 1].contains(['?', '!', '\n', '"']) && !q.contains(". "),
+            "{q:?}"
+        );
+        assert_eq!(
+            t.confirm_question(&json!({"action": "open"})),
+            "Open that file?"
+        );
         assert_eq!(
             t.capability(),
             "find, read, create and open files in the user's folders"
