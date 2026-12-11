@@ -67,6 +67,82 @@ fn kind(content_type: &str) -> Kind {
     }
 }
 
+/// Labels that mean windows-1252, which browsers use for every Latin-1 label (WHATWG).
+const LATIN1: [&str; 17] = [
+    "ansi_x3.4-1968",
+    "ascii",
+    "cp1252",
+    "cp819",
+    "csisolatin1",
+    "ibm819",
+    "iso-8859-1",
+    "iso-ir-100",
+    "iso8859-1",
+    "iso88591",
+    "iso_8859-1",
+    "iso_8859-1:1987",
+    "l1",
+    "latin1",
+    "us-ascii",
+    "windows-1252",
+    "x-cp1252",
+];
+/// windows-1252 bytes 0x80-0x9F; the five it leaves undefined map to the C1 controls.
+const CP1252_HIGH: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+/// How far into an HTML page a `<meta>` charset counts.
+const META_SCAN: usize = 1024;
+
+/// `body` as text. A Latin-1 charset in the `Content-Type`, or else (for HTML) in a `<meta>`
+/// within the first 1024 bytes, is decoded as windows-1252; anything else is UTF-8, lossily.
+/// A stopgap without an encoding crate.
+fn decode(body: &[u8], content_type: &str, html: bool) -> String {
+    let declared = charset_param(content_type).or_else(|| {
+        html.then(|| meta_charset(body.get(..META_SCAN).unwrap_or(body)))
+            .flatten()
+    });
+    match declared {
+        Some(c) if LATIN1.contains(&c.as_str()) => body
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9f => CP1252_HIGH[usize::from(b - 0x80)],
+                _ => char::from(b),
+            })
+            .collect(),
+        _ => String::from_utf8_lossy(body).into_owned(),
+    }
+}
+
+/// The `charset` parameter of a `Content-Type`, lowercase and unquoted.
+fn charset_param(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| v.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+    })
+}
+
+/// The charset a `<meta charset=…>` or `<meta http-equiv … content="…; charset=…">` in `head`
+/// names, lowercase.
+fn meta_charset(head: &[u8]) -> Option<String> {
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    head.split("<meta").skip(1).find_map(|tag| {
+        let tag = tag.split('>').next().unwrap_or_default();
+        let rest = tag
+            .split_once("charset=")?
+            .1
+            .trim_start_matches(['"', '\'', ' ']);
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || "-_.:".contains(*c))
+            .collect();
+        (!name.is_empty()).then_some(name)
+    })
+}
+
 /// Fetches `url` and returns `"{title}\n{final url}\n\n{text}"` (no title line without one), cut
 /// to [`MAX_CHARS`]. The header names the final URL: `Taint::note` takes the result as seen
 /// text, so it vouches for re-reading only the page that was actually fetched.
@@ -80,18 +156,18 @@ async fn read(ctx: &ToolCtx, url: &str) -> Result<ToolOutput, ToolError> {
     .await?;
     let page = match kind(&got.content_type) {
         Kind::Html => {
-            let mut body = got.body;
+            let (mut body, ct) = (got.body, got.content_type);
             body.truncate(MAX_HTML);
             // Off the single-threaded runtime (ruling #38): the DOM peaks near twenty times
             // the body. A dropped turn detaches the task, which still ends within the parse
             // budget plus one chunk and frees the DOM then.
-            tokio::task::spawn_blocking(move || html_text::extract(&String::from_utf8_lossy(&body)))
+            tokio::task::spawn_blocking(move || html_text::extract(&decode(&body, &ct, true)))
                 .await
                 .map_err(|e| ToolError::Failed(format!("parsing: {e}")))?
         }
         Kind::Plain => PageText {
             title: None,
-            text: String::from_utf8_lossy(&got.body).into_owned(),
+            text: decode(&got.body, &got.content_type, false),
         },
         Kind::Other => return Err(ToolError::Refused(NOT_TEXT.into())),
     };
@@ -487,6 +563,62 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn latin1_and_windows_1252_are_decoded() {
+        let latin = b"Caf\xe9 na\xefve \x93q\x94 \x80 \x81";
+        let want = "Café naïve “q” € \u{81}";
+        for ct in [
+            "text/plain; charset=ISO-8859-1",
+            "text/plain;charset=\"latin1\"",
+            "text/html; Charset=windows-1252",
+        ] {
+            assert_eq!(decode(latin, ct, true), want, "{ct}");
+        }
+        // Declared in the page: both meta forms, within the first 1024 bytes.
+        for meta in [
+            "<meta charset=\"iso-8859-1\">",
+            "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=windows-1252\">",
+        ] {
+            let mut page = format!("<head>{meta}</head>").into_bytes();
+            page.extend_from_slice(latin);
+            assert!(decode(&page, "text/html", true).ends_with(want), "{meta}");
+            // Not for plain text, and the header wins.
+            assert!(decode(&page, "text/plain", false).contains('\u{fffd}'));
+            assert!(decode(&page, "text/html; charset=utf-8", true).contains('\u{fffd}'));
+        }
+        let late = [
+            b" ".repeat(1100).as_slice(),
+            b"<meta charset=latin1>",
+            latin,
+        ]
+        .concat();
+        assert!(decode(&late, "text/html", true).contains('\u{fffd}'));
+        // Anything else is UTF-8, lossily.
+        assert_eq!(decode("né".as_bytes(), "text/html", true), "né");
+        assert_eq!(
+            decode(b"a\xffb", "text/html; charset=shift_jis", true),
+            "a\u{fffd}b"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_latin1_page_reads() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=iso-8859-1")],
+                    b"<title>Caf\xe9</title><p>cr\xe8me br\xfbl\xe9e</p>".to_vec(),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let o = fetch(&exempt(&base), base.as_str()).await.unwrap();
+        assert_eq!(o.text, format!("Café\n{base}\n\ncrème brûlée"));
     }
 
     #[test]
