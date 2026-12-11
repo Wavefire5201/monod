@@ -201,3 +201,26 @@ fn app_verbs_need_the_index() {
     // Without an index, an app request escalates.
     assert_eq!(run("open firefox", &AppIndex::default()), None);
 }
+
+#[test]
+fn go_to_a_site_needs_no_app_index() {
+    use mono::fastpath::wants_apps;
+    let want = |u: &str| {
+        Some(FastCall::Tool {
+            tool: "browser",
+            args: serde_json::json!({"action": "open", "url": u}),
+        })
+    };
+    let none = AppIndex::default();
+    assert_eq!(run("go to example.com", &none), want("https://example.com"));
+    assert_eq!(run("open github.com", &none), want("https://github.com"));
+    // A domain is not an app name, so the index is not loaded for it.
+    assert!(!wants_apps("open github.com") && !wants_apps("go to example.com"));
+    assert!(wants_apps("open firefox") && wants_apps("open notes.txt"));
+    // An app name with no dot still wins for "open".
+    let index = AppIndex::load(&apps_dirs(), None);
+    assert!(matches!(
+        run("open firefox", &index),
+        Some(FastCall::Tool { tool: "apps", .. })
+    ));
+}

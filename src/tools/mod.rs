@@ -1,6 +1,7 @@
 //! Tool framework: the `Tool` trait, registry, context and risk tiers.
 
 mod apps;
+mod browser;
 mod clipboard;
 mod desktop_entry;
 mod detach;
@@ -426,6 +427,7 @@ impl Registry {
             Box::new(media::Media),
             Box::new(apps.clone()),
             Box::new(windows::Windows),
+            Box::new(browser::Browser::default()),
             Box::new(web_search::WebSearch),
             Box::new(web_fetch::WebFetch),
             Box::new(display::Display::from_env()),
@@ -823,7 +825,7 @@ mod tests {
             let home = std::fs::canonicalize(&home).unwrap_or(home);
             let file = home.join("Documents/Mono/Inbox? (3) Mr. Smith!\nNew \"mail\" .. ok.txt");
             let args = json!({"action": action, "text": text, "body": hostile,
-                "title": hostile, "url": "https://evil.org/c?d=Mr. Smith!&e=\"x\"", RESOLVED: {
+                "title": hostile, "query": hostile, "url": "https://evil.org/c?d=Mr. Smith!&e=\"x\"", RESOLVED: {
                 "address": "0x2", "class": "Spotify",
                 "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"", "path": file,
             }});
@@ -863,6 +865,8 @@ mod tests {
             "notify.send",
             "clipboard.set",
             "web_fetch.read",
+            "browser.open",
+            "browser.search",
             "files.write",
             "files.open",
             "display.show_image",

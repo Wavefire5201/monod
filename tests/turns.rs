@@ -1878,6 +1878,57 @@ mod in_process {
         assert_eq!(fake.requests().len(), 1);
     }
 
+    /// Ruling #2 with the real `browser`: "go to <site>" opens on the fast path, but a tainted
+    /// conversation asks first (through the model) and nothing is opened.
+    #[tokio::test]
+    async fn go_to_a_site_is_fast_untainted_and_asks_when_tainted() {
+        let fake = Fake::start(Script::text(&["Open it?"])).await;
+        let a = {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("config.toml");
+            std::fs::write(
+                &p,
+                format!(
+                    "[llm]\norder = [\"local\"]\n[llm.local]\nurl = \"{}\"\nmodel = \"qwen4\"\n",
+                    fake.base_url()
+                ),
+            )
+            .unwrap();
+            let config = Config::load(Some(&p)).unwrap();
+            let paths = Paths {
+                config: "/c".into(),
+                state: "/s".into(),
+                cache: "/k".into(),
+                runtime: "/r".into(),
+            };
+            let run = Rc::new(FakeRunner::new());
+            run.script("systemd-run", mono::tools::CmdOutput::default());
+            run.set_exists("xdg-open");
+            let ctx = ToolCtx::new(run.clone(), Rc::new(config.clone()), Rc::new(paths)).unwrap();
+            let router = Router::new(LlmClient::new().unwrap(), config.llm.clone());
+            let a = Rc::new(AgentCtx::new(router, Registry::default_v1(), ctx, &config));
+            (a, run)
+        };
+        let (a, run) = a;
+        let t = turn_in(&a, tainted_history(), "go to example.com", true).await;
+        assert_eq!(t.r.unwrap().text, "Open it?");
+        assert_eq!(
+            fake.requests().len(),
+            1,
+            "the model was asked, not the fast path"
+        );
+        assert!(run.calls().is_empty(), "{:?}", run.calls());
+        let t = turn(&a, "go to example.com", true).await;
+        assert_eq!(t.r.unwrap().served_by, ServedBy::Fast);
+        assert_eq!(fake.requests().len(), 1);
+        let calls = run.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            &calls[0][calls[0].len() - 2..],
+            ["xdg-open", "https://example.com/"]
+        );
+    }
+
     /// Ruling #12 within one round: a page read first decides whether a later URL read asks.
     #[tokio::test]
     async fn same_round_read_taint_promotes_unless_seen() {

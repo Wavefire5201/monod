@@ -137,6 +137,63 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Open a website or web search in the user's browser, or read and click through a page.",
+      "name": "browser",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "open",
+              "search",
+              "read",
+              "click",
+              "type",
+              "scroll",
+              "back",
+              "tabs"
+            ],
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "description": "Search words.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Page element, like e5.",
+            "type": "string"
+          },
+          "submit": {
+            "description": "Press Enter after typing.",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "Text to type.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "url": {
+            "description": "Web address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Search the web.",
       "name": "web_search",
       "parameters": {
