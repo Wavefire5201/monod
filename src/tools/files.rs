@@ -831,7 +831,7 @@ impl Tool for Files {
     }
 
     fn description(&self) -> &'static str {
-        "Find, read, create or open files in the user's folders."
+        "Find, read, create or open files in the user's folders. Save a new note with write."
     }
 
     fn capability(&self) -> &'static str {

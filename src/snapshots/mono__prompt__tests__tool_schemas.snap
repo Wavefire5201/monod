@@ -67,7 +67,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Open an installed desktop app by name, list the apps the user opens most, or find installed apps by kind (browser, music).",
+      "description": "Open an installed desktop app by name (to switch to an open one, use windows), list the apps the user opens most, or find installed apps by kind (browser, music).",
       "name": "apps",
       "parameters": {
         "additionalProperties": false,
@@ -99,7 +99,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "List, focus, move, fullscreen, float or close open windows.",
+      "description": "List, focus (switch to), move, fullscreen, float or close open windows.",
       "name": "windows",
       "parameters": {
         "additionalProperties": false,
@@ -137,7 +137,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Open a website or web search in the user's browser, or read and click through a page.",
+      "description": "Open a website or web search in the user's browser for them to see; nothing comes back, so use web_fetch to read or summarise a page. Or read a page here and click or type into its elements by ref (type needs no click first).",
       "name": "browser",
       "parameters": {
         "additionalProperties": false,
@@ -221,7 +221,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Read the text of a web page.",
+      "description": "Read a web page's text, to summarise it or answer from it.",
       "name": "web_fetch",
       "parameters": {
         "additionalProperties": false,
@@ -248,7 +248,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Show a picture or play a video on screen from one of url, path or query, or close it.",
+      "description": "Show a picture or play a video or stream on screen from one of url, path or query (searched online), or close it.",
       "name": "display",
       "parameters": {
         "additionalProperties": false,
@@ -284,7 +284,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Find, read, create or open files in the user's folders.",
+      "description": "Find, read, create or open files in the user's folders. Save a new note with write.",
       "name": "files",
       "parameters": {
         "additionalProperties": false,

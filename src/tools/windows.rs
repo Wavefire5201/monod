@@ -246,7 +246,7 @@ impl Tool for Windows {
     }
 
     fn description(&self) -> &'static str {
-        "List, focus, move, fullscreen, float or close open windows."
+        "List, focus (switch to), move, fullscreen, float or close open windows."
     }
 
     fn capability(&self) -> &'static str {

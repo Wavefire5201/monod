@@ -518,7 +518,7 @@ impl Tool for Display {
     }
 
     fn description(&self) -> &'static str {
-        "Show a picture or play a video on screen from one of url, path or query, or close it."
+        "Show a picture or play a video or stream on screen from one of url, path or query (searched online), or close it."
     }
 
     fn capability(&self) -> &'static str {

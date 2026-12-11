@@ -529,7 +529,7 @@ impl Tool for Apps {
     }
 
     fn description(&self) -> &'static str {
-        "Open an installed desktop app by name, list the apps the user opens most, or find installed apps by kind (browser, music)."
+        "Open an installed desktop app by name (to switch to an open one, use windows), list the apps the user opens most, or find installed apps by kind (browser, music)."
     }
 
     fn capability(&self) -> &'static str {
