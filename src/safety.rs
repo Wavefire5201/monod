@@ -159,7 +159,7 @@ impl Taint {
 }
 
 /// The user's own words in a stored user message, without the context block.
-fn user_words(c: &str) -> &str {
+pub(crate) fn user_words(c: &str) -> &str {
     if c.starts_with("<context>") {
         c.split_once("</context>\n").map_or("", |(_, w)| w)
     } else {
@@ -176,7 +176,7 @@ fn wrapped_text(c: &str) -> Option<&str> {
 }
 
 /// The source attribute of a bulk wrapper at the start of `c`, still entity-escaped.
-fn bulk_source(c: &str) -> Option<&str> {
+pub(crate) fn bulk_source(c: &str) -> Option<&str> {
     let rest = c.strip_prefix(UNTRUSTED_OPEN)?;
     let (src, rest) = rest.split_once('"')?;
     rest.starts_with(&format!("{BULK_KIND}>")).then_some(src)

@@ -193,7 +193,7 @@ impl FromSql for EntityKind {
 }
 
 /// A trimmed entity name or alias with single spaces, or an error.
-fn entity_name(raw: &str) -> Result<String, MemoryError> {
+pub(crate) fn entity_name(raw: &str) -> Result<String, MemoryError> {
     if raw.chars().any(char::is_control) {
         return Err(MemoryError::Invalid(
             "entity name has control characters".into(),
@@ -406,31 +406,7 @@ impl Store {
     /// The text is empty, longer than [`FACT_MAX`] or has control characters, or SQLite
     /// fails.
     pub fn insert_fact(&mut self, f: &NewFact, now: Timestamp) -> Result<i64, MemoryError> {
-        let text = f.text.trim();
-        if text.is_empty() {
-            return Err(MemoryError::Invalid("empty fact".into()));
-        }
-        if text.chars().count() > FACT_MAX {
-            return Err(MemoryError::Invalid(format!(
-                "fact longer than {FACT_MAX} characters"
-            )));
-        }
-        if text.chars().any(char::is_control) {
-            return Err(MemoryError::Invalid("fact has control characters".into()));
-        }
-        self.conn.execute(
-            "INSERT INTO facts(text, norm, kind, created, valid_from, source_conv)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                text,
-                normalize(text),
-                f.kind,
-                now.as_second(),
-                f.valid_from.unwrap_or(now).as_second(),
-                f.source_conv,
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        insert_fact_in(&self.conn, f, now)
     }
 
     /// A valid fact whose normalized text equals `normalize(text)`.
@@ -438,15 +414,7 @@ impl Store {
     /// # Errors
     /// SQLite fails.
     pub fn same_text(&self, text: &str) -> Result<Option<i64>, MemoryError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT id FROM facts WHERE norm = ?1 AND valid_to IS NULL AND forgotten IS NULL
-                 ORDER BY id LIMIT 1",
-                [normalize(text)],
-                |r| r.get(0),
-            )
-            .optional()?)
+        same_text_in(&self.conn, text)
     }
 
     /// Ends `old` in favour of `new`, and ends `old`'s relations.
@@ -457,29 +425,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let valid = |id: i64| -> Result<bool, MemoryError> {
-            Ok(tx
-                .query_row(
-                    "SELECT 1 FROM facts WHERE id = ?1 AND valid_to IS NULL AND forgotten IS NULL",
-                    [id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some())
-        };
-        if old == new || !valid(old)? || !valid(new)? {
-            return Err(MemoryError::Invalid(format!(
-                "can't supersede fact {old} with {new}"
-            )));
-        }
-        tx.execute(
-            "UPDATE facts SET valid_to = ?2, superseded_by = ?3 WHERE id = ?1",
-            params![old, now.as_second(), new],
-        )?;
-        tx.execute(
-            "UPDATE relations SET valid_to = ?2 WHERE fact_id = ?1 AND valid_to IS NULL",
-            params![old, now.as_second()],
-        )?;
+        supersede_in(&tx, old, new, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -638,13 +584,7 @@ impl Store {
     /// # Errors
     /// SQLite fails.
     pub fn profile(&self) -> Result<Vec<(String, String)>, MemoryError> {
-        let mut st = self.conn.prepare("SELECT key, value FROM profile")?;
-        let mut rows: Vec<(String, String)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        rows.retain(|(k, _)| PROFILE_KEYS.contains(&k.as_str()));
-        rows.sort_by_key(|(k, _)| PROFILE_KEYS.iter().position(|p| p == k));
-        Ok(rows)
+        profile_in(&self.conn)
     }
 
     /// Sets a profile key; `None` deletes it.
@@ -658,35 +598,7 @@ impl Store {
         value: Option<&str>,
         now: Timestamp,
     ) -> Result<(), MemoryError> {
-        if !PROFILE_KEYS.contains(&key) {
-            return Err(MemoryError::Invalid("unknown profile key".into()));
-        }
-        match value.map(str::trim) {
-            None => {
-                self.conn
-                    .execute("DELETE FROM profile WHERE key = ?1", [key])?;
-            }
-            Some("") => return Err(MemoryError::Invalid("blank profile value".into())),
-            Some(v) if v.chars().count() > PROFILE_VALUE_MAX => {
-                return Err(MemoryError::Invalid(format!(
-                    "profile value longer than {PROFILE_VALUE_MAX} characters"
-                )));
-            }
-            Some(v) if v.chars().any(char::is_control) => {
-                return Err(MemoryError::Invalid(
-                    "profile value has control characters".into(),
-                ));
-            }
-            Some(v) => {
-                self.conn.execute(
-                    "INSERT INTO profile(key, value, updated) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-                         updated = excluded.updated",
-                    params![key, v, now.as_second()],
-                )?;
-            }
-        }
-        Ok(())
+        set_profile_in(&self.conn, key, value, now)
     }
 
     /// Stores `v` as fact `id`'s vector from `model`, replacing any earlier one. A forgotten
@@ -754,11 +666,7 @@ impl Store {
     /// # Errors
     /// SQLite fails, or an alias list isn't a JSON array of strings.
     pub fn entities(&self) -> Result<Vec<Entity>, MemoryError> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT id, name, kind, aliases FROM entities ORDER BY id")?;
-        let rows = st.query_map([], entity_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        entities_in(&self.conn)
     }
 
     /// The entity whose name or an alias matches `name` or one of `aliases` (case-insensitive),
@@ -774,69 +682,10 @@ impl Store {
         kind: EntityKind,
         aliases: &[String],
     ) -> Result<i64, MemoryError> {
-        let name = entity_name(name)?;
-        let mut names = vec![name.clone()];
-        for a in aliases {
-            let a = entity_name(a)?;
-            if !names.iter().any(|n| n.to_lowercase() == a.to_lowercase()) {
-                names.push(a);
-            }
-        }
-        let keys: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found = {
-            let mut st = tx.prepare("SELECT id, name, kind, aliases FROM entities ORDER BY id")?;
-            let all = st
-                .query_map([], entity_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let by_name = all.iter().find(|e| e.name.to_lowercase() == keys[0]);
-            by_name
-                .or_else(|| {
-                    all.iter().find(|e| {
-                        std::iter::once(&e.name)
-                            .chain(&e.aliases)
-                            .any(|n| keys.contains(&n.to_lowercase()))
-                    })
-                })
-                .cloned()
-        };
-        let id = if let Some(mut e) = found {
-            let before = e.aliases.len();
-            for n in names {
-                let known = std::iter::once(&e.name)
-                    .chain(&e.aliases)
-                    .any(|k| k.to_lowercase() == n.to_lowercase());
-                if !known {
-                    e.aliases.push(n);
-                }
-            }
-            if e.aliases.len() > ALIASES_MAX {
-                return Err(MemoryError::Invalid(format!(
-                    "an entity has at most {ALIASES_MAX} aliases"
-                )));
-            }
-            if e.aliases.len() != before {
-                tx.execute(
-                    "UPDATE entities SET aliases = ?2 WHERE id = ?1",
-                    params![e.id, json_list(&e.aliases)?],
-                )?;
-            }
-            e.id
-        } else {
-            let aliases = &names[1..];
-            if aliases.len() > ALIASES_MAX {
-                return Err(MemoryError::Invalid(format!(
-                    "an entity has at most {ALIASES_MAX} aliases"
-                )));
-            }
-            tx.execute(
-                "INSERT INTO entities(name, kind, aliases) VALUES (?1, ?2, ?3)",
-                params![names[0], kind, json_list(aliases)?],
-            )?;
-            tx.last_insert_rowid()
-        };
+        let id = upsert_entity_in(&tx, name, kind, aliases)?;
         tx.commit()?;
         Ok(id)
     }
@@ -846,29 +695,7 @@ impl Store {
     /// # Errors
     /// The fact is unknown or forgotten, the entity is unknown, or SQLite fails.
     pub fn link(&mut self, fact: i64, entity: i64) -> Result<(), MemoryError> {
-        let n = self.conn.execute(
-            "INSERT OR IGNORE INTO fact_entities(fact_id, entity_id)
-             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM facts WHERE id = ?1 AND forgotten IS NULL)
-                 AND EXISTS (SELECT 1 FROM entities WHERE id = ?2)",
-            params![fact, entity],
-        )?;
-        let linked = n == 1
-            || self
-                .conn
-                .query_row(
-                    "SELECT 1 FROM fact_entities WHERE fact_id = ?1 AND entity_id = ?2",
-                    params![fact, entity],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-        if linked {
-            Ok(())
-        } else {
-            Err(MemoryError::Invalid(format!(
-                "can't link fact {fact} to entity {entity}"
-            )))
-        }
+        link_in(&self.conn, fact, entity)
     }
 
     /// Records `subj pred obj`, stated by `fact`, from `now`. A relation of a fact that has
@@ -886,37 +713,7 @@ impl Store {
         fact: i64,
         now: Timestamp,
     ) -> Result<(), MemoryError> {
-        let pred = predicate(pred)?;
-        let invalid = || {
-            MemoryError::Invalid(format!(
-                "can't relate entities {subj} and {obj} by fact {fact}"
-            ))
-        };
-        if subj == obj {
-            return Err(invalid());
-        }
-        let n = self.conn.execute(
-            "INSERT INTO relations(subj_id, pred, obj_id, valid_from, valid_to, fact_id)
-             SELECT ?1, ?2, ?3, ?4, f.valid_to, f.id FROM facts f
-             WHERE f.id = ?5 AND f.forgotten IS NULL
-                 AND EXISTS (SELECT 1 FROM entities WHERE id = ?1)
-                 AND EXISTS (SELECT 1 FROM entities WHERE id = ?3)
-                 AND NOT EXISTS (SELECT 1 FROM relations
-                     WHERE subj_id = ?1 AND pred = ?2 AND obj_id = ?3 AND fact_id = ?5)",
-            params![subj, pred, obj, now.as_second(), fact],
-        )?;
-        let exists = n == 1
-            || self
-                .conn
-                .query_row(
-                    "SELECT 1 FROM relations
-                     WHERE subj_id = ?1 AND pred = ?2 AND obj_id = ?3 AND fact_id = ?4",
-                    params![subj, pred, obj, fact],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-        if exists { Ok(()) } else { Err(invalid()) }
+        relate_in(&self.conn, subj, pred, obj, fact, now)
     }
 
     /// The connection, for reads by recall.
@@ -928,6 +725,272 @@ impl Store {
     pub(crate) fn conn(&mut self) -> &mut Connection {
         &mut self.conn
     }
+}
+
+/// [`Store::insert_fact`] on `c`, inside the caller's transaction.
+pub(crate) fn insert_fact_in(
+    c: &Connection,
+    f: &NewFact,
+    now: Timestamp,
+) -> Result<i64, MemoryError> {
+    let text = f.text.trim();
+    if text.is_empty() {
+        return Err(MemoryError::Invalid("empty fact".into()));
+    }
+    if text.chars().count() > FACT_MAX {
+        return Err(MemoryError::Invalid(format!(
+            "fact longer than {FACT_MAX} characters"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(MemoryError::Invalid("fact has control characters".into()));
+    }
+    c.execute(
+        "INSERT INTO facts(text, norm, kind, created, valid_from, source_conv)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            text,
+            normalize(text),
+            f.kind,
+            now.as_second(),
+            f.valid_from.unwrap_or(now).as_second(),
+            f.source_conv,
+        ],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// [`Store::same_text`] on `c`, inside the caller's transaction if any.
+pub(crate) fn same_text_in(c: &Connection, text: &str) -> Result<Option<i64>, MemoryError> {
+    Ok(c.query_row(
+        "SELECT id FROM facts WHERE norm = ?1 AND valid_to IS NULL AND forgotten IS NULL
+         ORDER BY id LIMIT 1",
+        [normalize(text)],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+/// [`Store::supersede`] on `c`, inside the caller's transaction.
+pub(crate) fn supersede_in(
+    c: &Connection,
+    old: i64,
+    new: i64,
+    now: Timestamp,
+) -> Result<(), MemoryError> {
+    let valid = |id: i64| -> Result<bool, MemoryError> {
+        Ok(c.query_row(
+            "SELECT 1 FROM facts WHERE id = ?1 AND valid_to IS NULL AND forgotten IS NULL",
+            [id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+    };
+    if old == new || !valid(old)? || !valid(new)? {
+        return Err(MemoryError::Invalid(format!(
+            "can't supersede fact {old} with {new}"
+        )));
+    }
+    c.execute(
+        "UPDATE facts SET valid_to = ?2, superseded_by = ?3 WHERE id = ?1",
+        params![old, now.as_second(), new],
+    )?;
+    c.execute(
+        "UPDATE relations SET valid_to = ?2 WHERE fact_id = ?1 AND valid_to IS NULL",
+        params![old, now.as_second()],
+    )?;
+    Ok(())
+}
+
+/// [`Store::upsert_entity`] on `c`, inside the caller's transaction if any.
+pub(crate) fn upsert_entity_in(
+    c: &Connection,
+    name: &str,
+    kind: EntityKind,
+    aliases: &[String],
+) -> Result<i64, MemoryError> {
+    let name = entity_name(name)?;
+    let mut names = vec![name.clone()];
+    for a in aliases {
+        let a = entity_name(a)?;
+        if !names.iter().any(|n| n.to_lowercase() == a.to_lowercase()) {
+            names.push(a);
+        }
+    }
+    let keys: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    let found = {
+        let mut st = c.prepare("SELECT id, name, kind, aliases FROM entities ORDER BY id")?;
+        let all = st
+            .query_map([], entity_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let by_name = all.iter().find(|e| e.name.to_lowercase() == keys[0]);
+        by_name
+            .or_else(|| {
+                all.iter().find(|e| {
+                    std::iter::once(&e.name)
+                        .chain(&e.aliases)
+                        .any(|n| keys.contains(&n.to_lowercase()))
+                })
+            })
+            .cloned()
+    };
+    let id = if let Some(mut e) = found {
+        let before = e.aliases.len();
+        for n in names {
+            let known = std::iter::once(&e.name)
+                .chain(&e.aliases)
+                .any(|k| k.to_lowercase() == n.to_lowercase());
+            if !known {
+                e.aliases.push(n);
+            }
+        }
+        if e.aliases.len() > ALIASES_MAX {
+            return Err(MemoryError::Invalid(format!(
+                "an entity has at most {ALIASES_MAX} aliases"
+            )));
+        }
+        if e.aliases.len() != before {
+            c.execute(
+                "UPDATE entities SET aliases = ?2 WHERE id = ?1",
+                params![e.id, json_list(&e.aliases)?],
+            )?;
+        }
+        e.id
+    } else {
+        let aliases = &names[1..];
+        if aliases.len() > ALIASES_MAX {
+            return Err(MemoryError::Invalid(format!(
+                "an entity has at most {ALIASES_MAX} aliases"
+            )));
+        }
+        c.execute(
+            "INSERT INTO entities(name, kind, aliases) VALUES (?1, ?2, ?3)",
+            params![names[0], kind, json_list(aliases)?],
+        )?;
+        c.last_insert_rowid()
+    };
+    Ok(id)
+}
+
+/// [`Store::link`] on `c`, inside the caller's transaction if any.
+pub(crate) fn link_in(c: &Connection, fact: i64, entity: i64) -> Result<(), MemoryError> {
+    let n = c.execute(
+        "INSERT OR IGNORE INTO fact_entities(fact_id, entity_id)
+         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM facts WHERE id = ?1 AND forgotten IS NULL)
+             AND EXISTS (SELECT 1 FROM entities WHERE id = ?2)",
+        params![fact, entity],
+    )?;
+    let linked = n == 1
+        || c.query_row(
+            "SELECT 1 FROM fact_entities WHERE fact_id = ?1 AND entity_id = ?2",
+            params![fact, entity],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if linked {
+        Ok(())
+    } else {
+        Err(MemoryError::Invalid(format!(
+            "can't link fact {fact} to entity {entity}"
+        )))
+    }
+}
+
+/// [`Store::relate`] on `c`, inside the caller's transaction if any.
+pub(crate) fn relate_in(
+    c: &Connection,
+    subj: i64,
+    pred: &str,
+    obj: i64,
+    fact: i64,
+    now: Timestamp,
+) -> Result<(), MemoryError> {
+    let pred = predicate(pred)?;
+    let invalid = || {
+        MemoryError::Invalid(format!(
+            "can't relate entities {subj} and {obj} by fact {fact}"
+        ))
+    };
+    if subj == obj {
+        return Err(invalid());
+    }
+    let n = c.execute(
+        "INSERT INTO relations(subj_id, pred, obj_id, valid_from, valid_to, fact_id)
+         SELECT ?1, ?2, ?3, ?4, f.valid_to, f.id FROM facts f
+         WHERE f.id = ?5 AND f.forgotten IS NULL
+             AND EXISTS (SELECT 1 FROM entities WHERE id = ?1)
+             AND EXISTS (SELECT 1 FROM entities WHERE id = ?3)
+             AND NOT EXISTS (SELECT 1 FROM relations
+                 WHERE subj_id = ?1 AND pred = ?2 AND obj_id = ?3 AND fact_id = ?5)",
+        params![subj, pred, obj, now.as_second(), fact],
+    )?;
+    let exists = n == 1
+        || c.query_row(
+            "SELECT 1 FROM relations
+                 WHERE subj_id = ?1 AND pred = ?2 AND obj_id = ?3 AND fact_id = ?4",
+            params![subj, pred, obj, fact],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if exists { Ok(()) } else { Err(invalid()) }
+}
+
+/// [`Store::set_profile`] on `c`, inside the caller's transaction if any.
+pub(crate) fn set_profile_in(
+    c: &Connection,
+    key: &str,
+    value: Option<&str>,
+    now: Timestamp,
+) -> Result<(), MemoryError> {
+    if !PROFILE_KEYS.contains(&key) {
+        return Err(MemoryError::Invalid("unknown profile key".into()));
+    }
+    match value.map(str::trim) {
+        None => {
+            c.execute("DELETE FROM profile WHERE key = ?1", [key])?;
+        }
+        Some("") => return Err(MemoryError::Invalid("blank profile value".into())),
+        Some(v) if v.chars().count() > PROFILE_VALUE_MAX => {
+            return Err(MemoryError::Invalid(format!(
+                "profile value longer than {PROFILE_VALUE_MAX} characters"
+            )));
+        }
+        Some(v) if v.chars().any(char::is_control) => {
+            return Err(MemoryError::Invalid(
+                "profile value has control characters".into(),
+            ));
+        }
+        Some(v) => {
+            c.execute(
+                "INSERT INTO profile(key, value, updated) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                     updated = excluded.updated",
+                params![key, v, now.as_second()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// [`Store::profile`] on `c`, inside the caller's transaction if any.
+pub(crate) fn profile_in(c: &Connection) -> Result<Vec<(String, String)>, MemoryError> {
+    let mut st = c.prepare("SELECT key, value FROM profile")?;
+    let mut rows: Vec<(String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.retain(|(k, _)| PROFILE_KEYS.contains(&k.as_str()));
+    rows.sort_by_key(|(k, _)| PROFILE_KEYS.iter().position(|p| p == k));
+    Ok(rows)
+}
+
+/// [`Store::entities`] on `c`, inside the caller's transaction if any.
+pub(crate) fn entities_in(c: &Connection) -> Result<Vec<Entity>, MemoryError> {
+    let mut st = c.prepare_cached("SELECT id, name, kind, aliases FROM entities ORDER BY id")?;
+    let rows = st.query_map([], entity_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

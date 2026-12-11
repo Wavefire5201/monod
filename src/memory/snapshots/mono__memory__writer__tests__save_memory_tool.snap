@@ -1,0 +1,171 @@
+---
+source: src/memory/writer.rs
+expression: "serde_json::to_string_pretty(&tool).unwrap()"
+---
+{
+  "function": {
+    "description": "Save what is worth remembering from the transcript.",
+    "name": "save_memory",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "entities": {
+          "description": "People, places, orgs, things and apps the facts name.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "aliases": {
+                "description": "Other names for the same one.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "person",
+                  "place",
+                  "org",
+                  "thing",
+                  "app"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "maxItems": 12,
+          "type": "array"
+        },
+        "episode": {
+          "description": "What the conversation was about, at most 2 sentences.",
+          "maxLength": 300,
+          "type": "string"
+        },
+        "facts": {
+          "description": "New or changed facts.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "entities": {
+                "description": "Names from entities that it mentions.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "preference",
+                  "fact",
+                  "event",
+                  "instruction"
+                ],
+                "type": "string"
+              },
+              "supersedes": {
+                "description": "The known_facts id it replaces.",
+                "type": "integer"
+              },
+              "text": {
+                "description": "One atomic third-person statement.",
+                "maxLength": 170,
+                "minLength": 3,
+                "type": "string"
+              },
+              "valid_from": {
+                "description": "YYYY-MM-DD it became true, if said.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "maxItems": 12,
+          "type": "array"
+        },
+        "profile": {
+          "description": "Profile changes.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "enum": [
+                  "location",
+                  "units",
+                  "voice",
+                  "people"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "The new value; leave it out to remove the key.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          "maxItems": 5,
+          "type": "array"
+        },
+        "relations": {
+          "description": "Links between entities, each stated by one fact.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "fact": {
+                "description": "Index in facts of the fact stating it.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "obj": {
+                "description": "An entity name, or \"user\".",
+                "type": "string"
+              },
+              "pred": {
+                "description": "snake_case, like sister_of.",
+                "pattern": "^[a-z][a-z_]{1,29}$",
+                "type": "string"
+              },
+              "subj": {
+                "description": "An entity name, or \"user\".",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subj",
+              "pred",
+              "obj",
+              "fact"
+            ],
+            "type": "object"
+          },
+          "maxItems": 12,
+          "type": "array"
+        }
+      },
+      "required": [
+        "facts",
+        "entities",
+        "relations",
+        "profile",
+        "episode"
+      ],
+      "type": "object"
+    }
+  },
+  "type": "function"
+}

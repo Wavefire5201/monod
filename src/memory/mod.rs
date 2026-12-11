@@ -9,6 +9,7 @@ pub mod schema;
 pub mod secrets;
 pub mod seed;
 pub mod store;
+pub mod writer;
 
 pub use facade::{Memory, MemoryState, RECALL_DEADLINE, Recalled, Remembered};
 pub use store::{
