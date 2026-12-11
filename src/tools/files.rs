@@ -106,6 +106,8 @@ const TEXT_KINDS: [&str; 5] = ["txt", "md", "csv", "json", "log"];
 const TEXT_ONLY: &str = "I can only save text files.";
 /// Refusal for a write onto an existing file without `append`.
 const EXISTS: &str = "That file already exists.";
+/// Refusal for a file with more than one hard link: the other name may be outside the list.
+const LINKED: &str = "That file is linked elsewhere, so I won't touch it.";
 
 /// Limits of one `find` walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +422,9 @@ fn read_text(guard: &FileGuard, path: &Path) -> Result<ToolOutput, ToolError> {
     if !meta.is_file() {
         return Err(refused(NOT_A_FILE));
     }
+    if meta.nlink() > 1 {
+        return Err(refused(LINKED));
+    }
     if meta.len() > READ_MAX {
         return Err(refused(TOO_BIG));
     }
@@ -442,7 +447,11 @@ fn read_text(guard: &FileGuard, path: &Path) -> Result<ToolOutput, ToolError> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let text: String = text.chars().take(READ_CHARS).collect();
+    let mut chars = text.chars();
+    let mut text: String = chars.by_ref().take(READ_CHARS).collect();
+    if chars.next().is_some() {
+        text.push_str("\n(cut)");
+    }
     Ok(ToolOutput::bulk_from(format!("file:{name}"), text))
 }
 
@@ -462,8 +471,12 @@ fn save(guard: &FileGuard, t: &Target, text: &str) -> Result<(), ToolError> {
             .write_root(&canon)
             .ok_or_else(|| refused(NOT_WRITABLE))?;
         let f = open_beneath(root, &canon, OFlags::WRONLY | OFlags::APPEND, Mode::empty())?;
-        if !f.metadata().map_err(failed)?.is_file() {
+        let meta = f.metadata().map_err(failed)?;
+        if !meta.is_file() {
             return Err(refused(NOT_A_FILE));
+        }
+        if meta.nlink() > 1 {
+            return Err(refused(LINKED));
         }
         f
     } else {
@@ -607,6 +620,9 @@ fn target(
         }
         if !is_file(&canon) {
             return Err(refused(NOT_A_FILE));
+        }
+        if fs::symlink_metadata(&canon).is_ok_and(|m| m.nlink() > 1) {
+            return Err(refused(LINKED));
         }
         text_kind(&canon)?;
         return Ok(canon);
@@ -1117,7 +1133,12 @@ mod tests {
         assert_eq!(o.text, text);
         put(&r.docs.join("long.txt"), &"é".repeat(13_000));
         let o = r.read(&r.docs.join("long.txt")).await.unwrap();
+        assert_eq!(o.text.chars().count(), 12_000 + "\n(cut)".len());
+        assert!(o.text.starts_with("éé") && o.text.ends_with("é\n(cut)"));
+        put(&r.docs.join("exact.txt"), &"é".repeat(12_000));
+        let o = r.read(&r.docs.join("exact.txt")).await.unwrap();
         assert_eq!(o.text.chars().count(), 12_000);
+        assert!(!o.text.contains("(cut)"));
         put(&r.docs.join("empty.txt"), "");
         let o = r.read(&r.docs.join("empty.txt")).await.unwrap();
         assert_eq!(o.text, "The file is empty.");
@@ -1134,6 +1155,24 @@ mod tests {
         assert_eq!(r.read(&r.out.join("secret.txt")).await, refused(OUTSIDE));
         put(&r.docs.join(".hidden.txt"), "h");
         assert_eq!(r.read(&r.docs.join(".hidden.txt")).await, refused(HIDDEN));
+    }
+
+    #[tokio::test]
+    async fn hard_links_are_refused() {
+        let r = rig();
+        put(&r.out.join("secret.txt"), "s");
+        fs::hard_link(r.out.join("secret.txt"), r.docs.join("linked.txt")).unwrap();
+        assert_eq!(r.read(&r.docs.join("linked.txt")).await, refused(LINKED));
+        put(&r.w.join("log.txt"), "one\n");
+        fs::hard_link(r.out.join("secret.txt"), r.w.join("linked.txt")).unwrap();
+        assert_eq!(r.append("linked.txt", "x").await, refused(LINKED));
+        // A link swapped in after the question is refused too.
+        let args = json!({"action": "write", "path": "log.txt", "text": "x", "append": true});
+        let prepared = r.tool.prepare(args, &r.ctx).await.unwrap();
+        fs::remove_file(r.w.join("log.txt")).unwrap();
+        fs::hard_link(r.out.join("secret.txt"), r.w.join("log.txt")).unwrap();
+        assert_eq!(r.tool.call(prepared, &r.ctx).await, refused(LINKED));
+        assert_eq!(fs::read_to_string(r.out.join("secret.txt")).unwrap(), "s");
     }
 
     #[tokio::test]
