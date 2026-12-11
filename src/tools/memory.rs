@@ -235,10 +235,16 @@ impl MemoryTool {
         Self { memory }
     }
 
-    async fn remember(&self, a: &Args) -> Result<ToolOutput, ToolError> {
+    async fn remember(&self, a: &Args, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
         let text = fact_text(a)?;
         let kind = a.kind.map_or(FactKind::Fact, FactKind::from);
-        match self.memory.remember(text, kind).await.map_err(mem_err)? {
+        let conv = ctx.conv.clone();
+        match self
+            .memory
+            .remember_in(text, kind, conv)
+            .await
+            .map_err(mem_err)?
+        {
             Remembered::Added(_) => Ok(spoken("I'll remember that.")),
             Remembered::Known(_) => Ok(spoken("I already knew that.")),
             Remembered::Secret => Err(ToolError::Refused(SECRET.into())),
@@ -399,7 +405,7 @@ impl Tool for MemoryTool {
         Box::pin(async move {
             let (a, resolved) = parse(&args)?;
             match a.action {
-                Action::Remember => self.remember(&a).await,
+                Action::Remember => self.remember(&a, ctx).await,
                 Action::Recall => self.recall(&a, ctx).await,
                 Action::Forget => self.forget(resolved).await,
             }

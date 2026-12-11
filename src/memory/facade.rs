@@ -413,6 +413,20 @@ impl Memory {
     /// Memory is disabled, the text is empty, too long or has control characters, or SQLite
     /// fails.
     pub async fn remember(&self, text: &str, kind: FactKind) -> Result<Remembered, MemoryError> {
+        self.remember_in(text, kind, None).await
+    }
+
+    /// [`Memory::remember`] from conversation `conv`, kept as the fact's `source_conv` so a
+    /// forget also blanks that conversation's episode.
+    ///
+    /// # Errors
+    /// As [`Memory::remember`].
+    pub async fn remember_in(
+        &self,
+        text: &str,
+        kind: FactKind,
+        conv: Option<String>,
+    ) -> Result<Remembered, MemoryError> {
         let inner = self.inner()?;
         if looks_secret(text) {
             tracing::info!("memory: refused a secret-looking fact");
@@ -428,7 +442,7 @@ impl Memory {
                 text: owned,
                 kind,
                 valid_from: None,
-                source_conv: None,
+                source_conv: conv,
             };
             let id = store.insert_fact(&fact, Timestamp::now())?;
             Ok((Remembered::Added(id), Some(store.count_valid()?)))

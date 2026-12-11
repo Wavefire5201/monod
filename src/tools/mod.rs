@@ -299,6 +299,7 @@ fn system_resolve(host: &str) -> ResolveFuture {
 }
 
 /// Everything a tool call may touch.
+#[derive(Clone)]
 pub struct ToolCtx {
     /// Command runner.
     pub run: Rc<dyn CommandRunner>,
@@ -316,6 +317,8 @@ pub struct ToolCtx {
     pub clock: Rc<dyn Fn() -> jiff::Zoned>,
     /// Hyprland socket; [`Hypr::none`] unless the daemon sets it (ruling #22).
     pub hypr: Rc<Hypr>,
+    /// The conversation of an act or confirm-tier call; `None` elsewhere.
+    pub conv: Option<String>,
 }
 
 impl ToolCtx {
@@ -337,6 +340,7 @@ impl ToolCtx {
             net: NetPolicy::default(),
             clock: Rc::new(jiff::Zoned::now),
             hypr: Rc::new(Hypr::none()),
+            conv: None,
         })
     }
 

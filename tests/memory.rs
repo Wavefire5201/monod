@@ -623,6 +623,42 @@ async fn yields_never_become_attempts() {
     assert!(j.has_payload && !j.dead, "{j:?}");
 }
 
+/// Final review: `memory.remember` keeps its conversation, so forgetting the fact blanks
+/// that conversation's episode, not another's.
+#[tokio::test]
+async fn forgetting_a_remembered_fact_blanks_its_episode() {
+    const REX: &str = "The user's cat is Rex.";
+    let remember = json!({"action": "remember", "text": REX}).to_string();
+    // The remember's template ends the turn; then the writer.
+    let fake = Fake::start_seq(vec![Script::tool("memory", &remember), save_memory()]).await;
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "remember that my cat is Rex").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    assert!(
+        until(Duration::from_secs(3), || episodes(&d).len() == 1).await,
+        "{:?}",
+        jobs(&d)
+    );
+    let rex = reader(&d)
+        .list(false)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.text == REX)
+        .unwrap();
+    assert_eq!(rex.source_conv.as_deref(), Some("c1"));
+    let mut s = Store::open(&d.state_dir().join("memory.db")).unwrap();
+    s.forget(&[rex.id], jiff::Timestamp::now()).unwrap();
+    let c = rusqlite::Connection::open(d.state_dir().join("memory.db")).unwrap();
+    let summary: Option<String> = c
+        .query_row("SELECT summary FROM episodes WHERE conv = 'c1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(summary, None);
+}
+
 #[tokio::test]
 async fn bad_output_counts_attempt() {
     let fake = Fake::start_seq(vec![

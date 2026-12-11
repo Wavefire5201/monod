@@ -1007,11 +1007,15 @@ impl Run<'_> {
         let ctx = self.ctx.clone();
         let guard = Inflight::enter(&ctx.inflight);
         let name = name.to_owned();
+        let tool_ctx = ToolCtx {
+            conv: Some(self.conv.to_owned()),
+            ..ctx.tool_ctx.clone()
+        };
         let t0 = Instant::now();
         let task = tokio::task::spawn_local(async move {
             let _guard = guard;
             match ctx.tools.get(&name) {
-                Some(t) => t.call(args, &ctx.tool_ctx).await,
+                Some(t) => t.call(args, &tool_ctx).await,
                 None => Err(ToolError::Unavailable(name)),
             }
         });
