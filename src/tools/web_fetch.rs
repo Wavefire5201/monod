@@ -63,7 +63,7 @@ async fn read(ctx: &ToolCtx, url: &str) -> Result<ToolOutput, ToolError> {
             body.truncate(MAX_HTML);
             // Off the single-threaded runtime (ruling #38): the DOM peaks near twenty times
             // the body. A dropped turn detaches the task, which still ends within the parse
-            // budget and frees the DOM then.
+            // budget plus one chunk and frees the DOM then.
             tokio::task::spawn_blocking(move || html_text::extract(&String::from_utf8_lossy(&body)))
                 .await
                 .map_err(|e| ToolError::Failed(format!("parsing: {e}")))?

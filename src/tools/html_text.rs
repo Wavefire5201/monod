@@ -43,11 +43,13 @@ const INLINE: [&str; 18] = [
 ];
 /// Longest title kept, in characters.
 const TITLE_MAX: usize = 200;
-/// Parse time after which the rest of the page is skipped. Deeply nested `div`s make the
-/// parser quadratic (20,000 deep takes 2.4 s in release); a real 2 MiB page takes ~65 ms.
+/// Parse time after which the rest of the page is skipped; a parse runs for at most the
+/// budget plus one chunk. Deep nesting makes the parser quadratic (20,000 nested `div`s take
+/// 2.4 s in release, and a stray `</p>` scans the whole stack); a real 2 MiB page takes ~65 ms.
 pub const PARSE_BUDGET: Duration = Duration::from_secs(1);
-/// Bytes fed to the parser between budget checks.
-const CHUNK: usize = 8 << 10;
+/// Bytes fed to the parser between budget checks. Small, because one chunk's work grows with
+/// the nesting depth so far.
+const CHUNK: usize = 512;
 
 /// Extracts `html`'s title and readable text within [`PARSE_BUDGET`]. The text root is the
 /// first `article`, else the first `main`, else `body`; only text inside block elements counts,
@@ -57,7 +59,8 @@ pub fn extract(html: &str) -> PageText {
     extract_within(html, PARSE_BUDGET)
 }
 
-/// [`extract`] with its own parse budget; what was parsed when it ran out is read.
+/// [`extract`] with its own parse budget (plus one chunk); what was parsed when it ran out is
+/// read.
 #[must_use]
 pub fn extract_within(html: &str, budget: Duration) -> PageText {
     let doc = parse(html, budget);
@@ -86,7 +89,7 @@ pub fn extract_within(html: &str, budget: Duration) -> PageText {
     PageText { title, text }
 }
 
-/// Parses `html` chunk by chunk, stopping early once `budget` has passed.
+/// Parses `html` chunk by chunk, stopping at the first chunk boundary after `budget`.
 fn parse(html: &str, budget: Duration) -> Html {
     let t0 = Instant::now();
     let mut parser = parse_document(
@@ -300,6 +303,24 @@ mod tests {
         eprintln!("100k nested divs: {took:?}");
         assert!(took < Duration::from_secs(5), "{took:?}");
         assert_eq!(p.text, "shallow");
+    }
+
+    #[test]
+    fn end_tag_flood_stops_near_the_budget() {
+        // `<b>` nests cheaply, but each stray `</p>` then scans the whole stack: work per byte
+        // grows with depth, so one big chunk could run far past the budget.
+        let html = format!(
+            "<body><p>first</p>{}{}</body>",
+            "<b>".repeat(20_000),
+            "</p>".repeat(200_000)
+        );
+        let budget = Duration::from_millis(150);
+        let t0 = Instant::now();
+        let p = extract_within(&html, budget);
+        let took = t0.elapsed();
+        eprintln!("</p> flood: {took:?} (budget {budget:?})");
+        assert!(took < budget + Duration::from_millis(250), "{took:?}");
+        assert!(p.text.starts_with("first"), "{:?}", p.text);
     }
 
     #[test]
