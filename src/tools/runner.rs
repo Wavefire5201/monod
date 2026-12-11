@@ -181,20 +181,24 @@ impl FakeRunner {
         self
     }
 
-    /// Replies to `program` calls whose argv contains `needle`; also makes it exist.
+    /// Replies to `program` calls whose argv contains `needle`; also makes it exist. Scripting
+    /// the same `program` and `needle` again replaces the reply.
     pub fn script_when(&self, program: &str, needle: &str, out: CmdOutput) -> &Self {
-        self.when
-            .borrow_mut()
-            .push((program.into(), needle.into(), out));
+        let mut when = self.when.borrow_mut();
+        when.retain(|(p, n, _)| !(p == program && n == needle));
+        when.push((program.into(), needle.into(), out));
+        drop(when);
         self
     }
 
     /// Replies to `program` calls whose argv contains `needle` with `outs` in order, the last
-    /// one repeating; also makes it exist.
+    /// one repeating; also makes it exist. Scripting the same `program` and `needle` again
+    /// replaces the sequence.
     pub fn script_seq(&self, program: &str, needle: &str, outs: Vec<CmdOutput>) -> &Self {
-        self.seq
-            .borrow_mut()
-            .push((program.into(), needle.into(), outs.into()));
+        let mut seq = self.seq.borrow_mut();
+        seq.retain(|(p, n, _)| !(p == program && n == needle));
+        seq.push((program.into(), needle.into(), outs.into()));
+        drop(seq);
         self
     }
 
@@ -369,9 +373,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.stdout, "Volume: 0.30\n");
+        // Scripting the same needle again replaces the reply.
+        f.script_when(
+            "wpctl",
+            "get-volume",
+            CmdOutput {
+                stdout: "Volume: 0.50\n".into(),
+                ..CmdOutput::default()
+            },
+        );
+        let again = f
+            .run(&argv(&["wpctl", "get-volume"]), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(again.stdout, "Volume: 0.50\n");
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
-            "[\"echo\",\"hi\"]\n[\"wpctl\",\"get-volume\"]\n"
+            "[\"echo\",\"hi\"]\n[\"wpctl\",\"get-volume\"]\n[\"wpctl\",\"get-volume\"]\n"
         );
     }
 
