@@ -536,17 +536,28 @@ pub fn parse_reply(tool_args: Option<&str>, text: &str) -> Result<WriterOutput, 
     if let Some(args) = tool_args.filter(|a| !a.trim().is_empty()) {
         // serde would also take a struct as an array of its fields.
         return match serde_json::from_str(args).map_err(|e| parse_error(&e))? {
-            v @ Value::Object(_) => serde_json::from_value(v).map_err(|e| parse_error(&e)),
+            v @ Value::Object(_) => from_object(v),
             _ => Err(WriterError::Parse("the arguments aren't an object".into())),
         };
     }
     for (i, _) in text.match_indices('{') {
         let mut values = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
         if let Some(Ok(v @ Value::Object(_))) = values.next() {
-            return serde_json::from_value(v).map_err(|e| parse_error(&e));
+            return from_object(v);
         }
     }
     Err(WriterError::Parse("no JSON object".into()))
+}
+
+/// [`WriterOutput`] from an object. A fact without `kind` is a `fact`: CPA's model sometimes
+/// drops it although the schema requires it.
+fn from_object(mut v: Value) -> Result<WriterOutput, WriterError> {
+    if let Some(facts) = v.get_mut("facts").and_then(Value::as_array_mut) {
+        for f in facts.iter_mut().filter_map(Value::as_object_mut) {
+            f.entry("kind").or_insert_with(|| json!("fact"));
+        }
+    }
+    serde_json::from_value(v).map_err(|e| parse_error(&e))
 }
 
 /// serde's messages can quote the model's text, so only the kind and position are kept.
@@ -2079,6 +2090,19 @@ mod tests {
         // A brace that isn't JSON is skipped.
         let text2 = format!("Note {{this}}: {args}");
         assert_eq!(parse_reply(None, &text2).unwrap(), good());
+    }
+
+    #[test]
+    fn a_fact_without_kind_is_a_fact() {
+        // CPA's model sometimes drops the required `kind` (Task 14 live run).
+        let mut v = serde_json::to_value(good()).unwrap();
+        v["facts"][0].as_object_mut().unwrap().remove("kind");
+        let args = v.to_string();
+        for (tool, text) in [(Some(args.as_str()), ""), (None, args.as_str())] {
+            let out = parse_reply(tool, text).unwrap();
+            assert_eq!(out.facts[0].kind, FactKind::Fact);
+            assert_eq!(out.facts[0].text, good().facts[0].text);
+        }
     }
 
     #[test]
