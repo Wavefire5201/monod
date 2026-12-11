@@ -227,7 +227,13 @@ impl Store {
         ] {
             private_existing(&p)?;
         }
-        let mut conn = Connection::open(path)?;
+        // No SQLITE_OPEN_URI: the path is always a plain file name.
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         configure(&conn)?;
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
