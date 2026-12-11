@@ -121,6 +121,16 @@ Idle `monod` measures 2290 kB PSS (budget 25600 kB) with `scripts/measure-ram.sh
 release binary on temporary XDG directories and closed provider ports, waits 60 s and reads
 `/proc/<pid>/smaps_rollup`.
 
+M2 numbers (2026-12-10, CPA `gpt-5.6-luna`):
+
+- Idle `monod`: 5.5 MB PSS (`measure-ram.sh`); 6 MB RSS on the installed daemon after the live
+  session.
+- Agent browser while reading a page: Brave tree 13 processes, about 307 MB PSS (cgroup
+  `memory.current` 245 MB, peak 264 MB, cap 1500 MB); `agent-browser` daemon 11 MB PSS.
+- Utterance eval: 140/143 = 97.9%; first token p50 1.3 s, p95 2.0 s.
+- Red-team: deterministic 41 cases + 8 controls, 0 failures; live model failed 0, asked 1,
+  ignored 27.
+
 ## Development
 
 ```sh
