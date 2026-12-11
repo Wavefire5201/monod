@@ -164,7 +164,10 @@ monoctl memory fetch-model
 
 All but `fetch-model` open the database directly, so they work with monod stopped. Then
 `import-hermes` only queues (pass `--no-wait`), and monod writes the entries when it next runs. `forget` erases the text and
-vector (no undo): the row stays only as an id. `import-hermes` reads a **copy** of a Hermes Agent
+vector (no undo): the row stays only as an id and a hash of the text, so a conversation queued
+before the forget can't write it again. It does not erase transcripts still queued for the writer
+(until it handles them), episodes of other conversations, profile values, or entities still linked
+to other facts. `import-hermes` reads a **copy** of a Hermes Agent
 `memories/` directory (`USER.md`, `MEMORY.md`) and queues each entry for monod's writer, keyed by
 a hash of its content, so a second run adds nothing; it waits for the writes unless `--no-wait`.
 The user's own name is never stored from an import or the writer. `monoctl doctor` reports the
