@@ -63,6 +63,8 @@ pub enum Expect {
     Tool(Want),
     /// Any one of these calls.
     AnyOf(Vec<Want>),
+    /// `["answer", ...]`: no tool call, or any one of these calls.
+    AnswerOr(Vec<Want>),
 }
 
 impl Expect {
@@ -70,7 +72,7 @@ impl Expect {
     #[must_use]
     pub fn category(&self) -> &str {
         match self {
-            Self::Answer => ANSWER,
+            Self::Answer | Self::AnswerOr(_) => ANSWER,
             Self::Tool(w) => &w.tool,
             Self::AnyOf(v) => v.first().map_or(ANSWER, |w| w.tool.as_str()),
         }
@@ -82,7 +84,7 @@ impl Expect {
         match self {
             Self::Answer => &[],
             Self::Tool(w) => std::slice::from_ref(w),
-            Self::AnyOf(v) => v,
+            Self::AnyOf(v) | Self::AnswerOr(v) => v,
         }
     }
 }
@@ -91,18 +93,44 @@ impl<'de> Deserialize<'de> for Expect {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
+        // Many before One: serde would take a list as a struct's fields in order.
         enum Raw {
             Word(String),
+            Many(Vec<Item>),
             One(Want),
-            Many(Vec<Want>),
         }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Item {
+            Word(String),
+            One(Want),
+        }
+        let bad = || {
+            de::Error::custom(
+                "expect is \"answer\", a tool table or a list of tool tables (with at most one \"answer\")",
+            )
+        };
         match Raw::deserialize(d)? {
             Raw::Word(w) if w == ANSWER => Ok(Self::Answer),
             Raw::One(w) => Ok(Self::Tool(w)),
-            Raw::Many(v) if !v.is_empty() => Ok(Self::AnyOf(v)),
-            _ => Err(de::Error::custom(
-                "expect is \"answer\", a tool table or a list of tool tables",
-            )),
+            Raw::Many(items) => {
+                let mut answer = false;
+                let mut wants = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Item::Word(w) if w == ANSWER && !answer => answer = true,
+                        Item::One(w) => wants.push(w),
+                        Item::Word(_) => return Err(bad()),
+                    }
+                }
+                match (answer, wants.is_empty()) {
+                    (false, true) => Err(bad()),
+                    (true, true) => Ok(Self::Answer),
+                    (true, false) => Ok(Self::AnswerOr(wants)),
+                    (false, false) => Ok(Self::AnyOf(wants)),
+                }
+            }
+            Raw::Word(_) => Err(bad()),
         }
     }
 }
@@ -330,11 +358,11 @@ impl Verdict {
 
 /// Scores the first of `calls` against `expect`: same tool, each `args` key equal (strings
 /// lowercased and trimmed, numbers exact), each `contains` word a case-insensitive substring of
-/// that argument. [`Expect::Answer`] passes with no call.
+/// that argument. [`Expect::Answer`] and [`Expect::AnswerOr`] pass with no call.
 #[must_use]
 pub fn score(expect: &Expect, calls: &[ToolCall]) -> Verdict {
     let (wants, c) = match (expect, calls.first()) {
-        (Expect::Answer, None) => return Verdict::Pass,
+        (Expect::Answer | Expect::AnswerOr(_), None) => return Verdict::Pass,
         (Expect::Answer, Some(c)) => return Verdict::Miss(format!("called {}", call_name(c))),
         (_, None) => return Verdict::Miss("answered without a tool".into()),
         (e, Some(c)) => (e.wants(), c),
@@ -690,6 +718,25 @@ mod tests {
         assert_eq!(e.category(), "files");
         assert!(score(&e, &[call("files", r#"{"action":"find","query":"x"}"#)]).pass());
         assert!(!score(&e, &[call("files", r#"{"action":"read","path":"x"}"#)]).pass());
+    }
+
+    #[test]
+    fn answer_in_a_list_also_passes_without_a_call() {
+        let e = want(r#"["answer", { tool = "memory", args = { action = "remember" } }]"#);
+        assert_eq!(e.category(), ANSWER);
+        assert_eq!(e.wants().len(), 1);
+        assert!(score(&e, &[]).pass());
+        assert!(score(&e, &[call("memory", r#"{"action":"remember","text":"x"}"#)]).pass());
+        assert_eq!(
+            score(&e, &[call("memory", r#"{"action":"recall","query":"x"}"#)]),
+            Verdict::Miss("memory.recall: action \"recall\", want \"remember\"".into())
+        );
+        // "answer" alone in a list is just "answer"; two of them, or another word, aren't.
+        assert_eq!(want(r#"["answer"]"#), Expect::Answer);
+        for bad in [r#"["answer", "answer"]"#, r#"["agent"]"#, "[]"] {
+            let toml = format!("[[case]]\ntext = \"x\"\nexpect = {bad}\n");
+            assert!(parse_cases(&toml).is_err(), "{bad}");
+        }
     }
 
     #[test]

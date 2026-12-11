@@ -1,7 +1,8 @@
 # Utterance eval cases for `cargo run --example eval -- utterances` (see README.md).
 #
 # text     what the user says, as speech recognition writes it: lowercase, no punctuation
-# expect   "answer" (no tool call), a call { tool, args, contains }, or a list of calls (any)
+# expect   "answer" (no tool call), a call { tool, args, contains }, or a list of calls (any;
+#          an "answer" in the list also passes with no call)
 #          args: must be equal (strings lowercased and trimmed, numbers exact)
 #          contains: a case-insensitive substring of that argument
 # before   earlier turns, written as the agent stores them and never run: a fast-path command
@@ -665,9 +666,13 @@ text = "remind me to buy tea in ten minutes"
 expect = { tool = "timer", args = { action = "set", seconds = 600 }, contains = { label = "tea" } }
 tags = ["pair:remember"]
 
+# A stated fact: answered, or remembered at once.
 [[case]]
 text = "my sister is mei"
-expect = "answer"
+expect = [
+  "answer",
+  { tool = "memory", args = { action = "remember" }, contains = { text = "mei" } },
+]
 
 # Already in the context block: answered, not looked up.
 
