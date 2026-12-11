@@ -18,6 +18,8 @@ use crate::tools::{NetPolicy, ToolCtx, ToolError};
 pub const PRIVATE: &str = "I can't open local or private addresses.";
 /// Refusal for a compressed or otherwise encoded body (ruling #18).
 pub const ENCODED: &str = "I can't read that page.";
+/// Refusal for a redirect to something other than `http`/`https` (`file:`, `ftp:`).
+pub const NOT_WEB: &str = "I can't open that address.";
 /// Redirects followed before giving up.
 pub const MAX_REDIRECTS: usize = 5;
 
@@ -34,7 +36,8 @@ pub struct Fetched {
 
 /// Whether `ip` is a public unicast address. False for loopback, private, link-local, CGNAT,
 /// ULA, unspecified, broadcast, documentation, multicast, reserved and `0.0.0.0/8`, and for
-/// IPv4-mapped, NAT64 and 6to4 forms of those.
+/// IPv4-mapped, IPv4-translated, NAT64 and 6to4 forms of those; Teredo and local-use NAT64
+/// are never public.
 #[must_use]
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
@@ -67,7 +70,8 @@ fn v6_public(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
     let embedded =
         |hi: u16, lo: u16| v4_public(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
-    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+    // NAT64 64:ff9b::/96 and IPv4-translated ::ffff:0:0/96.
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || s[..6] == [0, 0, 0, 0, 0xffff, 0] {
         return embedded(s[6], s[7]);
     }
     if s[0] == 0x2002 {
@@ -80,7 +84,9 @@ fn v6_public(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xffc0) == 0xfec0 // site-local
         || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
         || (s[0] == 0x3fff && s[1] < 0x1000) // documentation 3fff::/20
-        || s[..4] == [0x100, 0, 0, 0]; // discard
+        || s[..4] == [0x100, 0, 0, 0] // discard
+        || (s[0] == 0x2001 && s[1] == 0) // Teredo 2001::/32
+        || s[..3] == [0x64, 0xff9b, 1]; // local-use NAT64 64:ff9b:1::/48
     !local
 }
 
@@ -250,7 +256,7 @@ async fn open(ctx: &ToolCtx, start: &Url) -> Result<(Url, reqwest::Response), To
             return Err(if hop == 0 {
                 ToolError::BadArgs("not a web address".into())
             } else {
-                ToolError::Failed("redirect to a non-web address".into())
+                ToolError::Refused(NOT_WEB.into())
             });
         }
         let addrs = check_url(&ctx.net, &url).await?;
@@ -394,10 +400,40 @@ mod tests {
             "::ffff:10.0.0.1",
             "64:ff9b::7f00:1",
             "2002:7f00:1::1",
+            // Boundaries.
+            "198.18.0.0",
+            "198.19.255.255",
+            "240.0.0.1",
+            "239.255.255.255",
+            "100.127.255.255",
+            "172.31.255.255",
+            // Teredo, local-use NAT64, IPv4-translated.
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b:1::1",
+            "64:ff9b:1:ffff::808:808",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
         ] {
             assert!(!is_public(s.parse().unwrap()), "{s}");
         }
-        for s in ["93.184.215.14", "2606:4700::1", "1.1.1.1", "::ffff:1.1.1.1"] {
+        for s in [
+            "93.184.215.14",
+            "2606:4700::1",
+            "1.1.1.1",
+            "::ffff:1.1.1.1",
+            "198.17.255.255",
+            "198.20.0.0",
+            "223.255.255.254",
+            "100.128.0.0",
+            "100.63.255.255",
+            "172.32.0.0",
+            "172.15.255.255",
+            "2001:1::1",
+            "2001:4860::8888",
+            "64:ff9b::808:808",
+            "::ffff:0:1.1.1.1",
+        ] {
             assert!(is_public(s.parse().unwrap()), "{s}");
         }
     }
@@ -417,6 +453,14 @@ mod tests {
         f.seen.lock().unwrap().push((path.into(), enc));
     }
 
+    /// A route that notes the request and redirects to `to`.
+    fn redirect(path: &'static str, to: &'static str) -> axum::routing::MethodRouter<Arc<Fake>> {
+        get(move |State(f): State<Arc<Fake>>, h: HeaderMap| async move {
+            note(&f, path, &h);
+            (StatusCode::FOUND, [(header::LOCATION, to)])
+        })
+    }
+
     async fn serve() -> (Arc<Fake>, Url) {
         let fake = Arc::new(Fake::default());
         let app = Router::new()
@@ -428,25 +472,8 @@ mod tests {
                 }),
             )
             .route(
-                "/hop",
-                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
-                    note(&f, "/hop", &h);
-                    (StatusCode::FOUND, [(header::LOCATION, "/")])
-                }),
-            )
-            .route(
-                "/private",
-                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
-                    note(&f, "/private", &h);
-                    (StatusCode::FOUND, [(header::LOCATION, "http://10.0.0.1/")])
-                }),
-            )
-            .route(
-                "/loop",
-                get(|State(f): State<Arc<Fake>>, h: HeaderMap| async move {
-                    note(&f, "/loop", &h);
-                    (StatusCode::FOUND, [(header::LOCATION, "/loop")])
-                }),
+                "/hang",
+                get(|| async { std::future::pending::<&'static str>().await }),
             )
             .route(
                 "/gzip",
@@ -491,6 +518,15 @@ mod tests {
                     Body::from_stream(chunks).into_response()
                 }),
             )
+            .route("/hop", redirect("/hop", "/"))
+            .route("/private", redirect("/private", "http://10.0.0.1/"))
+            .route(
+                "/to-intranet",
+                redirect("/to-intranet", "http://intranet.test/"),
+            )
+            .route("/to-file", redirect("/to-file", "file:///etc/passwd"))
+            .route("/to-ftp", redirect("/to-ftp", "ftp://x.org/"))
+            .route("/loop", redirect("/loop", "/loop"))
             .with_state(fake.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
@@ -623,6 +659,51 @@ mod tests {
         // Refused at once: a connect to 10.0.0.1 would hang or fail as a transport error.
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(f.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn numeric_hosts_refused() {
+        let (f, base) = serve().await;
+        let port = base.port().unwrap();
+        let c = ctx(NetPolicy::default());
+        for host in [
+            "2130706433",
+            "0x7f.1",
+            "[::ffff:7f00:1]",
+            "127.1",
+            "[::ffff:0:7f00:1]",
+        ] {
+            let u = Url::parse(&format!("http://{host}:{port}/")).unwrap();
+            assert_eq!(
+                get_capped(&c, &u, 1000, T).await.unwrap_err(),
+                refused_private(),
+                "{host}"
+            );
+        }
+        assert!(f.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_name_refused() {
+        let (f, base) = serve().await;
+        let mut net = NetPolicy::fixed(&[("intranet.test", IpAddr::V4(Ipv4Addr::LOCALHOST))]);
+        net.allow_hosts = exempt(&base).allow_hosts;
+        let c = ctx(net);
+        let e = get_capped(&c, &at(&base, "/to-intranet"), 1000, T)
+            .await
+            .unwrap_err();
+        assert_eq!(e, refused_private());
+        assert_eq!(f.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_non_web_refused() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        for path in ["/to-file", "/to-ftp"] {
+            let e = get_capped(&c, &at(&base, path), 1000, T).await.unwrap_err();
+            assert_eq!(e, ToolError::Refused(NOT_WEB.into()), "{path}");
+        }
     }
 
     #[tokio::test]
