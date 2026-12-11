@@ -3,12 +3,15 @@
 //! and monoctl.
 
 pub mod embed;
+pub mod recall;
 pub mod schema;
 pub mod secrets;
+pub mod seed;
 pub mod store;
 
 pub use store::{
-    FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, PROFILE_VALUE_MAX, Store, normalize,
+    Entity, EntityKind, FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, PROFILE_VALUE_MAX, Store,
+    normalize,
 };
 
 /// A memory failure. `Display` is short and never contains fact text.

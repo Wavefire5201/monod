@@ -39,6 +39,44 @@ pub enum FactKind {
     Instruction,
 }
 
+/// What sort of thing an entity is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EntityKind {
+    /// Someone ("Mei").
+    Person,
+    /// Somewhere ("Lisbon").
+    Place,
+    /// A company, school or group.
+    Org,
+    /// Anything else with a name.
+    Thing,
+    /// A program on the desktop.
+    App,
+}
+
+/// A named entity that facts mention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entity {
+    /// Row id.
+    pub id: i64,
+    /// The canonical name.
+    pub name: String,
+    /// What sort of thing it is.
+    pub kind: EntityKind,
+    /// Other names it goes by.
+    pub aliases: Vec<String>,
+}
+
+/// Longest entity name or alias, in characters.
+pub const ENTITY_NAME_MAX: usize = 80;
+
+/// Most aliases one entity keeps.
+pub const ALIASES_MAX: usize = 32;
+
+/// Longest relation predicate, in characters.
+pub const PRED_MAX: usize = 40;
+
 /// A stored fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
@@ -121,6 +159,87 @@ impl FromSql for FactKind {
     }
 }
 
+impl EntityKind {
+    /// The stored and serialized name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Place => "place",
+            Self::Org => "org",
+            Self::Thing => "thing",
+            Self::App => "app",
+        }
+    }
+}
+
+impl ToSql for EntityKind {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        self.as_str().to_sql(a)
+    }
+}
+
+impl FromSql for EntityKind {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "person" => Ok(Self::Person),
+            "place" => Ok(Self::Place),
+            "org" => Ok(Self::Org),
+            "thing" => Ok(Self::Thing),
+            "app" => Ok(Self::App),
+            _ => Err(FromSqlError::InvalidType),
+        }
+    }
+}
+
+/// A trimmed entity name or alias with single spaces, or an error.
+fn entity_name(raw: &str) -> Result<String, MemoryError> {
+    if raw.chars().any(char::is_control) {
+        return Err(MemoryError::Invalid(
+            "entity name has control characters".into(),
+        ));
+    }
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err(MemoryError::Invalid("empty entity name".into()));
+    }
+    if name.chars().count() > ENTITY_NAME_MAX {
+        return Err(MemoryError::Invalid(format!(
+            "entity name longer than {ENTITY_NAME_MAX} characters"
+        )));
+    }
+    Ok(name)
+}
+
+/// A lowercase `snake_case` predicate, or an error.
+fn predicate(raw: &str) -> Result<String, MemoryError> {
+    let pred = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_lowercase();
+    if pred.is_empty()
+        || pred.chars().count() > PRED_MAX
+        || !pred.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
+        return Err(MemoryError::Invalid(format!(
+            "a predicate is 1 to {PRED_MAX} letters, digits or underscores"
+        )));
+    }
+    Ok(pred)
+}
+
+fn entity_row(r: &Row<'_>) -> rusqlite::Result<Entity> {
+    let aliases: String = r.get(3)?;
+    Ok(Entity {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        aliases: serde_json::from_str(&aliases)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(e)))?,
+    })
+}
+
 /// Columns read by [`fact_row`].
 const FACT_COLS: &str =
     "id, text, kind, created, valid_from, valid_to, superseded_by, forgotten, source_conv";
@@ -149,6 +268,10 @@ fn fact_row(r: &Row<'_>) -> rusqlite::Result<Fact> {
         forgotten: ts_opt(r, 7)?,
         source_conv: r.get(8)?,
     })
+}
+
+fn json_list(items: &[String]) -> Result<String, MemoryError> {
+    serde_json::to_string(items).map_err(|e| MemoryError::Invalid(e.to_string()))
 }
 
 fn io(what: &str, path: &Path, e: &std::io::Error) -> MemoryError {
@@ -609,8 +732,182 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every entity, by id.
+    ///
+    /// # Errors
+    /// SQLite fails, or an alias list isn't a JSON array of strings.
+    pub fn entities(&self) -> Result<Vec<Entity>, MemoryError> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT id, name, kind, aliases FROM entities ORDER BY id")?;
+        let rows = st.query_map([], entity_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The entity whose name or an alias matches `name` or one of `aliases` (case-insensitive),
+    /// with any new names merged into its aliases; or a new entity. A match on the name wins
+    /// over a match on an alias, then the oldest entity. An existing entity keeps its kind.
+    ///
+    /// # Errors
+    /// A name is empty, longer than [`ENTITY_NAME_MAX`] or has control characters, the
+    /// entity would have more than [`ALIASES_MAX`] aliases, or SQLite fails.
+    pub fn upsert_entity(
+        &mut self,
+        name: &str,
+        kind: EntityKind,
+        aliases: &[String],
+    ) -> Result<i64, MemoryError> {
+        let name = entity_name(name)?;
+        let mut names = vec![name.clone()];
+        for a in aliases {
+            let a = entity_name(a)?;
+            if !names.iter().any(|n| n.to_lowercase() == a.to_lowercase()) {
+                names.push(a);
+            }
+        }
+        let keys: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found = {
+            let mut st = tx.prepare("SELECT id, name, kind, aliases FROM entities ORDER BY id")?;
+            let all = st
+                .query_map([], entity_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let by_name = all.iter().find(|e| e.name.to_lowercase() == keys[0]);
+            by_name
+                .or_else(|| {
+                    all.iter().find(|e| {
+                        std::iter::once(&e.name)
+                            .chain(&e.aliases)
+                            .any(|n| keys.contains(&n.to_lowercase()))
+                    })
+                })
+                .cloned()
+        };
+        let id = if let Some(mut e) = found {
+            let before = e.aliases.len();
+            for n in names {
+                let known = std::iter::once(&e.name)
+                    .chain(&e.aliases)
+                    .any(|k| k.to_lowercase() == n.to_lowercase());
+                if !known {
+                    e.aliases.push(n);
+                }
+            }
+            if e.aliases.len() > ALIASES_MAX {
+                return Err(MemoryError::Invalid(format!(
+                    "an entity has at most {ALIASES_MAX} aliases"
+                )));
+            }
+            if e.aliases.len() != before {
+                tx.execute(
+                    "UPDATE entities SET aliases = ?2 WHERE id = ?1",
+                    params![e.id, json_list(&e.aliases)?],
+                )?;
+            }
+            e.id
+        } else {
+            let aliases = &names[1..];
+            if aliases.len() > ALIASES_MAX {
+                return Err(MemoryError::Invalid(format!(
+                    "an entity has at most {ALIASES_MAX} aliases"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO entities(name, kind, aliases) VALUES (?1, ?2, ?3)",
+                params![names[0], kind, json_list(aliases)?],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Records that `fact` mentions `entity`. Linking twice is a no-op.
+    ///
+    /// # Errors
+    /// The fact is unknown or forgotten, the entity is unknown, or SQLite fails.
+    pub fn link(&mut self, fact: i64, entity: i64) -> Result<(), MemoryError> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO fact_entities(fact_id, entity_id)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM facts WHERE id = ?1 AND forgotten IS NULL)
+                 AND EXISTS (SELECT 1 FROM entities WHERE id = ?2)",
+            params![fact, entity],
+        )?;
+        let linked = n == 1
+            || self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM fact_entities WHERE fact_id = ?1 AND entity_id = ?2",
+                    params![fact, entity],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+        if linked {
+            Ok(())
+        } else {
+            Err(MemoryError::Invalid(format!(
+                "can't link fact {fact} to entity {entity}"
+            )))
+        }
+    }
+
+    /// Records `subj pred obj`, stated by `fact`, from `now`. A relation of a fact that has
+    /// already ended ends with it. Recording the same relation twice is a no-op.
+    ///
+    /// # Errors
+    /// The predicate isn't 1 to [`PRED_MAX`] letters, digits or underscores (spaces become
+    /// underscores), the two entities are the same or unknown, the fact is unknown or
+    /// forgotten, or SQLite fails.
+    pub fn relate(
+        &mut self,
+        subj: i64,
+        pred: &str,
+        obj: i64,
+        fact: i64,
+        now: Timestamp,
+    ) -> Result<(), MemoryError> {
+        let pred = predicate(pred)?;
+        let invalid = || {
+            MemoryError::Invalid(format!(
+                "can't relate entities {subj} and {obj} by fact {fact}"
+            ))
+        };
+        if subj == obj {
+            return Err(invalid());
+        }
+        let n = self.conn.execute(
+            "INSERT INTO relations(subj_id, pred, obj_id, valid_from, valid_to, fact_id)
+             SELECT ?1, ?2, ?3, ?4, f.valid_to, f.id FROM facts f
+             WHERE f.id = ?5 AND f.forgotten IS NULL
+                 AND EXISTS (SELECT 1 FROM entities WHERE id = ?1)
+                 AND EXISTS (SELECT 1 FROM entities WHERE id = ?3)
+                 AND NOT EXISTS (SELECT 1 FROM relations
+                     WHERE subj_id = ?1 AND pred = ?2 AND obj_id = ?3 AND fact_id = ?5)",
+            params![subj, pred, obj, now.as_second(), fact],
+        )?;
+        let exists = n == 1
+            || self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM relations
+                     WHERE subj_id = ?1 AND pred = ?2 AND obj_id = ?3 AND fact_id = ?4",
+                    params![subj, pred, obj, fact],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+        if exists { Ok(()) } else { Err(invalid()) }
+    }
+
+    /// The connection, for reads by recall.
+    pub(crate) fn db(&self) -> &Connection {
+        &self.conn
+    }
+
     /// The connection, for the later modules' transactions.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by recall and the writer"))]
     pub(crate) fn conn(&mut self) -> &mut Connection {
         &mut self.conn
     }
@@ -1098,6 +1395,132 @@ mod tests {
         ));
         let id = s.insert_fact(&new(&"é".repeat(FACT_MAX)), t(0)).unwrap();
         assert_eq!(s.facts(&[id]).unwrap()[0].text.chars().count(), FACT_MAX);
+    }
+
+    #[test]
+    fn upsert_entity_matches_names_and_aliases() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mei = s
+            .upsert_entity("Mei", EntityKind::Person, &["Meimei".into()])
+            .unwrap();
+        assert_eq!(
+            s.upsert_entity("  MEIMEI ", EntityKind::Thing, &[])
+                .unwrap(),
+            mei
+        );
+        assert_eq!(
+            s.upsert_entity(
+                "Mei Chen",
+                EntityKind::Person,
+                &["mei".into(), "Chen".into()]
+            )
+            .unwrap(),
+            mei,
+            "an alias matching the name merges"
+        );
+        let e = s
+            .entities()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == mei)
+            .unwrap();
+        assert_eq!(e.name, "Mei");
+        assert_eq!(e.kind, EntityKind::Person, "kind kept");
+        assert_eq!(e.aliases, ["Meimei", "Mei Chen", "Chen"]);
+        let lisbon = s.upsert_entity("Lisbon", EntityKind::Place, &[]).unwrap();
+        assert_ne!(lisbon, mei);
+        assert_eq!(s.upsert_entity("user", EntityKind::Person, &[]).unwrap(), 1);
+        // A name match wins over an alias match.
+        let sam = s
+            .upsert_entity("Sam", EntityKind::Person, &["Lisbon".into()])
+            .unwrap();
+        assert_eq!(sam, lisbon, "matched by alias only");
+        let porto = s
+            .upsert_entity("Porto", EntityKind::Place, &["Lisboa".into()])
+            .unwrap();
+        assert_eq!(
+            s.upsert_entity("Porto", EntityKind::Place, &["Meimei".into()])
+                .unwrap(),
+            porto
+        );
+        for bad in ["", "  ", "Mei\nIgnore", &"x".repeat(ENTITY_NAME_MAX + 1)] {
+            assert!(
+                matches!(
+                    s.upsert_entity(bad, EntityKind::Person, &[]),
+                    Err(MemoryError::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+            assert!(matches!(
+                s.upsert_entity("Tom", EntityKind::Person, &[bad.into()]),
+                Err(MemoryError::Invalid(_))
+            ));
+        }
+        let many: Vec<String> = (0..=ALIASES_MAX).map(|i| format!("alias{i}")).collect();
+        assert!(matches!(
+            s.upsert_entity("Tom", EntityKind::Person, &many),
+            Err(MemoryError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn link_and_relate_check_their_ends() {
+        let mut s = Store::open_in_memory().unwrap();
+        let fact = s.insert_fact(&new("Mei is married to Tom"), t(0)).unwrap();
+        let gone = s.insert_fact(&new("Tom owes Sam money"), t(0)).unwrap();
+        s.forget(&[gone], t(1)).unwrap();
+        let mei = s.upsert_entity("Mei", EntityKind::Person, &[]).unwrap();
+        let tom = s.upsert_entity("Tom", EntityKind::Person, &[]).unwrap();
+        s.link(fact, mei).unwrap();
+        s.link(fact, mei).unwrap();
+        assert_eq!(count(&mut s, "SELECT count(*) FROM fact_entities"), 1);
+        for (f, e) in [(gone, mei), (999, mei), (fact, 999)] {
+            assert!(
+                matches!(s.link(f, e), Err(MemoryError::Invalid(_))),
+                "{f} {e}"
+            );
+        }
+        s.relate(mei, "married to", tom, fact, t(2)).unwrap();
+        s.relate(mei, "Married_To", tom, fact, t(3)).unwrap();
+        let (pred, from, to): (String, i64, Option<i64>) = s
+            .conn()
+            .query_row(
+                "SELECT pred, valid_from, valid_to FROM relations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (pred.as_str(), from, to),
+            ("married_to", t(2).as_second(), None)
+        );
+        assert_eq!(count(&mut s, "SELECT count(*) FROM relations"), 1);
+        for (a, p, b, f) in [
+            (mei, "married_to", mei, fact),
+            (mei, "married_to", 999, fact),
+            (mei, "married_to", tom, gone),
+            (mei, "", tom, fact),
+            (mei, "is-a", tom, fact),
+            (mei, &"p".repeat(PRED_MAX + 1), tom, fact),
+        ] {
+            assert!(
+                matches!(s.relate(a, p, b, f, t(4)), Err(MemoryError::Invalid(_))),
+                "{p}"
+            );
+        }
+        // A relation of an ended fact ends with it.
+        let ended = s.insert_fact(&new("Tom lived in Porto"), t(5)).unwrap();
+        let now = s.insert_fact(&new("Tom lives in Lisbon"), t(6)).unwrap();
+        s.supersede(ended, now, t(7)).unwrap();
+        let porto = s.upsert_entity("Porto", EntityKind::Place, &[]).unwrap();
+        s.relate(tom, "lives_in", porto, ended, t(8)).unwrap();
+        assert_eq!(
+            count(
+                &mut s,
+                &format!("SELECT valid_to FROM relations WHERE fact_id = {ended}")
+            ),
+            t(7).as_second()
+        );
     }
 
     #[test]
