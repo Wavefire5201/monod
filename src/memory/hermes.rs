@@ -209,9 +209,153 @@ fn too_long(e: &HermesEntry) -> bool {
     e.text.chars().count() > LINE_MAX
 }
 
-/// `text` without its sentences that name the user (N1), the rest joined by spaces; `text`
-/// itself when none does. A sentence ends at `.`, `!` or `?` before whitespace or the end,
-/// except a `.` after a common abbreviation ("Dr.").
+/// Words that are never a name taken from a naming sentence.
+const NOT_NAMES: [&str; 8] = ["the", "a", "an", "not", "unknown", "user", "by", "as"];
+
+/// The names a sentence gives the user, each as its lowercase alphanumeric runs: up to three
+/// capitalized words after "called", "named", "goes by", "known as", "introduced himself
+/// as" or "call the user", before "is the user", or between "the user," and a comma; after
+/// "name is" or "name:" the first word counts in any case.
+fn user_names(sentence: &str) -> Vec<Vec<String>> {
+    let raw: Vec<&str> = sentence.split_whitespace().collect();
+    let core = |w: &str| -> String {
+        w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+            .replace('\u{2019}', "'")
+            .to_lowercase()
+    };
+    let low: Vec<String> = raw.iter().map(|w| core(w)).collect();
+    let at = |i: usize| low.get(i).map_or("", String::as_str);
+    let capital = |w: &str| {
+        w.trim_start_matches(|c: char| !c.is_alphanumeric())
+            .starts_with(char::is_uppercase)
+    };
+    let ends = |w: &str| w.ends_with(|c: char| !c.is_alphanumeric());
+    let runs = |w: &str| -> Vec<String> {
+        w.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut names = Vec::new();
+    // Forward from `i`: the first word, then capitalized ones, up to three, until punctuation.
+    let after = |i: usize, any_case: bool| -> Vec<String> {
+        let mut words = Vec::new();
+        for (n, w) in raw.iter().enumerate().skip(i).take(3) {
+            if NOT_NAMES.contains(&low[n].as_str())
+                || low[n].is_empty()
+                || !((any_case && n == i) || capital(w))
+            {
+                break;
+            }
+            words.extend(runs(w));
+            if ends(w) {
+                break;
+            }
+        }
+        words
+    };
+    for i in 0..raw.len() {
+        let w = at(i);
+        let prev = if i > 0 { at(i - 1) } else { "" };
+        // "name is sam" is a name in any case; "named after" isn't.
+        if (w == "is" && prev.ends_with("name")) || (w.ends_with("name") && raw[i].ends_with(':')) {
+            names.push(after(i + 1, true));
+        }
+        let trigger = matches!(w, "called" | "named")
+            || (w == "by" && matches!(prev, "goes" | "go"))
+            || (w == "as" && matches!(prev, "known" | "himself" | "herself" | "themselves"))
+            || (w == "user" && prev == "the" && i > 1 && at(i - 2) == "call");
+        if trigger {
+            names.push(after(i + 1, false));
+        }
+        // "The user, Sam Lee, ...".
+        if w == "user" && raw[i].ends_with(',') {
+            names.push(after(i + 1, false));
+        }
+        // "Sam Lee is the user", not "is the user's".
+        if w == "is" && at(i + 1) == "the" && at(i + 2) == "user" {
+            let mut words = Vec::new();
+            for j in (i.saturating_sub(3)..i).rev() {
+                if !capital(raw[j]) || NOT_NAMES.contains(&low[j].as_str()) {
+                    break;
+                }
+                if j + 1 < i && ends(raw[j]) {
+                    break;
+                }
+                let mut r = runs(raw[j]);
+                r.extend(words);
+                words = r;
+            }
+            names.push(words);
+        }
+    }
+    names.retain(|n| !n.is_empty());
+    names
+}
+
+/// The byte ranges of `text`'s alphanumeric runs.
+fn word_runs(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        match (c.is_alphanumeric(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                out.push((s, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, text.len()));
+    }
+    out
+}
+
+/// `text` with every whole-word, case-insensitive occurrence of each name replaced by "the
+/// user": whole names first, longest first, then their words of two or more characters.
+fn replace_names(text: &str, names: &[Vec<String>]) -> String {
+    let mut all: Vec<Vec<String>> = names.to_vec();
+    for n in names.iter().filter(|n| n.len() > 1) {
+        for w in n {
+            if w.chars().count() > 1 || !w.is_ascii() {
+                all.push(vec![w.clone()]);
+            }
+        }
+    }
+    all.retain(|n| !n.iter().all(|w| NOT_NAMES.contains(&w.as_str())));
+    all.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    all.dedup();
+    let mut text = text.to_owned();
+    for name in &all {
+        let runs = word_runs(&text);
+        let (mut out, mut last, mut k) = (String::new(), 0, 0);
+        while k + name.len() <= runs.len() {
+            let hit = name
+                .iter()
+                .enumerate()
+                .all(|(m, w)| text[runs[k + m].0..runs[k + m].1].to_lowercase() == *w);
+            if hit {
+                out.push_str(&text[last..runs[k].0]);
+                out.push_str("the user");
+                last = runs[k + name.len() - 1].1;
+                k += name.len();
+            } else {
+                k += 1;
+            }
+        }
+        out.push_str(&text[last..]);
+        text = out;
+    }
+    text
+}
+
+/// `text` without its sentences that name the user (N1), the rest joined by spaces, and
+/// every other mention of those names replaced by "the user"; `text` itself when no
+/// sentence names the user. A sentence ends at `.`, `!` or `?` before whitespace or the
+/// end, except a `.` after a common abbreviation ("Dr.").
 #[must_use]
 pub fn drop_user_name(text: &str) -> String {
     let mut sentences = Vec::new();
@@ -238,11 +382,10 @@ pub fn drop_user_name(text: &str) -> String {
     if !sentences.iter().any(|s| names_the_user(s)) {
         return text.to_owned();
     }
-    sentences
-        .into_iter()
-        .filter(|s| !names_the_user(s))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let (naming, kept): (Vec<&str>, Vec<&str>) =
+        sentences.into_iter().partition(|s| names_the_user(s));
+    let names: Vec<Vec<String>> = naming.iter().flat_map(|s| user_names(s)).collect();
+    replace_names(&kept.join(" "), &names)
 }
 
 /// `hermes:` and the hex SHA-256 of the file's tag, a newline and the normalized text.
@@ -681,13 +824,51 @@ mod tests {
     }
 
     #[test]
+    fn the_users_name_becomes_the_user_everywhere() {
+        let cases = [
+            (
+                "The user goes by Ana María. ANA MARÍA's cat is Tom; ana loves jazz.",
+                "the user's cat is Tom; the user loves jazz.",
+            ),
+            (
+                "Samuel is a friend. The user is called Sam. Sam's sister is Mei.",
+                "Samuel is a friend. the user's sister is Mei.",
+            ),
+            (
+                "Émile is the user. Mei drives émile to work.",
+                "Mei drives the user to work.",
+            ),
+            (
+                "The user, Sam Lee, likes tea. Lee works at Acme.",
+                "the user works at Acme.",
+            ),
+            (
+                "The user's first name: Jo. Jo has a cat named Rex.",
+                "the user has a cat named Rex.",
+            ),
+            (
+                "Call the user Kai! Kai-style notes: short.",
+                "the user-style notes: short.",
+            ),
+            // Lowercase after "name is"; "named after" names no one.
+            (
+                "the user's name is jo. jo is named after Ann. Jo's cat is Ann.",
+                "the user is named after Ann. the user's cat is Ann.",
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(drop_user_name(text), want, "{text}");
+        }
+    }
+
+    #[test]
     fn sentences_naming_the_user_are_dropped_before_queueing() {
         let e = entry(
             HermesFile::User,
             1,
             "The user's name is Sam. Sam likes tea.",
         );
-        assert_eq!(job(&e, now()).lines[0].text, "Sam likes tea.");
+        assert_eq!(job(&e, now()).lines[0].text, "the user likes tea.");
         let doc = entry(
             HermesFile::User,
             2,
@@ -715,8 +896,8 @@ mod tests {
             .unwrap()
             .query_row([], |r| r.get(0))
             .unwrap();
-        assert!(!payloads.contains("name is Sam"), "{payloads}");
-        assert!(payloads.contains("Sam likes tea."), "{payloads}");
+        assert!(!payloads.contains("Sam"), "{payloads}");
+        assert!(payloads.contains("the user likes tea."), "{payloads}");
         // The key is the whole entry's, so the filter can change without a re-import.
         assert_eq!(s.jobs(&[1]).unwrap()[0].source_key, entry_key(&e));
         assert_eq!(

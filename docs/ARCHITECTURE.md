@@ -193,8 +193,11 @@ tool output, so a page can't plant a fact through it directly.
 
 **Import.** `monoctl memory import-hermes` reads a copy of Hermes Agent's `USER.md` and
 `MEMORY.md` (entries split on a line holding only `§`) and queues each entry through the same
-writer, keyed by a hash of its content, so a re-run adds nothing. Sentences that name the user
-are dropped before queueing, so the user's name never goes to a provider.
+writer, keyed by a hash of its content, so a re-run adds nothing. Before queueing, sentences
+that name the user ("name is Sam", "goes by Sam", "Sam is the user") are dropped, and every other
+whole-word mention of that name in the entry becomes "the user", so the name never goes to a
+provider. A name the entry uses without stating it as the user's ("Sam likes tea" alone) is not
+recognized and is sent as written.
 
 ## Processes
 
