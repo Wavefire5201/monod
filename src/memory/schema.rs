@@ -33,6 +33,11 @@ CREATE VIRTUAL TABLE facts_fts USING fts5(
     content_rowid = 'id',
     tokenize = 'porter unicode61 remove_diacritics 2'
 );
+-- Facts are never edited in place; only forget may blank the text.
+CREATE TRIGGER facts_text_frozen BEFORE UPDATE OF text ON facts
+WHEN new.text IS NOT NULL AND new.text IS NOT old.text BEGIN
+    SELECT RAISE(ABORT, 'fact text is never edited in place');
+END;
 CREATE TRIGGER facts_fts_insert AFTER INSERT ON facts WHEN new.text IS NOT NULL BEGIN
     INSERT INTO facts_fts(rowid, text) VALUES (new.id, new.text);
 END;

@@ -851,6 +851,28 @@ mod tests {
     }
 
     #[test]
+    fn fact_text_never_edited_in_place() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
+        let edit = |s: &mut Store, text: &str| {
+            s.conn()
+                .execute(
+                    "UPDATE facts SET text = ?2 WHERE id = ?1",
+                    params![id, text],
+                )
+                .map_err(|e| e.to_string())
+        };
+        let e = edit(&mut s, "Lives in Porto").unwrap_err();
+        assert!(e.contains("never edited in place"), "{e}");
+        assert_eq!(s.facts(&[id]).unwrap()[0].text, "Lives in Lisbon");
+        s.forget(&[id], t(1)).unwrap();
+        assert!(
+            edit(&mut s, "Lives in Porto").is_err(),
+            "a tombstone stays blank"
+        );
+    }
+
+    #[test]
     fn forget_ids_never_reused() {
         let mut s = Store::open_in_memory().unwrap();
         s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
