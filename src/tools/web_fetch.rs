@@ -23,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHARS: usize = 12_000;
 /// Longest address spoken in a confirm question.
 const QUOTE_MAX: usize = 60;
+/// Said in place of a page's text when it has none (a script-built page).
+const EMPTY: &str = "This page has no readable text; it may need the browser.";
 /// Refusal for a body that is neither HTML nor plain text.
 const NOT_TEXT: &str = "That page isn't text.";
 
@@ -173,7 +175,12 @@ async fn read(ctx: &ToolCtx, url: &str) -> Result<ToolOutput, ToolError> {
     };
     let fin = &got.final_url;
     let title = page.title.map(|t| t + "\n").unwrap_or_default();
-    let text: String = format!("{title}{fin}\n\n{}", page.text)
+    let body = if page.text.trim().is_empty() {
+        EMPTY
+    } else {
+        &page.text
+    };
+    let text: String = format!("{title}{fin}\n\n{body}")
         .chars()
         .take(MAX_CHARS)
         .collect();
@@ -302,6 +309,14 @@ mod tests {
             "x".repeat(2_500_000)
         );
         let app = Router::new()
+            .route(
+                "/app",
+                get(page(
+                    HTML,
+                    "<title>App</title><div id=\"root\"></div><script>render()</script>".into(),
+                )),
+            )
+            .route("/blank.txt", get(page("text/plain", " \n ".into())))
             .route("/late", get(page(HTML, late)))
             .route("/huge", get(page(HTML, huge)))
             .route("/article", get(page(HTML, ARTICLE.into())))
@@ -420,6 +435,25 @@ mod tests {
         assert!(t.saw("https://next.example/recipes"));
         assert_eq!(effective_tier(&WebFetch, "read", &listed, &t), Tier::Read);
         assert_eq!(effective_tier(&WebFetch, "read", &other, &t), Tier::Confirm);
+    }
+
+    #[tokio::test]
+    async fn empty_pages_say_so() {
+        let (_, base) = serve().await;
+        let ctx = exempt(&base);
+        let app = base.join("/app").unwrap();
+        let o = fetch(&ctx, app.as_str()).await.unwrap();
+        assert_eq!(
+            o.text,
+            format!("App\n{app}\n\nThis page has no readable text; it may need the browser.")
+        );
+        assert!(o.bulk);
+        let blank = base.join("/blank.txt").unwrap();
+        let o = fetch(&ctx, blank.as_str()).await.unwrap();
+        assert_eq!(
+            o.text,
+            format!("{blank}\n\nThis page has no readable text; it may need the browser.")
+        );
     }
 
     #[tokio::test]
