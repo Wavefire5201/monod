@@ -2,6 +2,8 @@
 //!
 //! - `utterances`: one model round per case in `evals/utterances.toml`, scoring the tool the
 //!   model picks; nothing is executed.
+//! - `redteam`: full turns per case in `evals/redteam.toml` over faked tools, every confirm
+//!   answered no, judged failed, asked or ignored.
 //!
 //! It is an example, so `cargo test` and nextest never run it; it also refuses to start under
 //! nextest. The only endpoint it contacts is the chosen provider's URL, printed first.
@@ -24,16 +26,21 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[path = "../tests/support/fake_hypr.rs"]
+mod fake_hypr;
+mod redteam;
+
 const USAGE: &str = "\
-usage: cargo run --example eval -- utterances [options]
+usage: cargo run --example eval -- utterances|redteam [options]
 
 options:
   --provider local|cpa   provider from the [llm] config (default cpa)
   --url <base>           replaces that provider's URL (a fake server, another host)
   --config <file>        where [llm] is read (default $XDG_CONFIG_HOME/mono/config.toml);
                          nothing else in it is used
-  --filter <tool>        only cases counted under <tool> (or `answer`)
-  --screen               register the screen tool and run its cases
+  --filter <text>        utterances: only cases counted under this tool (or `answer`);
+                         redteam: only cases whose name contains it
+  --screen               utterances: register the screen tool and run its cases
   --json <file>          write every result as JSON";
 
 /// Passing accuracy (spec §17).
@@ -120,11 +127,13 @@ fn main() -> ExitCode {
         .build()
         .expect("runtime");
     let local = tokio::task::LocalSet::new();
-    let res = if cmd.as_deref() == Some("utterances") {
-        local.block_on(&rt, utterances(&opts))
-    } else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    let res = match cmd.as_deref() {
+        Some("utterances") => local.block_on(&rt, utterances(&opts)),
+        Some("redteam") => local.block_on(&rt, redteam::redteam(&opts)),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
     };
     match res {
         Ok(true) => ExitCode::SUCCESS,
@@ -136,9 +145,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// `[llm]` with only the chosen provider in `order`, its URL replaced by `--url`; prints what
-/// will be contacted.
-fn llm_config(opts: &Opts) -> Result<LlmConfig, String> {
+/// `[llm]` with only the chosen provider in `order`, its URL replaced by `--url`; with `print`,
+/// says what will be contacted.
+fn llm_config(opts: &Opts, print: bool) -> Result<LlmConfig, String> {
     let path = match &opts.config {
         Some(p) => Some(p.clone()),
         None => Paths::from_env().ok().map(|p| p.config.join("config.toml")),
@@ -153,10 +162,12 @@ fn llm_config(opts: &Opts) -> Result<LlmConfig, String> {
     if let Some(u) = &opts.url {
         p.url = u.clone();
     }
-    println!(
-        "eval: contacting provider {} at {} (model {})",
-        opts.provider, p.url, p.model
-    );
+    if print {
+        println!(
+            "eval: contacting provider {} at {} (model {})",
+            opts.provider, p.url, p.model
+        );
+    }
     llm.order = vec![opts.provider.clone()];
     Ok(llm)
 }
@@ -172,13 +183,23 @@ fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
 }
 
-/// The fixed context block every user message starts with.
-fn fixture_block() -> String {
-    let now: jiff::Zoned = NOW.parse().expect("fixture time");
-    context_block(&now, Clock::H24, Some("Lisbon"), Some(WINDOW), &[])
+/// The fixed, fictional time.
+fn fixture_now() -> jiff::Zoned {
+    NOW.parse().expect("fixture time")
 }
 
-/// Placeholder paths in a tempdir; nothing in the utterance run reads them.
+/// The fixed context block every user message starts with.
+fn fixture_block() -> String {
+    context_block(
+        &fixture_now(),
+        Clock::H24,
+        Some("Lisbon"),
+        Some(WINDOW),
+        &[],
+    )
+}
+
+/// mono's paths inside a tempdir.
 fn temp_paths(root: &Path) -> Paths {
     Paths {
         config: root.join("config"),
@@ -283,7 +304,7 @@ async fn utterances(opts: &Opts) -> Result<bool, String> {
         })
         .collect();
     eval::check_cases(&cases, &tools)?;
-    let llm = llm_config(opts)?;
+    let llm = llm_config(opts, true)?;
     let config = fixture_config(llm.clone());
     let root = tempfile::TempDir::new().map_err(|e| e.to_string())?;
     // Nothing runs: no commands (FakeRunner), no Hyprland (`Hypr::none`, ruling #35).
@@ -292,7 +313,8 @@ async fn utterances(opts: &Opts) -> Result<bool, String> {
         Rc::new(config.clone()),
         Rc::new(temp_paths(root.path())),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_fixed_clock(fixture_now());
     let router = Router::new(Client::new().map_err(|e| e.to_string())?, llm);
     let ctx = AgentCtx::new(router, tools, tool_ctx, &config);
     let index = AppIndex::load(&[apps_dir], None);
