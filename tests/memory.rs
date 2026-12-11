@@ -585,6 +585,44 @@ async fn writer_yields_to_a_turn() {
     assert!(j[0].has_payload);
 }
 
+/// Final review: yields and a shutdown end the call, so they never add up to an attempt.
+#[tokio::test]
+async fn yields_never_become_attempts() {
+    let mut seq = vec![Script::text(&["A nurse, nice."])];
+    for _ in 0..5 {
+        seq.extend([Script::hang(Hang::AfterHeaders), Script::text(&["Hi."])]);
+    }
+    let fake = Fake::start_seq(seq).await;
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    for i in 0..4 {
+        assert!(
+            until(Duration::from_secs(3), || fake.requests().len()
+                == 2 + 2 * i)
+            .await
+        );
+        assert!(is_writer(&fake.requests()[1 + 2 * i]));
+        c.ask(&format!("t{i}"), "hello").await;
+        c.turn().await;
+        assert!(fake.wait_disconnects(i + 1).await, "yield {i}");
+    }
+    assert!(until(Duration::from_secs(3), || fake.requests().len() == 10).await);
+    assert!(is_writer(&fake.requests()[9]));
+    drop(c);
+    let dir = stop(d, "-TERM");
+    let s = Store::open_reader(&dir.path().join("state/mono/memory.db")).unwrap();
+    let all = s.jobs(&s.job_ids().unwrap()).unwrap();
+    let j = all
+        .iter()
+        .find(|j| j.source_key.starts_with("conv:c1:"))
+        .unwrap();
+    assert_eq!((j.attempts, j.starts, j.done), (0, 0, None), "{j:?}");
+    assert!(j.has_payload && !j.dead, "{j:?}");
+}
+
 #[tokio::test]
 async fn bad_output_counts_attempt() {
     let fake = Fake::start_seq(vec![

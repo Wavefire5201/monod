@@ -1442,8 +1442,8 @@ async fn call(
     if slots && w.state.turns_running.get() > 0 {
         return Err(Cut::Yielded);
     }
-    // Counted before the request and never refunded, so a call that takes monod down
-    // with it is noticed after a restart (the crash-loop guard).
+    // Counted before the request and reset only when the call ends without an outcome, so
+    // a call that takes monod down with it is noticed after a restart (the crash-loop guard).
     let now = Timestamp::now();
     match w
         .memory
@@ -1518,6 +1518,13 @@ async fn transport(w: &WriterCtx, id: i64, provider: &str, err: String) -> Step 
     Step::Failed
 }
 
+/// Records that the call for job `id` ended without a counted outcome.
+async fn end_call(w: &WriterCtx, id: i64) {
+    if let Err(e) = w.memory.with_writer(move |s, _| s.end_call(id)).await {
+        tracing::warn!(job = id, error = %e, "memory: recording a finished call failed");
+    }
+}
+
 /// One writer call for job `id` on `provider`, then validate and apply. `fallback`: the
 /// provider is the first, `slots`, one and another follows it.
 async fn write(
@@ -1553,17 +1560,20 @@ async fn write(
     });
     let (args, text) = match call(w, shutdown, id, provider, slots, body).await {
         Ok(reply) => reply,
-        Err(Cut::Stop) => return Step::Stop,
+        Err(Cut::Stop) => {
+            // Best effort: monod is stopping.
+            end_call(w, id).await;
+            return Step::Stop;
+        }
         Err(Cut::Yielded) => {
             tracing::debug!(job = id, provider, "memory: write yields to a turn");
+            end_call(w, id).await;
             return Step::Yielded;
         }
         Err(Cut::Unstarted) => return Step::Failed,
         Err(Cut::Failed(e, false)) if fallback => {
             tracing::info!(job = id, provider, error = %reason(&e), "memory: local write failed; trying the next provider");
-            if let Err(e) = w.memory.with_writer(move |s, _| s.end_call(id)).await {
-                tracing::warn!(job = id, error = %e, "memory: recording a finished call failed");
-            }
+            end_call(w, id).await;
             return Step::FirstDown;
         }
         Err(Cut::Failed(e, _)) => return transport(w, id, provider, reason(&e)).await,

@@ -27,6 +27,8 @@ const USAGE: &str = "usage: monod [--version | --help]\n\
 const DRAIN: Duration = Duration::from_secs(5);
 /// How long exit waits for blocking jobs still running (a DNS lookup, a model load).
 const BLOCKING_DRAIN: Duration = Duration::from_secs(2);
+/// How long exit waits for the writer to record a call it dropped.
+const WRITER_STOP: Duration = Duration::from_secs(1);
 /// How often memory unloads an idle embedder, backfills vectors and recounts facts.
 const MEMORY_TICK: Duration = Duration::from_secs(60);
 /// How often a waiting write job re-checks the local slot.
@@ -104,6 +106,7 @@ async fn run() -> ExitCode {
     let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();
     let stop_writer = tokio_util::sync::CancellationToken::new();
+    let mut writer_task = None;
     if state.config.test.memory_writer == Some(false) {
         tracing::warn!("[test] memory_writer = false: conversations are queued, never written");
     } else {
@@ -120,7 +123,7 @@ async fn run() -> ExitCode {
             max_wait: TestOverrides::secs(t.writer_wait, WRITER_WAIT),
             wake: state.writer_wake.clone(),
         };
-        local.spawn_local(run_writer(ctx, stop_writer.clone()));
+        writer_task = Some(local.spawn_local(run_writer(ctx, stop_writer.clone())));
     }
     local.spawn_local(async move {
         let mut every = tokio::time::interval(MEMORY_TICK);
@@ -133,7 +136,15 @@ async fn run() -> ExitCode {
     let result = local.run_until(serve(lock, state, manager.clone())).await;
     // The writer first: a call it drops now is retried after restart, not counted (10.6).
     stop_writer.cancel();
-    local.run_until(manager.shutdown(DRAIN)).await;
+    local
+        .run_until(async {
+            manager.shutdown(DRAIN).await;
+            // Lets the writer record its dropped call as unfinished-but-ended.
+            if let Some(t) = writer_task {
+                let _ = tokio::time::timeout(WRITER_STOP, t).await;
+            }
+        })
+        .await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),

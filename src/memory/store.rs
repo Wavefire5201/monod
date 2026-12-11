@@ -919,7 +919,7 @@ impl Store {
         Ok(())
     }
 
-    /// Records that a call for job `id` is about to start; never refunded. When
+    /// Records that a call for job `id` is about to start; [`Self::end_call`] resets it. When
     /// [`UNFINISHED_STARTS`] earlier calls never finished, one attempt is counted first.
     /// Returns false when that gave the job up (its transcript is then cleared).
     ///
@@ -959,8 +959,8 @@ impl Store {
         Ok(attempts < JOB_ATTEMPTS)
     }
 
-    /// Records that a call for job `id` finished without a counted outcome (the first
-    /// provider failed and the next one gets it).
+    /// Records that a call for job `id` finished without a counted outcome: it yielded to a
+    /// turn, monod is stopping, or the first provider failed and the next one gets it.
     ///
     /// # Errors
     /// SQLite fails.
