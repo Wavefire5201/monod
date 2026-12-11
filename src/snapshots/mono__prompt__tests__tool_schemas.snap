@@ -99,6 +99,44 @@ expression: pretty
   },
   {
     "function": {
+      "description": "List, focus, move, fullscreen, float or close open windows.",
+      "name": "windows",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "list",
+              "focus",
+              "move_to_workspace",
+              "fullscreen",
+              "float",
+              "close"
+            ],
+            "type": "string"
+          },
+          "window": {
+            "description": "App or title words; omit for the focused window.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "For move_to_workspace: 1 to 10.",
+            "format": "uint8",
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Current weather and a short forecast for the user's location or a named place.",
       "name": "weather",
       "parameters": {

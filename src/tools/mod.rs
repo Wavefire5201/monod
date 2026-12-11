@@ -9,6 +9,7 @@ mod system;
 pub(crate) mod testing;
 mod timer;
 mod weather;
+mod windows;
 
 use std::future::Future;
 use std::net::IpAddr;
@@ -413,6 +414,7 @@ impl Registry {
         let mut r = Self::new(vec![
             Box::new(media::Media),
             Box::new(apps.clone()),
+            Box::new(windows::Windows),
             Box::new(weather::Weather::default()),
             Box::new(timer::Timer::from_env()),
             Box::new(system::System::default()),
@@ -783,10 +785,14 @@ mod tests {
     fn confirm_questions_are_one_sentence() {
         let mut r = Registry::default_v1();
         r.register(Box::new(EchoConfirm));
-        let mut n = 0;
+        let mut checked = Vec::new();
         for (tool, action) in r.all_actions() {
             let t = r.get(tool).unwrap();
-            let args = json!({"action": action, "text": "hi"});
+            // What `prepare` would resolve, with a title full of sentence marks.
+            let args = json!({"action": action, "text": "hi", RESOLVED: {
+                "address": "0x2", "class": "Spotify",
+                "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"",
+            }});
             if t.tier_for(action, &args) != Some(Tier::Confirm) {
                 continue;
             }
@@ -798,9 +804,12 @@ mod tests {
                 "{tool}.{action}: {q:?}"
             );
             assert!(q.chars().next().is_some_and(char::is_uppercase), "{q:?}");
-            n += 1;
+            checked.push(format!("{tool}.{action}"));
         }
-        assert!(n >= 1, "no confirm-tier action checked");
+        assert!(
+            checked.contains(&"windows.close".to_owned()),
+            "windows.close not checked: {checked:?}"
+        );
     }
 
     #[test]

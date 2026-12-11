@@ -89,6 +89,16 @@ impl FakeHypr {
         self.add(prefix, Reply::Text(text.to_owned()));
     }
 
+    /// Answers `prefix` with `text` from now on, dropping its earlier replies.
+    pub fn replace(&self, prefix: &str, text: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .replies
+            .retain(|(p, _)| p != prefix);
+        self.reply(prefix, text);
+    }
+
     /// Accepts requests starting with `prefix` and never answers.
     pub fn hang(&self, prefix: &str) {
         self.add(prefix, Reply::Hang);
