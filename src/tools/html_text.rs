@@ -454,8 +454,19 @@ mod tests {
     /// bytes). Measured 2026-12-10: 1 MiB kept +6 MB, peak +20-22 MB; 2 MiB kept +9-17 MB,
     /// peak +44-47 MB. The 2 MiB peak is over 20 MB, so `web_fetch` parses at most 1 MiB; the
     /// bounds here guard that against regressions.
+    ///
+    /// RSS and the high-water mark are per process, so the numbers mean something only when
+    /// this test has the process to itself: under nextest (`NEXTEST_EXECUTION_MODE` is
+    /// `process-per-test`). Under `cargo test` other tests' threads allocate at the same time,
+    /// so it skips.
     #[test]
     fn parse_rss_delta() {
+        let alone = std::env::var("NEXTEST").as_deref() == Ok("1")
+            && std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test");
+        if !alone {
+            eprintln!("parse_rss_delta skipped: needs a process of its own (cargo nextest)");
+            return;
+        }
         let one = big_page(1 << 20);
         let two = big_page(2 << 20);
         let (kept1, peak1) = rss_cost(&one);
