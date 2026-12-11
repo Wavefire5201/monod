@@ -84,6 +84,10 @@ const MAX_WORDS: usize = 64;
 /// Query bytes embedded.
 const MAX_EMBED_BYTES: usize = 2000;
 
+/// Lowest cosine (vectors are unit length, so the dot product) that enters the vector leg.
+/// Task 5 tunes it.
+const VEC_MIN: f32 = 0.35;
+
 /// A fuzzy entity match needs a word of at least this many characters.
 const FUZZY_MIN: usize = 5;
 
@@ -255,7 +259,7 @@ impl Ord for Scored {
 
 /// The vector leg: fact ids by dot product with the query, best first. Rows are streamed
 /// into a [`LEG`]-entry heap; only vectors from `emb`'s model count, and a non-finite score
-/// is skipped.
+/// or one below [`VEC_MIN`] is skipped.
 fn vec_leg(
     store: &Store,
     emb: &dyn Embedder,
@@ -289,7 +293,7 @@ fn vec_leg(
             .zip(&q)
             .map(|(c, y)| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * y)
             .sum();
-        if !dot.is_finite() {
+        if !dot.is_finite() || dot < VEC_MIN {
             continue;
         }
         heap.push(std::cmp::Reverse(Scored(dot, id)));
@@ -485,7 +489,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::memory::embed::{HashEmbedder, backfill, to_blob};
+    use crate::memory::embed::{HashEmbedder, Vector, backfill, to_blob};
     use crate::memory::seed::{Seed, load_seed};
     use crate::memory::{FactKind, NewFact};
 
@@ -741,7 +745,7 @@ fact = "sister"
     fn vector_leg_with_hash_embedder() {
         let (mut s, k) = seeded();
         backfill(&mut s, &HashEmbedder).unwrap();
-        let q = "photography hobby";
+        let q = "photography";
         assert!(
             hit(&recall(&s, None, q, &opts()).unwrap(), k["photo"]).is_none(),
             "no keyword or entity in common"
@@ -759,11 +763,43 @@ fact = "sister"
     }
 
     #[test]
+    fn unrelated_query_gets_no_vector_only_facts() {
+        let (mut s, k) = seeded();
+        backfill(&mut s, &HashEmbedder).unwrap();
+        for q in [
+            "quantum chromodynamics lecture",
+            "zzz qqq xxx",
+            "photography",
+        ] {
+            let hits = recall(&s, Some(&HashEmbedder), q, &opts()).unwrap();
+            let vec_only: Vec<&Hit> = hits
+                .iter()
+                .filter(|h| h.via.vec && !h.via.fts && !h.via.entity)
+                .collect();
+            let want: Vec<i64> = if q.starts_with("photo") {
+                vec![k["photo"]]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                vec_only.iter().map(|h| h.fact.id).collect::<Vec<_>>(),
+                want,
+                "{q}"
+            );
+        }
+        // The floor is a cosine.
+        let v = |t: &str| HashEmbedder.embed(&[t])[0];
+        let dot = |a: &Vector, b: &Vector| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let photo = dot(&v("photography"), &v("Mei is a keen photographer."));
+        assert!(photo >= VEC_MIN, "{photo}");
+    }
+
+    #[test]
     fn vector_leg_uses_only_this_model_and_finite_scores() {
         let (mut s, k) = seeded();
         let v = HashEmbedder.embed(&["Mei is a keen photographer."])[0];
         s.put_vec(k["photo"], "other-model", &v).unwrap();
-        let q = "photography hobby";
+        let q = "photography";
         assert!(
             hit(
                 &recall(&s, Some(&HashEmbedder), q, &opts()).unwrap(),
@@ -1026,7 +1062,7 @@ fact = "sister"
         let queries = [
             "what's my sister's name",
             "who is Mei's husband",
-            "photography hobby",
+            "photography",
         ];
         let t0 = Instant::now();
         let mut n = 0;
