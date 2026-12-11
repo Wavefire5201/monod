@@ -3,6 +3,7 @@
 //! and monoctl.
 
 pub mod schema;
+pub mod secrets;
 pub mod store;
 
 pub use store::{FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, Store, normalize};
