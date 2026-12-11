@@ -314,14 +314,25 @@ impl FileGuard {
     }
 
     /// Checks an existing file or directory against the read list and returns its canonical path.
-    /// A relative path resolves under the first read root.
+    /// A relative path resolves under the first read root that has it, then the write roots;
+    /// the first match is checked, and a refusal there is the answer.
     ///
     /// # Errors
     /// `NotFound` when it doesn't exist; `Refused` outside the read list, below a dot
     /// component, or under a private home directory. A path not even spelled under a root is
     /// refused before it is looked up, so the answer says nothing about what exists there.
     pub fn check_existing(&self, p: &Path) -> Result<PathBuf, ToolError> {
-        let p = self.absolute(p, &self.allow, OUTSIDE)?;
+        let p = tilde(p, &self.home);
+        let p = if p.is_absolute() {
+            p
+        } else {
+            let mut roots = self.allow.iter().chain(&self.write).map(|r| r.join(&p));
+            let first = roots.next().ok_or(refused(OUTSIDE))?;
+            std::iter::once(first.clone())
+                .chain(roots)
+                .find(|c| c.symlink_metadata().is_ok())
+                .unwrap_or(first)
+        };
         let spelled = lexical(&p);
         if !self
             .allow
@@ -610,6 +621,33 @@ mod tests {
         assert_eq!(
             g.check_existing(&t.root.join("gone.txt")),
             Err(ToolError::NotFound("gone.txt".into()))
+        );
+    }
+
+    #[test]
+    fn relative_name_tries_every_root() {
+        let t = tree();
+        let docs = t.home.join("Docs");
+        let g = guard(&t, &[&t.root, &docs], &[&docs]);
+        // Not under the first root, so the next one that has it wins.
+        assert_eq!(
+            g.check_existing(Path::new("f.txt")).unwrap(),
+            docs.join("f.txt")
+        );
+        // The first root still wins when both have it.
+        fs::write(docs.join("notes.txt"), "x").unwrap();
+        assert_eq!(
+            g.check_existing(Path::new("notes.txt")).unwrap(),
+            t.root.join("notes.txt")
+        );
+        assert_eq!(
+            g.check_existing(Path::new("gone.txt")),
+            Err(ToolError::NotFound("gone.txt".into()))
+        );
+        // A refused match in one root is not skipped for a later one.
+        assert_eq!(
+            g.check_existing(Path::new("link")),
+            Err(ToolError::Refused(OUTSIDE.into()))
         );
     }
 
