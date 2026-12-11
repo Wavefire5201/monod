@@ -156,6 +156,13 @@ impl AgentCtx {
         if let Some(p) = t.allow_private_fetch {
             tool_ctx.net.allow_private = p;
         }
+        // A SearXNG on the LAN is the user's own choice: the one exemption from the
+        // private-address check outside tests.
+        if let Some(u) = &config.search.searxng_url
+            && let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default())
+        {
+            tool_ctx.net.allow_hosts.push(format!("{host}:{port}"));
+        }
         Self {
             router,
             system: system_prompt(&config.profile, &tools.capabilities()),
@@ -1114,6 +1121,7 @@ mod tests {
         config.test.ddg = Some(u("http://127.0.0.1:1"));
         config.test.commons = Some(u("http://127.0.0.1:2"));
         config.test.allow_private_fetch = Some(true);
+        config.search.searxng_url = Some(u("http://192.168.1.5:8888/"));
         let paths = crate::config::Paths {
             config: "/c".into(),
             state: "/s".into(),
@@ -1132,6 +1140,27 @@ mod tests {
         assert_eq!(e.ddg.as_str(), "http://127.0.0.1:1/");
         assert_eq!(e.commons.as_str(), "http://127.0.0.1:2/");
         assert!(a.tool_ctx.net.allow_private);
+        assert_eq!(a.tool_ctx.net.allow_hosts, ["192.168.1.5:8888"]);
+    }
+
+    #[test]
+    fn no_searxng_means_no_exempt_hosts() {
+        let config = Config::default();
+        let paths = crate::config::Paths {
+            config: "/c".into(),
+            state: "/s".into(),
+            cache: "/k".into(),
+            runtime: "/r".into(),
+        };
+        let tool_ctx = ToolCtx::new(
+            Rc::new(crate::tools::FakeRunner::new()),
+            Rc::new(config.clone()),
+            Rc::new(paths),
+        )
+        .unwrap();
+        let router = Router::new(crate::llm::Client::new().unwrap(), config.llm.clone());
+        let a = AgentCtx::new(router, Registry::new(Vec::new()), tool_ctx, &config);
+        assert!(a.tool_ctx.net.allow_hosts.is_empty());
     }
 
     #[test]
