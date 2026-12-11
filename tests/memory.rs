@@ -1,7 +1,8 @@
 //! Memory in turns: recall into the last user message over the real `monod`, the DB profile
 //! kept out of the system prompt, and in process the 150 ms recall deadline. Then the
 //! background writer: queueing on end, eviction and shutdown, slot waits and CPA fallback,
-//! yielding to turns, failed attempts, and a write killed half-way applied once on restart.
+//! yielding to turns, failed attempts, a write killed half-way applied once on restart, and a
+//! restart that keeps every fact, vector, entity, relation, episode and profile row.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "support/fake_llm.rs"]
@@ -864,4 +865,154 @@ async fn idle_poll_picks_up_jobs_from_another_process() {
     drop(s);
     assert!(until(Duration::from_secs(3), || facts(&d) == [NURSE]).await);
     assert_eq!(fake.requests().len(), 1);
+}
+
+const MEI_NURSE: &str = "Mei is a nurse.";
+
+/// The writer's answer for the restart test: the nurse fact, Mei, `Mei sister_of user` and
+/// `people = "Mei (sister)"`.
+fn save_mei() -> Script {
+    let args = json!({
+        "facts": [{"text": MEI_NURSE, "kind": "fact", "entities": ["Mei"]}],
+        "entities": [{"name": "Mei", "kind": "person", "aliases": []}],
+        "relations": [{"subj": "Mei", "pred": "sister_of", "obj": "user", "fact": 0}],
+        "profile": [{"key": "people", "value": "Mei (sister)"}],
+        "episode": "The user said their sister Mei is a nurse.",
+    });
+    Script::tool("save_memory", &args.to_string())
+}
+
+/// Everything the restart must keep, read straight from the file.
+#[derive(Debug, PartialEq)]
+struct Snapshot {
+    facts: Vec<mono::memory::Fact>,
+    entities: Vec<mono::memory::Entity>,
+    relations: Vec<(i64, String, i64, Option<i64>)>,
+    episodes: Vec<(Option<String>, String)>,
+    profile: Vec<(String, String)>,
+    vectors: i64,
+    jobs: Vec<JobStatus>,
+}
+
+fn vec_count(db: &std::path::Path) -> i64 {
+    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    c.query_row("SELECT count(*) FROM facts_vec", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn snapshot(db: &std::path::Path) -> Snapshot {
+    let s = Store::open_reader(db).unwrap();
+    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let mut st = c
+        .prepare("SELECT subj_id, pred, obj_id, fact_id FROM relations ORDER BY id")
+        .unwrap();
+    let relations = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut st = c
+        .prepare("SELECT conv, summary FROM episodes ORDER BY id")
+        .unwrap();
+    let episodes = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    Snapshot {
+        facts: s.list(true).unwrap(),
+        entities: s.entities().unwrap(),
+        relations,
+        episodes,
+        profile: s.profile().unwrap(),
+        vectors: vec_count(db),
+        jobs: s.jobs(&s.job_ids().unwrap()).unwrap(),
+    }
+}
+
+/// Task 13: an explicit remember and a writer pass survive SIGTERM and restart, and the next
+/// turn recalls both facts. The DB profile stays out of the system prompt (N1).
+#[tokio::test]
+async fn restart_keeps_everything() {
+    let remember = json!({"action": "remember", "text": SISTER}).to_string();
+    let first = Fake::start_seq(vec![
+        // The tool's spoken template ends the turn; no second round.
+        Script::tool("memory", &remember),
+        save_mei(),
+    ])
+    .await;
+    let d = spawn_writer(TempDir::new().unwrap(), &first, WRITER);
+    let db = d.state_dir().join("memory.db");
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "remember that my sister is Mei").await;
+    match c.turn().await.last() {
+        Some(ServerMsg::Done { text, .. }) => assert_eq!(text, "I'll remember that."),
+        other => panic!("expected done, got {other:?}"),
+    }
+    end(&mut c, "c1").await;
+    assert!(
+        until(Duration::from_secs(5), || facts(&d).len() == 2
+            && vec_count(&db) == 2
+            && jobs(&d).iter().all(|j| j.done.is_some()))
+        .await,
+        "{:?} vectors {} jobs {:?} reqs {}",
+        facts(&d),
+        vec_count(&db),
+        jobs(&d),
+        first.requests().len()
+    );
+    let before = snapshot(&db);
+    let texts: Vec<&str> = before.facts.iter().map(|f| f.text.as_str()).collect();
+    assert_eq!(texts, [MEI_NURSE, SISTER], "newest first");
+    assert_eq!(
+        before
+            .entities
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["user", "Mei"]
+    );
+    assert_eq!(before.relations.len(), 1);
+    assert_eq!(before.relations[0].1, "sister_of");
+    assert_eq!(before.episodes.len(), 1);
+    assert_eq!(
+        before.profile,
+        [("people".to_owned(), "Mei (sister)".to_owned())]
+    );
+    assert_eq!(before.jobs.len(), 1);
+    drop(c);
+    let dir = stop(d, "-TERM");
+
+    let second = Fake::start(Script::text(&["She's a nurse."])).await;
+    let d = spawn_writer(dir, &second, WRITER);
+    assert_eq!(snapshot(&db_of(&d)), before);
+    let mut c = Client::connect(&d.sock()).await;
+    assert_eq!(status(&mut c).await.memory_facts, 2);
+    // Names Mei: relation words ("sister" → sister_of) don't expand (Task 5 ruling), and the
+    // first recall after a restart is FTS-only while the embedder loads.
+    c.ask("c2", "what does my sister Mei do").await;
+    timings(&c.turn().await);
+    let msgs = messages(&second, 0);
+    let last = content(msgs.last().unwrap());
+    let memories = last
+        .split_once("memories:\n")
+        .unwrap_or_else(|| panic!("no memories: {last}"))
+        .1;
+    assert!(
+        memories.contains(SISTER) && memories.contains(MEI_NURSE),
+        "{last}"
+    );
+    let system = content(&msgs[0]);
+    assert!(
+        !system.contains("people") && !system.contains("Mei"),
+        "{system}"
+    );
+    // Nothing new was written by the restart or the recall.
+    assert_eq!(snapshot(&db_of(&d)), before);
+}
+
+fn db_of(d: &Daemon) -> std::path::PathBuf {
+    d.state_dir().join("memory.db")
 }
