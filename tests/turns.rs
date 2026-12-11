@@ -1145,6 +1145,27 @@ async fn doctor_reports_each_check() {
     assert!(!so.contains(FAKE_KEY) && !text(&out.stderr).contains(FAKE_KEY));
 }
 
+#[tokio::test]
+async fn doctor_warns_about_test_overrides() {
+    let fake = Fake::start(Script::text(&["x"])).await;
+    let d = spawn(&fake, 5.0);
+    let key = d.dir.path().join("cpa.key");
+    write_key(&key, FAKE_KEY, 0o600);
+    write_doctor_config(&d, &fake, &key);
+    let so = text(&d.monoctl(&["doctor"], "").await.stdout);
+    assert!(!so.contains("test overrides"), "{so}");
+    let cfg = d.dir.path().join("config/mono/config.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, base + "[test]\nallow_private_fetch = true\n").unwrap();
+    let out = d.monoctl(&["doctor"], "").await;
+    let so = text(&out.stdout);
+    assert_eq!(
+        line(&so, "test overrides"),
+        "test overrides: warn (config [test] sets allow_private_fetch: test-only overrides are active)",
+        "{so}"
+    );
+}
+
 fn line<'a>(out: &'a str, name: &str) -> &'a str {
     out.lines()
         .find(|l| l.starts_with(&format!("{name}: ")))

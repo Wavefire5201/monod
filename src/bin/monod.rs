@@ -52,6 +52,9 @@ async fn main() -> ExitCode {
     // Screenshots and a browser unit a crashed run left behind, whether or not `screen` is
     // offered now; this process owns no browser yet.
     mono::tools::sweep_screenshots(&paths);
+    for w in config.test_warnings(env_on("MONO_TEST_TOOLS")) {
+        tracing::warn!("{w}");
+    }
     let run = runner();
     mono::tools::stop_leftover_browser(run.as_ref()).await;
     let agent = match agent(&config, &paths, run).await {

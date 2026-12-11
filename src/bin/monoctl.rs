@@ -292,6 +292,8 @@ enum Check {
     /// Optional and absent; does not fail the run.
     Missing(String),
     Fail(String),
+    /// Works, but not as a real install should; does not fail the run.
+    Warn(String),
     /// Neither good nor bad: printed as is (`yes`/`no`).
     Info(&'static str),
 }
@@ -303,6 +305,7 @@ impl std::fmt::Display for Check {
             Self::Ok(s) => ("ok", s),
             Self::Missing(s) => ("missing", s),
             Self::Fail(s) => ("fail", s),
+            Self::Warn(s) => ("warn", s),
         };
         if why.is_empty() {
             f.write_str(word)
@@ -332,6 +335,9 @@ async fn run_checks() -> Vec<(String, Check)> {
                 format!("defaults; no {}", path.display())
             };
             out.push(("config".into(), Check::Ok(shown)));
+            for w in cfg.test_warnings(false) {
+                out.push(("test overrides".into(), Check::Warn(w)));
+            }
             cfg
         }
         Err(e) => {

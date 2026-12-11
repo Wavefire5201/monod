@@ -115,6 +115,35 @@ impl TestOverrides {
         secs.and_then(|s| Duration::try_from_secs_f64(s).ok())
             .unwrap_or(default)
     }
+
+    /// The keys that are set, in declaration order.
+    #[must_use]
+    pub fn set_keys(&self) -> Vec<&'static str> {
+        // Destructured so a new key can't be left out.
+        let Self {
+            confirm_timeout,
+            turn_timeout,
+            open_meteo,
+            geocoding,
+            ddg,
+            commons,
+            hypr_socket,
+            allow_private_fetch,
+        } = self;
+        [
+            ("confirm_timeout", confirm_timeout.is_some()),
+            ("turn_timeout", turn_timeout.is_some()),
+            ("open_meteo", open_meteo.is_some()),
+            ("geocoding", geocoding.is_some()),
+            ("ddg", ddg.is_some()),
+            ("commons", commons.is_some()),
+            ("hypr_socket", hypr_socket.is_some()),
+            ("allow_private_fetch", allow_private_fetch.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(k, set)| set.then_some(k))
+        .collect()
+    }
 }
 
 /// `[llm]`: provider order plus one table per provider.
@@ -535,6 +564,24 @@ mod duration_str {
 }
 
 impl Config {
+    /// What a real run should warn about: `[test]` keys in the config, and test tools
+    /// (`MONO_TEST_TOOLS=1`) when `test_tools`.
+    #[must_use]
+    pub fn test_warnings(&self, test_tools: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let keys = self.test.set_keys();
+        if !keys.is_empty() {
+            out.push(format!(
+                "config [test] sets {}: test-only overrides are active",
+                keys.join(", ")
+            ));
+        }
+        if test_tools {
+            out.push("MONO_TEST_TOOLS=1: test tools are registered".into());
+        }
+        out
+    }
+
     /// Loads a config file. `None` or a missing file gives defaults; `~` is expanded.
     ///
     /// # Errors
@@ -739,6 +786,24 @@ mod tests {
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.toml"))
                 .unwrap();
         assert!(!example.contains("[test]"));
+    }
+
+    #[test]
+    fn test_settings_are_warned_about() {
+        let c = load_str("[test]\nddg = \"http://127.0.0.1:1\"\nturn_timeout = 1\n").unwrap();
+        assert_eq!(c.test.set_keys(), ["turn_timeout", "ddg"]);
+        assert_eq!(
+            c.test_warnings(false),
+            ["config [test] sets turn_timeout, ddg: test-only overrides are active"]
+        );
+        let plain = Config::default();
+        assert!(plain.test.set_keys().is_empty());
+        assert!(plain.test_warnings(false).is_empty());
+        assert_eq!(
+            plain.test_warnings(true),
+            ["MONO_TEST_TOOLS=1: test tools are registered"]
+        );
+        assert_eq!(c.test_warnings(true).len(), 2);
     }
 
     #[test]
