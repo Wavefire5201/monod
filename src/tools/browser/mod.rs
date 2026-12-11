@@ -461,9 +461,13 @@ impl Browser {
         if !ctx.run.exists("xdg-open") {
             return Err(ToolError::Unavailable("xdg-open".into()));
         }
+        let generation = self.session.generation();
         spawn_detached(ctx, None, "open", &["xdg-open".into(), url.to_string()]).await?;
-        *self.last_opened.borrow_mut() = Some(url.clone());
-        self.opened_unread.set(true);
+        // A conversation that ended meanwhile leaves the next one nothing to read.
+        if self.session.generation() == generation {
+            *self.last_opened.borrow_mut() = Some(url.clone());
+            self.opened_unread.set(true);
+        }
         Ok(())
     }
 
@@ -1145,6 +1149,47 @@ mod tests {
                 );
                 // The session itself stays up for the next read.
                 assert!(b.session.is_open());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_action_finishing_after_end_leaves_no_page() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                r.run.yield_each_call();
+                let calls_at_end = std::cell::Cell::new(0);
+                let end_after = |n: usize| {
+                    let (b, r, at) = (&b, &r, &calls_at_end);
+                    async move {
+                        for _ in 0..n {
+                            tokio::task::yield_now().await;
+                        }
+                        b.end_conversation();
+                        at.set(r.run.calls().len());
+                    }
+                };
+                let read = b.call(json!({"action": "read", "url": "example.com"}), &r.ctx);
+                let (out, ()) = tokio::join!(read, end_after(4));
+                out.unwrap();
+                // The read went on past `end`, through its snapshot, and recorded nothing.
+                let after = &r.run.calls()[calls_at_end.get()..];
+                assert!(
+                    after.iter().any(|c| c.contains(&"snapshot".to_owned())),
+                    "{after:?}"
+                );
+                assert!(!b.session.has_page() && b.session.ref_info("e1").is_none());
+                assert!(b.session.page_url().is_none());
+                // An open that finishes after `end` leaves nothing to read.
+                let open = b.call(json!({"action": "open", "url": "a.org/one"}), &r.ctx);
+                let (out, ()) = tokio::join!(open, end_after(0));
+                out.unwrap();
+                assert!(b.last_opened.borrow().is_none() && !b.opened_unread.get());
+                assert_eq!(
+                    b.call(json!({"action": "read"}), &r.ctx).await,
+                    Err(ToolError::BadArgs("which page?".into()))
+                );
             })
             .await;
     }

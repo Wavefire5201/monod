@@ -117,9 +117,18 @@ struct State {
     stream_off: Cell<bool>,
     /// The `agent-browser` daemon's pid when `stream disable` last ran.
     daemon: RefCell<Option<String>>,
+    /// Bumped by [`Session::forget_page`] when a conversation ends.
+    generation: Cell<u64>,
+    /// The generation the running action started under ([`Session::lock`]).
+    action_generation: Cell<u64>,
 }
 
 impl State {
+    /// Whether the running action may record page state: no `end` since it started.
+    fn live(&self) -> bool {
+        self.action_generation.get() == self.generation.get()
+    }
+
     /// No page: its refs and address go.
     fn leave_page(&self) {
         self.refs.borrow_mut().clear();
@@ -182,13 +191,26 @@ impl Session {
     }
 
     /// Waits for the other browser actions to finish; hold the guard for the whole action.
+    /// The action records page state only while no `end` has come since.
     pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.ops.lock().await
+        let guard = self.ops.lock().await;
+        let st = &self.state;
+        st.action_generation.set(st.generation.get());
+        guard
     }
 
-    /// Forgets the page and its refs; the session stays up. Actions then need a new `read`.
+    /// Changes on every [`Self::forget_page`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.state.generation.get()
+    }
+
+    /// Forgets the page and its refs; the session stays up. Actions then need a new `read`,
+    /// and one still running records nothing.
     pub fn forget_page(&self) {
-        self.state.leave_page();
+        let st = &self.state;
+        st.generation.set(st.generation.get() + 1);
+        st.leave_page();
     }
 
     /// Whether this process's browser session is up.
@@ -346,7 +368,9 @@ impl Session {
         let before = self.refused();
         match self.ab(ctx, &["open", url.as_str()], AB_TIMEOUT).await {
             Ok(_) => {
-                self.state.page.set(true);
+                if self.state.live() {
+                    self.state.page.set(true);
+                }
                 Ok(())
             }
             Err(ToolError::Failed(_)) if self.refused() > before => {
@@ -369,8 +393,10 @@ impl Session {
         let refusal = match url.scheme() {
             "http" | "https" => match check_url(&ctx.net, &url).await {
                 Ok(_) => {
-                    self.state.page.set(true);
-                    *self.state.url.borrow_mut() = Some(url.clone());
+                    if self.state.live() {
+                        self.state.page.set(true);
+                        *self.state.url.borrow_mut() = Some(url.clone());
+                    }
                     return Ok(Some(url));
                 }
                 Err(ToolError::Refused(m)) => m,
@@ -409,7 +435,9 @@ impl Session {
     async fn snap(&self, ctx: &ToolCtx, args: &[&str]) -> Result<String, ToolError> {
         let raw = self.ab(ctx, args, AB_TIMEOUT).await?;
         let snap: Snapshot = parse_reply(&raw)?;
-        *self.state.refs.borrow_mut() = snap.refs;
+        if self.state.live() {
+            *self.state.refs.borrow_mut() = snap.refs;
+        }
         Ok(snap.snapshot)
     }
 
