@@ -4,6 +4,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -131,12 +132,20 @@ fn hash_vector(text: &str) -> Vector {
     normalized(v)
 }
 
-/// `v` scaled to unit length; a zero vector stays zero.
+/// `v` scaled to unit length. A zero vector stays zero, and so does one with a NaN or
+/// infinite component.
 fn normalized(mut v: Vector) -> Vector {
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if !v.iter().all(|x| x.is_finite()) {
+        return [0.0; DIM];
+    }
+    // f64, so squares of large components can't overflow.
+    let n = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
     if n > 0.0 {
         for x in &mut v {
-            *x /= n;
+            #[allow(clippy::cast_possible_truncation, reason = "|x / n| <= 1")]
+            {
+                *x = (f64::from(*x) / n) as f32;
+            }
         }
     }
     v
@@ -264,6 +273,9 @@ fn file_url(base: &Url, spec: &ModelSpec, f: &ModelFile) -> Result<Url, MemoryEr
     Ok(url)
 }
 
+/// Numbers `.part` files within this process.
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Removes a `.part` file on drop unless it was renamed into place.
 struct Part<'a>(&'a Path, bool);
 
@@ -282,11 +294,21 @@ async fn download(
     f: &ModelFile,
 ) -> Result<(), MemoryError> {
     let model = |what: String| MemoryError::Model(format!("{}: {what}", f.name));
+    // Unique per process and call, and created exclusively, so concurrent fetches into the
+    // same directory never share a `.part` file.
     let mut part_name = dest.as_os_str().to_owned();
-    part_name.push(".part");
+    part_name.push(format!(
+        ".{}.{}.part",
+        std::process::id(),
+        PART_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let part_path = PathBuf::from(part_name);
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .map_err(|e| io("creating", &part_path, &e))?;
     let mut part = Part(&part_path, false);
-    let mut out = std::fs::File::create(part.0).map_err(|e| io("creating", part.0, &e))?;
     let mut resp = http
         .get(url)
         .send()
@@ -323,11 +345,13 @@ async fn download(
 }
 
 /// Downloads `spec` into `dir` from `{base}/{repo}/resolve/{revision}/{file}`, skipping files
-/// already there and verified. Each body streams to `<file>.part` while it is hashed; the
-/// size and SHA-256 are checked before the rename, and a failed file leaves no `.part`.
+/// already there and verified. Each body streams to a unique `<file>.<pid>.<n>.part`, created
+/// exclusively, while it is hashed; the size and SHA-256 are checked before the rename, and a
+/// failed file leaves no `.part`. Concurrent runs never share a `.part`; the last rename wins.
 ///
-/// Redirects follow `http`'s policy (Hugging Face answers with a CDN redirect). The writes
-/// are small sync writes: only `monoctl` calls this, never monod.
+/// Redirects follow `http`'s policy (Hugging Face answers with a CDN redirect; monoctl uses
+/// [`download_redirect_policy`]). The writes are small sync writes: only `monoctl` calls
+/// this, never monod.
 ///
 /// # Errors
 /// [`MemoryError::Model`] for a network failure, a bad status, or a size or hash mismatch;
@@ -347,6 +371,20 @@ pub async fn fetch_model(
         download(http, file_url(base, spec, f)?, &dest, f).await?;
     }
     Ok(())
+}
+
+/// Redirect policy for model downloads: at most 10 hops, each to an `https` URL.
+#[must_use]
+pub fn download_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.url().scheme() != "https" {
+            attempt.error("refusing a redirect to a non-https URL")
+        } else if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 /// `MemAvailable` in MB from `/proc/meminfo` text.
@@ -718,6 +756,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn slot_ram_gate_boundary() {
+        let (loader, _, _) = counting_loader(false);
+        let slot = EmbedderSlot::new(loader, Box::new(|| Some(MIN_RAM_MB - 1)), IDLE_UNLOAD);
+        assert!(slot.get().is_none());
+        assert_eq!(slot.loads(), 0);
+        let (loader, _, _) = counting_loader(false);
+        let slot = EmbedderSlot::new(loader, Box::new(|| Some(MIN_RAM_MB)), IDLE_UNLOAD);
+        assert!(slot.get().is_none());
+        assert_eq!(slot.loads(), 1);
+        settle(&slot).await;
+        assert!(slot.is_loaded());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slot_idle_unload_frees_the_model() {
+        let (loader, _, _) = counting_loader(false);
+        let slot = EmbedderSlot::new(loader, Box::new(|| Some(4096)), IDLE_UNLOAD);
+        assert!(slot.get().is_none());
+        settle(&slot).await;
+        let weak = Arc::downgrade(&slot.get().unwrap());
+        assert!(weak.upgrade().is_some());
+        tokio::time::advance(IDLE_UNLOAD + Duration::from_secs(1)).await;
+        slot.tick();
+        assert!(weak.upgrade().is_none(), "the slot still holds the model");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn slot_refuses_low_ram() {
         let (loader, calls, _) = counting_loader(false);
         let slot = EmbedderSlot::new(loader, Box::new(|| Some(900)), IDLE_UNLOAD);
@@ -849,6 +914,48 @@ mod tests {
         }
     }
 
+    /// Returns NaN vectors.
+    struct Nan;
+
+    impl Embedder for Nan {
+        fn name(&self) -> &'static str {
+            "nan"
+        }
+        fn embed(&self, texts: &[&str]) -> Vec<Vector> {
+            vec![[f32::NAN; DIM]; texts.len()]
+        }
+    }
+
+    #[test]
+    fn non_finite_vectors_are_refused() {
+        assert_eq!(normalized([f32::NAN; DIM]), [0.0; DIM]);
+        let mut inf = [0.5; DIM];
+        inf[3] = f32::INFINITY;
+        assert_eq!(normalized(inf), [0.0; DIM]);
+        let mut huge = [f32::MAX; DIM];
+        huge[0] = 1.0;
+        assert!(normalized(huge).iter().all(|x| x.is_finite()));
+
+        let mut s = Store::open_in_memory().unwrap();
+        let id = fact(&mut s, "Prefers tea");
+        let err = s.put_vec(id, "nan", &[f32::NAN; DIM]).unwrap_err();
+        assert!(matches!(err, MemoryError::Invalid(_)), "{err:?}");
+        let ok = HashEmbedder.embed(&["tea"])[0];
+        assert!(matches!(
+            s.put_vecs("x", &[(id, ok), (id, inf)]),
+            Err(MemoryError::Invalid(_))
+        ));
+        assert!(matches!(
+            backfill(&mut s, &Nan),
+            Err(MemoryError::Invalid(_))
+        ));
+        let n: i64 = s
+            .conn()
+            .query_row("SELECT count(*) FROM facts_vec", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
     #[test]
     fn backfill_rejects_short_output() {
         let mut s = Store::open_in_memory().unwrap();
@@ -938,6 +1045,24 @@ mod tests {
                 get(|State(f): State<Arc<Fake>>| async move { body(&f, vec![b'x'; 200_000]) }),
             )
             .route(
+                "/org/slow/resolve/rev1/a.json",
+                get(|State(f): State<Arc<Fake>>| async move { body(&f, A.to_vec()) }),
+            )
+            // Streams in small delayed chunks so concurrent fetches interleave.
+            .route(
+                "/org/slow/resolve/rev1/b.bin",
+                get(|State(f): State<Arc<Fake>>| async move {
+                    use futures_util::StreamExt as _;
+                    f.hits.fetch_add(1, Ordering::SeqCst);
+                    let chunks = B.chunks(5_000).map(axum::body::Bytes::from_static);
+                    let s = futures_util::stream::iter(chunks).then(|c| async move {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        Ok::<_, std::convert::Infallible>(c)
+                    });
+                    axum::body::Body::from_stream(s).into_response()
+                }),
+            )
+            .route(
                 "/org/missing/resolve/rev1/a.json",
                 get(|| async { StatusCode::NOT_FOUND }),
             )
@@ -997,6 +1122,46 @@ mod tests {
             assert!(matches!(err, MemoryError::Model(_)), "{repo}: {err:?}");
             assert!(names(&dir).is_empty(), "{repo}: {:?}", names(&dir));
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_fetches_use_their_own_part_files() {
+        let (_, base) = serve().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("models/slow");
+        let slow = spec("org/slow");
+        let http = client();
+        let (a, b) = tokio::join!(
+            fetch_model(&http, &base, &dir, &slow),
+            fetch_model(&http, &base, &dir, &slow),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert!(model_verified(&dir, &slow).unwrap());
+        assert_eq!(names(&dir), ["a.json", "b.bin"]);
+    }
+
+    #[tokio::test]
+    async fn download_policy_refuses_plain_http_hops() {
+        let (_, base) = serve().await;
+        crate::llm::install_crypto();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(download_redirect_policy())
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tiny");
+        // The base may be http (tests); the hop to http://localhost is refused.
+        let err = fetch_model(&http, &base, &dir, &spec("org/tiny"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::Model(_)), "{err:?}");
+        assert!(names(&dir).is_empty());
+        // A direct http base with no hop still works.
+        fetch_model(&http, &base, &dir, &spec("org/slow"))
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -1139,5 +1304,36 @@ mod tests {
         assert!(dot(&v[0], &v[1]) > dot(&v[0], &v[2]));
         // One text at a time: the tokenizer's rayon pool never starts.
         assert_eq!(t2, t0);
+    }
+
+    /// RSS through a load, idle unload and reload cycle of the real model, for the RAM budget.
+    /// Run with `cargo nextest run --run-ignored only potion_slot_rss_cycle --no-capture`.
+    #[tokio::test]
+    #[ignore = "needs the real model in ~/.cache/mono/models"]
+    async fn potion_slot_rss_cycle() {
+        let dir = model_dir(&Paths::from_env().unwrap(), POTION.name);
+        assert!(
+            model_present(&dir, &POTION),
+            "run monoctl memory fetch-model"
+        );
+        let loader: Loader =
+            Box::new(move || Ok(Arc::new(Potion::load(&dir)?) as Arc<dyn Embedder>));
+        // Zero idle: every tick unloads.
+        let slot = EmbedderSlot::new(loader, Box::new(system_mem_available_mb), Duration::ZERO);
+        let rss = crate::state::rss_mb;
+        let mut seen = vec![("start", rss())];
+        for round in ["first", "second"] {
+            assert!(slot.get().is_none());
+            settle(&slot).await;
+            let e = slot.get().unwrap();
+            assert_eq!(e.embed(&["Mei lives in Lisbon"]).len(), 1);
+            drop(e);
+            seen.push((round, rss()));
+            slot.tick();
+            assert!(!slot.is_loaded());
+            seen.push(("unloaded", rss()));
+        }
+        eprintln!("potion slot rss MB: {seen:?}, threads {}", threads());
+        assert_eq!(slot.loads(), 2);
     }
 }

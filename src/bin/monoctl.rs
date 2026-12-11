@@ -306,7 +306,9 @@ fn memory(args: &[String]) -> ExitCode {
 /// only download path: monod never fetches it. Does nothing when the files are already there
 /// and verified.
 fn fetch_model() -> Result<(), String> {
-    use mono::memory::embed::{HF_BASE, POTION, fetch_model, model_dir, model_verified};
+    use mono::memory::embed::{
+        HF_BASE, POTION, download_redirect_policy, fetch_model, model_dir, model_verified,
+    };
     let paths = Paths::from_env().map_err(|e| e.to_string())?;
     let dir = model_dir(&paths, POTION.name);
     let print = || {
@@ -321,8 +323,10 @@ fn fetch_model() -> Result<(), String> {
         return Ok(());
     }
     mono::llm::install_crypto();
-    // Its own client: redirects to the CDN, and a read timeout instead of a total one.
+    // Its own client: https-only redirects to the CDN, and a read timeout instead of a
+    // total one.
     let http = reqwest::Client::builder()
+        .redirect(download_redirect_policy())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
         .build()

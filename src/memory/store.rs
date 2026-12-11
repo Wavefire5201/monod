@@ -553,7 +553,7 @@ impl Store {
     /// or unknown fact gets nothing; returns whether it was stored.
     ///
     /// # Errors
-    /// SQLite fails.
+    /// The vector has a NaN or infinite component, or SQLite fails.
     pub fn put_vec(&mut self, id: i64, model: &str, v: &Vector) -> Result<bool, MemoryError> {
         Ok(self.put_vecs(model, &[(id, *v)])? == 1)
     }
@@ -561,8 +561,13 @@ impl Store {
     /// [`Store::put_vec`] for many facts in one transaction; returns how many were stored.
     ///
     /// # Errors
-    /// SQLite fails.
+    /// A vector has a NaN or infinite component (nothing is stored), or SQLite fails.
     pub fn put_vecs(&mut self, model: &str, rows: &[(i64, Vector)]) -> Result<usize, MemoryError> {
+        if let Some((id, _)) = rows.iter().find(|(_, v)| !v.iter().all(|x| x.is_finite())) {
+            return Err(MemoryError::Invalid(format!(
+                "non-finite vector for fact {id}"
+            )));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
