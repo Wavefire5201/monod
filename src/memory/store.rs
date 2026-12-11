@@ -712,6 +712,32 @@ mod tests {
     }
 
     #[test]
+    fn newer_schema_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let mut s = Store::open(&path).unwrap();
+        s.conn().pragma_update(None, "user_version", 2).unwrap();
+        drop(s);
+        assert!(matches!(Store::open(&path), Err(MemoryError::Invalid(_))));
+    }
+
+    #[test]
+    fn reader_refuses_other_schema_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let mut w = Store::open(&path).unwrap();
+        for v in [0, 2] {
+            w.conn().pragma_update(None, "user_version", v).unwrap();
+            assert!(
+                matches!(Store::open_reader(&path), Err(MemoryError::Invalid(_))),
+                "version {v}"
+            );
+        }
+        w.conn().pragma_update(None, "user_version", 1).unwrap();
+        Store::open_reader(&path).unwrap();
+    }
+
+    #[test]
     fn supersede_keeps_history() {
         let mut s = Store::open_in_memory().unwrap();
         let old = s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
