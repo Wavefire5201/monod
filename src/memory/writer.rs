@@ -778,7 +778,11 @@ fn without_secrets(
     let profile = out
         .profile
         .into_iter()
-        .filter(|p| !p.value.as_deref().is_some_and(&mut secret))
+        .filter(|p| {
+            !p.value
+                .as_deref()
+                .is_some_and(|v| secret(v) || names_the_user(v))
+        })
         .collect();
     let episode = episode.filter(|e| !secret(e) && !names_the_user(e));
     let entities = entities
@@ -2186,6 +2190,11 @@ mod tests {
             kind: EntityKind::Person,
             aliases: vec!["Sam".into()],
         });
+        // A profile value is no way around it either.
+        o.profile.push(OutProfile {
+            key: ProfileKey::People,
+            value: Some("The user goes by Sam; sister Mei.".into()),
+        });
         let v = validate(o, &input(&[(7, "Mei lives in Porto.")])).unwrap();
         assert_eq!(v.facts.len(), 1);
         assert!(
@@ -2193,6 +2202,8 @@ mod tests {
                 .iter()
                 .all(|e| !e.name.eq_ignore_ascii_case("user"))
         );
+        assert_eq!(v.profile.len(), 1, "{:?}", v.profile);
+        assert_eq!(v.profile[0].key, ProfileKey::Location);
     }
 
     #[test]
