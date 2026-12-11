@@ -549,12 +549,14 @@ pub fn parse_reply(tool_args: Option<&str>, text: &str) -> Result<WriterOutput, 
     Err(WriterError::Parse("no JSON object".into()))
 }
 
-/// [`WriterOutput`] from an object. A fact without `kind` is a `fact`: CPA's model sometimes
-/// drops it although the schema requires it.
+/// [`WriterOutput`] from an object. A fact without `kind` is a `fact` and an entity without
+/// one a `thing`: CPA's model sometimes drops it although the schema requires it.
 fn from_object(mut v: Value) -> Result<WriterOutput, WriterError> {
-    if let Some(facts) = v.get_mut("facts").and_then(Value::as_array_mut) {
-        for f in facts.iter_mut().filter_map(Value::as_object_mut) {
-            f.entry("kind").or_insert_with(|| json!("fact"));
+    for (list, kind) in [("facts", "fact"), ("entities", "thing")] {
+        if let Some(items) = v.get_mut(list).and_then(Value::as_array_mut) {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                item.entry("kind").or_insert_with(|| json!(kind));
+            }
         }
     }
     serde_json::from_value(v).map_err(|e| parse_error(&e))
@@ -2103,6 +2105,25 @@ mod tests {
             assert_eq!(out.facts[0].kind, FactKind::Fact);
             assert_eq!(out.facts[0].text, good().facts[0].text);
         }
+    }
+
+    #[test]
+    fn an_entity_without_kind_is_a_thing() {
+        let mut v = serde_json::to_value(good()).unwrap();
+        v["entities"][0].as_object_mut().unwrap().remove("kind");
+        let args = v.to_string();
+        for (tool, text) in [(Some(args.as_str()), ""), (None, args.as_str())] {
+            let out = parse_reply(tool, text).unwrap();
+            assert_eq!(out.entities[0].kind, EntityKind::Thing);
+            assert_eq!(out.entities[0].name, good().entities[0].name);
+        }
+        // A relation without its fact index still refuses everything.
+        let mut v = serde_json::to_value(good()).unwrap();
+        v["relations"][0].as_object_mut().unwrap().remove("fact");
+        assert!(matches!(
+            parse_reply(Some(&v.to_string()), ""),
+            Err(WriterError::Parse(_))
+        ));
     }
 
     #[test]
