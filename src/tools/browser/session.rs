@@ -193,11 +193,16 @@ impl Session {
         self.state.refs.borrow().get(r).cloned()
     }
 
+    /// The page [`Self::guard_url`] last passed.
+    #[must_use]
+    pub fn page_url(&self) -> Option<Url> {
+        self.state.url.borrow().clone()
+    }
+
     /// The host of the page [`Self::guard_url`] last passed.
     #[must_use]
     pub fn page_host(&self) -> Option<String> {
-        let url = self.state.url.borrow();
-        url.as_ref()?.host_str().map(str::to_owned)
+        self.page_url()?.host_str().map(str::to_owned)
     }
 
     /// Starts the browser unless this process's unit is already up, then resets the idle

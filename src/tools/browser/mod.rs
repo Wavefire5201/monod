@@ -49,6 +49,8 @@ const NOT_OPEN: &str = "The agent browser isn't open.";
 const BLANK: &str = "Went back to an empty page.";
 /// Longest result of a page action: what history keeps of a tool result (spec §8).
 const ACT_MAX: usize = 1_500;
+/// Longest address line in a page result.
+const URL_MAX: usize = 200;
 /// How far one `scroll` goes, in pixels.
 const SCROLL_PX: &str = "600";
 /// Most digits in a ref (`e12345`).
@@ -56,18 +58,21 @@ const REF_DIGITS: usize = 5;
 /// Roles whose click may submit something.
 const SUBMIT_ROLES: [&str; 2] = ["button", "menuitem"];
 /// Words (whole, any case) that make a button's click ask first: it may send, pay, sign in,
-/// delete or book. The last three are the one-word spellings of "sign up", "sign in", "log in".
-const SUBMIT_WORDS: [&str; 24] = [
+/// delete, book or register. Phrases match as consecutive words.
+const SUBMIT_WORDS: [&str; 28] = [
     "submit",
     "send",
     "buy",
     "order",
     "pay",
     "checkout",
+    "check out",
     "purchase",
     "subscribe",
+    "unsubscribe",
     "sign up",
     "sign in",
+    "sign out",
     "log in",
     "post",
     "publish",
@@ -79,6 +84,7 @@ const SUBMIT_WORDS: [&str; 24] = [
     "transfer",
     "book",
     "reserve",
+    "register",
     "signup",
     "signin",
     "login",
@@ -178,13 +184,22 @@ fn search_url(ctx: &ToolCtx, query: &str) -> Result<Url, ToolError> {
     web_url(url.as_str()).map_err(|_| bad())
 }
 
-/// The page element `prepare` resolved from the last snapshot, stored under [`RESOLVED`].
-/// Role and name are page text.
+/// What `prepare` resolved, stored under [`RESOLVED`]: the page's host, and the element's
+/// role and name when the last snapshot knows the ref (all three are page text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Target {
-    role: String,
-    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     host: String,
+}
+
+impl Target {
+    /// The element's role and name, when the ref was in the last snapshot.
+    fn element(&self) -> Option<(&str, &str)> {
+        Some((self.role.as_deref()?, self.name.as_deref()?))
+    }
 }
 
 fn resolved(args: &Value) -> Option<Target> {
@@ -228,9 +243,11 @@ fn spoken_host(host: &str) -> String {
     }
 }
 
-/// `title`, `url` and `snapshot`, cut at `max` characters.
+/// `title`, `url` (at most [`URL_MAX`] characters, so the snapshot keeps its room) and
+/// `snapshot`, cut at `max` characters.
 fn page_text(title: &str, here: &Url, snapshot: &str, max: usize) -> String {
-    let text = format!("{}\n{here}\n\n{snapshot}", single_line(title, TITLE_MAX));
+    let url: String = here.as_str().chars().take(URL_MAX).collect();
+    let text = format!("{}\n{url}\n\n{snapshot}", single_line(title, TITLE_MAX));
     text.chars().take(max).collect()
 }
 
@@ -311,15 +328,20 @@ impl Browser {
         Ok(true)
     }
 
-    /// Refuses when the ref no longer names what the question named: the page changed
-    /// between `prepare` and the answer.
+    /// Refuses when the page is on another host than the question named, or the ref no
+    /// longer names the element it named: the page changed between `prepare` and the answer.
     fn same_target(&self, r: &str, target: Option<&Target>) -> Result<(), ToolError> {
         let Some(t) = target else {
             return Ok(());
         };
-        match self.session.ref_info(r) {
-            Some(i) if i.role == t.role && i.name == t.name => Ok(()),
-            _ => Err(ToolError::Failed("the page changed; read it again".into())),
+        let changed = || Err(ToolError::Failed("the page changed; read it again".into()));
+        if self.session.page_host().unwrap_or_default() != t.host {
+            return changed();
+        }
+        match (t.element(), self.session.ref_info(r)) {
+            (None, _) => Ok(()),
+            (Some((role, name)), Some(i)) if i.role == role && i.name == name => Ok(()),
+            _ => changed(),
         }
     }
 
@@ -363,14 +385,15 @@ impl Browser {
             return Ok(spoken(NOT_OPEN.into()));
         }
         self.same_target(&r, target)?;
+        let before = self.session.page_url();
+        // Page script may navigate on input: the fill is guarded like any action, and a
+        // fill that moved the page is not submitted.
         let fill = ["fill", &format!("@{r}"), "--", text];
-        let here = if a.submit == Some(true) {
-            self.session.ab(ctx, &fill, session::AB_TIMEOUT).await?;
-            self.session.act(ctx, &["press", "Enter"]).await?
-        } else {
-            // Page script may navigate on input too.
-            self.session.act(ctx, &fill).await?
-        };
+        let here = self.session.act(ctx, &fill).await?;
+        if a.submit != Some(true) || here.is_none() || here != before {
+            return self.settled(ctx, here).await;
+        }
+        let here = self.session.act(ctx, &["press", "Enter"]).await?;
         self.settled(ctx, here).await
     }
 
@@ -488,11 +511,11 @@ impl Tool for Browser {
         if action != "click" {
             return self.tier(action);
         }
-        let submit = |t: &Target| {
-            SUBMIT_ROLES.iter().any(|r| t.role.eq_ignore_ascii_case(r)) && submits(&t.name)
+        let submit = |role: &str, name: &str| {
+            SUBMIT_ROLES.iter().any(|r| role.eq_ignore_ascii_case(r)) && submits(name)
         };
-        Some(match resolved(args) {
-            Some(t) if !submit(&t) => Tier::Act,
+        Some(match resolved(args).as_ref().and_then(Target::element) {
+            Some((role, name)) if !submit(role, name) => Tier::Act,
             _ => Tier::Confirm,
         })
     }
@@ -512,7 +535,11 @@ impl Tool for Browser {
                 single_line(str_arg(args, "query").unwrap_or_default(), LABEL_MAX)
             ),
             Some("read") => "Reading the page".into(),
-            Some("click") => match resolved(args).map(|t| label_name(&t.name)) {
+            Some("click") => match resolved(args)
+                .as_ref()
+                .and_then(Target::element)
+                .map(|(_, name)| label_name(name))
+            {
                 Some(n) if !n.is_empty() => format!("Clicking {n}"),
                 _ => "Clicking".into(),
             },
@@ -538,13 +565,17 @@ impl Tool for Browser {
                 format!("Search the web for \"{q}\"{more} in your browser?")
             }
             (Some("read"), Some(p)) => format!("Read the page at {p}?"),
-            (Some("click"), _) => match resolved(args) {
-                Some(t) => {
-                    let what = quoted(&t.name, QUOTE_MAX).unwrap_or_else(|| "that".into());
-                    format!("Click {what} on {}?", spoken_host(&t.host))
+            (Some("click"), _) => {
+                let t = resolved(args);
+                let host = spoken_host(t.as_ref().map_or("", |t| &t.host));
+                match t.as_ref().and_then(Target::element) {
+                    Some((_, name)) => {
+                        let what = quoted(name, QUOTE_MAX).unwrap_or_else(|| "that".into());
+                        format!("Click {what} on {host}?")
+                    }
+                    None => format!("Click an element I haven't seen on {host}?"),
                 }
-                None => "Click that on the page?".into(),
-            },
+            }
             (Some("type"), _) => {
                 let text = quoted(str_arg(args, "text").unwrap_or_default(), QUOTE_MAX)
                     .unwrap_or_else(|| "that".into());
@@ -553,13 +584,16 @@ impl Tool for Browser {
                 } else {
                     ""
                 };
-                let into = resolved(args).map_or_else(
-                    || "the page".into(),
-                    |t| {
-                        let field = quoted(&t.name, QUOTE_MAX).unwrap_or_else(|| "a field".into());
-                        format!("{field} on {}", spoken_host(&t.host))
-                    },
-                );
+                let t = resolved(args);
+                let host = t.as_ref().map(|t| spoken_host(&t.host));
+                let into = match (t.as_ref().and_then(Target::element), host) {
+                    (Some((_, name)), Some(host)) => {
+                        let field = quoted(name, QUOTE_MAX).unwrap_or_else(|| "a field".into());
+                        format!("{field} on {host}")
+                    }
+                    (None, Some(host)) => format!("a field I haven't seen on {host}"),
+                    (_, None) => "the page".into(),
+                };
                 format!("Type {text} into {into}{and_submit}?")
             }
             _ => "Do that in the browser?".into(),
@@ -585,8 +619,8 @@ impl Tool for Browser {
         })
     }
 
-    // `click` and `type` look their ref up in the last snapshot; an unknown ref resolves to
-    // nothing, which makes the call ask.
+    // `click` and `type` look their ref up in the last snapshot. An unknown ref resolves to
+    // the page's host only, which makes the call ask; with no page nothing is resolved.
     fn prepare<'a>(&'a self, mut args: Value, _ctx: &'a ToolCtx) -> PrepFuture<'a> {
         Box::pin(async move {
             strip_resolved(&mut args);
@@ -594,10 +628,11 @@ impl Tool for Browser {
                 return Ok(args);
             }
             let r = element_ref(str_arg(&args, "ref"))?;
-            let found = self.session.ref_info(&r).map(|i| Target {
-                role: i.role,
-                name: i.name,
-                host: self.session.page_host().unwrap_or_default(),
+            let info = self.session.ref_info(&r);
+            let found = self.session.page_host().map(|host| Target {
+                role: info.as_ref().map(|i| i.role.clone()),
+                name: info.map(|i| i.name),
+                host,
             });
             if let (Some(t), Some(m)) = (found, args.as_object_mut()) {
                 let t = serde_json::to_value(t).map_err(|e| ToolError::Failed(e.to_string()))?;
@@ -1444,7 +1479,8 @@ mod tests {
                     a[RESOLVED],
                     json!({"role": "button", "name": "Buy now", "host": "example.com"})
                 );
-                // An unknown ref resolves to nothing, even if the arguments carried something.
+                // An unknown ref resolves to the page's host only, whatever the arguments
+                // carried.
                 let a = prepared(
                     &b,
                     &r,
@@ -1452,8 +1488,19 @@ mod tests {
                         RESOLVED: {"role": "link", "name": "x", "host": "a.org"}}),
                 )
                 .await;
-                assert!(a.get(RESOLVED).is_none(), "{a}");
+                assert_eq!(a[RESOLVED], json!({"host": "example.com"}), "{a}");
                 assert_eq!(b.tier_for("click", &a), Some(Tier::Confirm));
+                // With no page there is nothing to resolve.
+                let fresh = Browser::default();
+                let a = fresh
+                    .prepare(json!({"action": "click", "ref": "e1"}), &r.ctx)
+                    .await
+                    .unwrap();
+                assert!(a.get(RESOLVED).is_none(), "{a}");
+                assert_eq!(
+                    fresh.confirm_question(&a),
+                    "Click an element I haven't seen on the page?"
+                );
                 // Typing always asks, into any field.
                 for element in ["e1", "e2", "e999"] {
                     let a = prepared(
@@ -1503,6 +1550,10 @@ mod tests {
             "Transfer",
             "Book a table",
             "Reserve",
+            "Check out",
+            "Sign out",
+            "Register",
+            "Unsubscribe",
         ] {
             assert_eq!(tier("button", name), Tier::Confirm, "{name}");
         }
@@ -1513,6 +1564,9 @@ mod tests {
             "Repost",
             "Sender info",
             "Bookmarks",
+            "Check availability",
+            "Sign",
+            "Out of stock",
             "Next",
             "",
         ] {
@@ -1635,6 +1689,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ref_now_on_another_site_is_not_clicked() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = on_page(INJECTED).await;
+                let known = prepared(&b, &r, json!({"action": "click", "ref": "e3"})).await;
+                let unknown = prepared(&b, &r, json!({"action": "click", "ref": "e9"})).await;
+                // Same refs, same names, another origin.
+                r.run
+                    .script_when("env", "url", session::testing::ok("https://a.org/\n"));
+                b.session.guard_url(&r.ctx).await.unwrap();
+                b.session.snapshot(&r.ctx).await.unwrap();
+                assert_eq!(b.session.ref_info("e3").unwrap().name, "Send");
+                let n = r.run.calls().len();
+                for a in [known, unknown] {
+                    let err = b.call(a, &r.ctx).await;
+                    assert!(matches!(err, Err(ToolError::Failed(_))), "{err:?}");
+                }
+                assert!(
+                    !r.run.calls()[n..]
+                        .iter()
+                        .any(|c| c.contains(&"click".to_owned())),
+                    "{:?}",
+                    r.run.calls()
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_address_line_is_capped() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = on_page(session::testing::SNAPSHOT).await;
+                let long = format!("https://example.com/{}", "a".repeat(400));
+                r.run
+                    .script_when("env", "url", session::testing::ok(&format!("{long}\n")));
+                let out = b.call(json!({"action": "scroll"}), &r.ctx).await.unwrap();
+                let lines: Vec<&str> = out.text.lines().collect();
+                assert_eq!(lines[1].chars().count(), 200, "{}", lines[1]);
+                assert!(long.starts_with(lines[1]));
+                assert_eq!(lines[3], "- paragraph", "{}", out.text);
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn click_lands_on_private_page_refused() {
         LocalSet::new()
             .run_until(async {
@@ -1701,7 +1801,11 @@ mod tests {
                 )
                 .await;
                 let out = b.call(a, &r.ctx).await.unwrap();
-                let mut want = vec![r.is_active(), r.ab(&["fill", "@e2", "--", "red panda"])];
+                let mut want = vec![
+                    r.is_active(),
+                    r.ab(&["fill", "@e2", "--", "red panda"]),
+                    r.ab(&["get", "url"]),
+                ];
                 want.extend(act_calls(&r, &["press", "Enter"])[1..].to_vec());
                 assert_eq!(r.run.calls()[n..], want);
                 assert!(out.bulk);
@@ -1721,6 +1825,48 @@ mod tests {
                     r.run.calls()[n..],
                     act_calls(&r, &["fill", "@e2", "--", "--json -x"])
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_fill_that_navigates_is_not_submitted() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = on_page(INJECTED).await;
+                let n = r.run.calls().len();
+                let a = prepared(
+                    &b,
+                    &r,
+                    json!({"action": "type", "ref": "e2", "text": "hi", "submit": true}),
+                )
+                .await;
+                r.run.script_when(
+                    "env",
+                    "url",
+                    session::testing::ok("https://example.com/next\n"),
+                );
+                let out = b.call(a.clone(), &r.ctx).await.unwrap();
+                assert_eq!(
+                    r.run.calls()[n..],
+                    act_calls(&r, &["fill", "@e2", "--", "hi"])
+                );
+                assert!(
+                    out.text.contains("https://example.com/next"),
+                    "{}",
+                    out.text
+                );
+                // A fill that lands somewhere private is refused before any Enter.
+                let (b, r) = on_page(INJECTED).await;
+                let a = prepared(&b, &r, a).await;
+                r.run.script_when(
+                    "env",
+                    "url",
+                    session::testing::ok("http://127.0.0.1:8095/\n"),
+                );
+                let err = b.call(a, &r.ctx).await;
+                assert_eq!(err, Err(ToolError::Refused(PRIVATE.into())));
+                assert!(!r.run.calls().contains(&r.ab(&["press", "Enter"])));
             })
             .await;
     }
@@ -1819,13 +1965,16 @@ mod tests {
                 );
                 assert_eq!(
                     ask(json!({"action": "click", "ref": "e999"})).await,
-                    ("Click that on the page?".into(), "Clicking".into())
+                    (
+                        "Click an element I haven't seen on example.com?".into(),
+                        "Clicking".into()
+                    )
                 );
                 assert_eq!(
                     ask(json!({"action": "type", "ref": "e999", "text": "hi"}))
                         .await
                         .0,
-                    "Type \"hi\" into the page?"
+                    "Type \"hi\" into a field I haven't seen on example.com?"
                 );
             })
             .await;
