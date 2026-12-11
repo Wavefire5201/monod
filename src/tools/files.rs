@@ -98,6 +98,10 @@ const NOT_TEXT: &str = "That file isn't text.";
 const TOO_BIG: &str = "That file is too big to read.";
 /// Refusal for a directory, fifo or device where a file was meant.
 const NOT_A_FILE: &str = "That isn't a file I can use.";
+/// Extensions `write` creates or appends to, lowercase.
+const TEXT_KINDS: [&str; 5] = ["txt", "md", "csv", "json", "log"];
+/// Refusal for a `write` to anything but a text file.
+const TEXT_ONLY: &str = "I can only save text files.";
 /// Refusal for a write onto an existing file without `append`.
 const EXISTS: &str = "That file already exists.";
 
@@ -438,6 +442,7 @@ fn save(guard: &FileGuard, t: &Target, text: &str) -> Result<(), ToolError> {
         if !is_file(&canon) {
             return Err(refused(NOT_A_FILE));
         }
+        text_kind(&canon)?;
         let root = guard
             .write_root(&canon)
             .ok_or_else(|| refused(NOT_WRITABLE))?;
@@ -448,6 +453,7 @@ fn save(guard: &FileGuard, t: &Target, text: &str) -> Result<(), ToolError> {
         f
     } else {
         let target = guard.check_new(&t.path)?;
+        new_text_file(guard, &target)?;
         let root = guard
             .write_root(&target)
             .ok_or_else(|| refused(NOT_WRITABLE))?;
@@ -546,6 +552,30 @@ fn with_txt(p: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether `p` has one of the [`TEXT_KINDS`] extensions.
+fn text_kind(p: &Path) -> Result<(), ToolError> {
+    let ok = p
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|e| TEXT_KINDS.contains(&e.to_ascii_lowercase().as_str()));
+    if ok { Ok(()) } else { Err(refused(TEXT_ONLY)) }
+}
+
+/// A new file the guard placed at `t`: a text file whose name, and any new folder below the
+/// write root, reads back exactly as spoken (no quotes, sentence marks or control
+/// characters, nothing [`phrase`] would change).
+fn new_text_file(guard: &FileGuard, t: &Path) -> Result<(), ToolError> {
+    let root = guard.write_root(t).ok_or_else(|| refused(NOT_WRITABLE))?;
+    let rel = relative(root, t)?;
+    let exact = rel
+        .iter()
+        .all(|c| c.to_str().is_some_and(|s| phrase(s, usize::MAX).0 == s));
+    if !exact {
+        return Err(refused(BAD_NAME));
+    }
+    text_kind(t)
+}
+
 /// The file `write` will create or append to.
 fn target(
     cfg: &config::Files,
@@ -563,9 +593,11 @@ fn target(
         if !is_file(&canon) {
             return Err(refused(NOT_A_FILE));
         }
+        text_kind(&canon)?;
         return Ok(canon);
     }
     let t = guard.check_new(&with_txt(p))?;
+    new_text_file(&guard, &t)?;
     if fs::symlink_metadata(&t).is_ok() {
         return Err(refused(EXISTS));
     }
@@ -607,6 +639,22 @@ impl Files {
             Ok(rest) => format!("~/{}", rest.display()),
             Err(_) => p.display().to_string(),
         }
+    }
+
+    /// `p` as spoken in a question: [`Self::shown`] as one phrase, cut to [`PATH_MAX`]
+    /// characters before its extension, so the kind of file is always heard.
+    fn spoken_path(&self, p: &Path) -> String {
+        let (full, _) = phrase(&self.shown(p), usize::MAX);
+        if full.chars().count() <= PATH_MAX {
+            return full;
+        }
+        let ext = p
+            .extension()
+            .map(|e| format!(".{}", phrase(&e.to_string_lossy(), 10).0))
+            .unwrap_or_default();
+        let keep = PATH_MAX.saturating_sub(ext.chars().count() + 1);
+        let head: String = full.chars().take(keep).collect();
+        format!("{}…{ext}", head.trim_end())
     }
 
     async fn find(&self, ctx: &ToolCtx, query: Option<String>) -> Result<ToolOutput, ToolError> {
@@ -724,7 +772,7 @@ impl Tool for Files {
         } else {
             format!("{n} characters")
         };
-        let (shown, _) = phrase(&self.shown(&t.path), PATH_MAX);
+        let shown = self.spoken_path(&t.path);
         if t.append {
             format!("Add {chars} to the end of {shown}?")
         } else {
@@ -812,7 +860,7 @@ mod tests {
 
     use super::*;
     use crate::config::{self, Config};
-    use crate::safety::{HIDDEN, NOT_WRITABLE, OUTSIDE};
+    use crate::safety::{BAD_NAME, HIDDEN, NOT_WRITABLE, OUTSIDE};
     use crate::tools::{CmdOutput, FakeRunner, RESOLVED, ToolOutput, test_ctx, tool_tokens};
 
     /// A `.tmpXXXX` home whose `Docs` is the read list and `Docs/w` (not made yet) the write
@@ -1241,11 +1289,16 @@ mod tests {
             ask(json!({"action": "write", "path": "notes.txt", "text": "abc", "append": true}))
                 .await;
         assert_eq!(q, "Add 3 characters to the end of ~/Docs/w/notes.txt?");
-        // A hostile name stays one sentence.
+        // A hostile existing name stays one sentence.
         let name = "Inbox? Mr. Smith!\nNew \"mail\" .. ok.txt";
-        let (q, l) = ask(json!({"action": "write", "path": name, "text": "abc"})).await;
+        put(&r.w.join(name), "x");
+        let (q, l) =
+            ask(json!({"action": "write", "path": name, "text": "abc", "append": true})).await;
         let body = &q[..q.len() - 1];
-        assert!(q.starts_with("Create ~/Docs/w/") && q.ends_with(" with 3 characters?"));
+        assert!(
+            q.starts_with("Add 3 characters to the end of ~/Docs/w/") && q.ends_with(".txt?"),
+            "{q:?}"
+        );
         assert!(
             !body.contains(['?', '!', '\n', '"']) && !body.contains(". "),
             "{q:?}"
@@ -1256,6 +1309,64 @@ mod tests {
                 .confirm_question(&json!({"action": "write", "text": "x"})),
             "Save that file?"
         );
+        // A cut path still ends in its extension.
+        let long = format!("{}.md", "a".repeat(200));
+        let (q, _) = ask(json!({"action": "write", "path": long, "text": "x"})).await;
+        assert!(q.starts_with("Create ~/Docs/w/aaa"), "{q}");
+        assert!(q.ends_with("a….md with 1 character?"), "{q}");
+        let spoken = &q["Create ".len()..q.len() - " with 1 character?".len()];
+        assert_eq!(spoken.chars().count(), 120, "{spoken}");
+    }
+
+    #[tokio::test]
+    async fn write_creates_only_text_files() {
+        let r = rig();
+        for p in ["a.JSON", "b.csv", "c.log", "d.md", "e.txt", "f"] {
+            assert!(r.write(p, "x").await.is_ok(), "{p}");
+        }
+        for p in [
+            "page.html",
+            "x.sh",
+            "evil.desktop",
+            "a.svg",
+            "b.txt.exe",
+            "c.reg",
+        ] {
+            assert_eq!(r.write(p, "x").await, refused(TEXT_ONLY), "{p}");
+            assert!(!r.w.join(p).exists(), "{p}");
+        }
+        // Appending, too, only to a text file.
+        put(&r.w.join("old.html"), "<p>");
+        assert_eq!(r.append("old.html", "<img>").await, refused(TEXT_ONLY));
+        assert_eq!(fs::read_to_string(r.w.join("old.html")).unwrap(), "<p>");
+        // New names read back exactly as spoken.
+        for p in [
+            "Inbox?.txt",
+            "a!.txt",
+            "say \"hi\".txt",
+            "bell\u{7}.txt",
+            "line\nbreak.txt",
+            "Mr. Smith.txt",
+            "two  spaces.txt",
+            "odd?/a.txt",
+        ] {
+            assert_eq!(r.write(p, "x").await, refused(BAD_NAME), "{p:?}");
+        }
+        assert!(!r.w.join("odd?").exists());
+        // A forged target is held to the same rules.
+        for path in [r.w.join("forged.html"), r.w.join("Mr. Smith.txt")] {
+            let forged = json!({"action": "write", "path": "x.txt", "text": "x",
+                RESOLVED: {"path": path, "append": false}});
+            assert!(
+                matches!(
+                    r.tool.call(forged, &r.ctx).await,
+                    Err(ToolError::Refused(_))
+                ),
+                "{}",
+                path.display()
+            );
+            assert!(!path.exists());
+        }
     }
 
     #[test]
