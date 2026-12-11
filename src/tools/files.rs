@@ -969,7 +969,7 @@ impl Tool for Files {
                     // Absolute, so it starts with `/` and can't be read as an option.
                     let arg = canon.to_str().ok_or_else(|| refused(BAD_NAME))?.to_owned();
                     probe(ctx, &arg, Media::Any).await?;
-                    spawn_detached(ctx, None, &["xdg-open".to_owned(), arg]).await?;
+                    spawn_detached(ctx, None, "open", &["xdg-open".to_owned(), arg]).await?;
                     Ok(spoken(format!("Opening {name}.")))
                 }
             }
@@ -1588,7 +1588,13 @@ mod tests {
         let canon = r.docs.join("photo.png");
         let canon = canon.to_str().unwrap();
         let probe = argv(&["xdg-mime", "query", "filetype", canon]);
-        let want = argv(&[&HEAD[..], &["--", "xdg-open", canon]].concat());
+        let want = argv(
+            &[
+                &HEAD[..],
+                &["--description=mono open", "--", "xdg-open", canon],
+            ]
+            .concat(),
+        );
         assert_eq!(r.run.calls(), [probe, want]);
     }
 

@@ -250,7 +250,7 @@ impl Session {
         self.touch();
         self.watch_idle(ctx);
         let guard = StopOnDrop(Some(st.clone()));
-        let started = match spawn_unit(ctx, Some(UNIT), &UNIT_PROPS, &argv).await {
+        let started = match spawn_unit(ctx, Some(UNIT), "browser", &UNIT_PROPS, &argv).await {
             Ok(()) if self.wait_port(cfg.cdp_port).await => Ok(()),
             Ok(()) => Err(ToolError::Failed("the browser didn't open its port".into())),
             Err(e) => Err(e),
@@ -877,6 +877,7 @@ pub(crate) mod testing {
                 "--expand-environment=no",
                 "-p",
                 "Type=exec",
+                "--description=mono browser",
                 "--unit=mono-browser",
                 "-p",
                 "MemoryMax=1500M",

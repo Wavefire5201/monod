@@ -510,7 +510,7 @@ impl Apps {
                     }
                 } else {
                     let argv = ["gtk-launch", "--", app.id.as_str()].map(String::from);
-                    spawn_detached(ctx, None, &argv).await?;
+                    spawn_detached(ctx, None, "app", &argv).await?;
                 }
                 let text = format!("Opening {}.", clean(&app.name));
                 Ok(ToolOutput {
@@ -763,6 +763,7 @@ mod tests {
                 "--expand-environment=no",
                 "-p",
                 "Type=exec",
+                "--description=mono app",
                 "--",
                 "gtk-launch",
                 "--",

@@ -116,7 +116,11 @@ A client disconnecting cancels its turn and aborts the model stream, which frees
 
 Commands are spawned argv-only (never through a shell) with timeouts. Timers and launched apps are
 handed to the systemd user manager as transient units, so they outlive the daemon and stay out of
-its cgroup. `monod` opens no network listener, with one exception: while the agent browser runs,
+its cgroup. Each unit gets a fixed `--description=mono <kind>` (`clipboard`, `open`, `display`,
+`app`, `browser`): systemd's default description is the whole command line, which would put URLs
+and paths in the journal's "Started …" line. `clipboard.set` passes its text on stdin from a 0600
+file in `$XDG_RUNTIME_DIR/mono` (`-p StandardInput=file:…`, removed once `systemd-run` returns),
+never in argv. `monod` opens no network listener, with one exception: while the agent browser runs,
 its filtering proxy listens on an ephemeral `127.0.0.1` port (see Browser).
 
 ## Screen
@@ -146,7 +150,8 @@ over CDP. `monod` itself writes no CDP code.
   as its own transient unit:
 
   ```
-  systemd-run --user --collect --quiet --expand-environment=no -p Type=exec --unit=mono-browser
+  systemd-run --user --collect --quiet --expand-environment=no -p Type=exec
+    --description="mono browser" --unit=mono-browser
     -p MemoryMax=1500M -p RuntimeMaxSec=4h -E DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
     -- /usr/bin/brave --headless=new --user-data-dir=$XDG_STATE_HOME/mono/browser-profile
     --remote-debugging-address=127.0.0.1 --remote-debugging-port=<cdp_port>

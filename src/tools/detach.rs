@@ -9,12 +9,14 @@ use crate::text::single_line;
 /// Wall-clock limit for `systemd-run` itself (the child runs on).
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Starts `argv` as a transient user unit, optionally named `unit`, and returns once it has
-/// been exec'd. This is the only way a GUI or browser child starts: it runs outside monod's
+/// Starts `argv` as a transient user unit, optionally named `unit`, described as
+/// `mono {kind}`, and returns once it has been exec'd. This is the only way a GUI or browser child starts: it runs outside monod's
 /// cgroup and sandbox (Brave's JIT dies under `MemoryDenyWriteExecute`).
 ///
 /// `--expand-environment=no` keeps systemd from expanding `${VAR}` in model-chosen URLs and
 /// paths; `Type=exec` makes a missing program fail here rather than after success is reported.
+/// The fixed description keeps argv (URLs, paths) out of the journal's "Started …" line,
+/// which by default names the whole command line.
 ///
 /// # Errors
 /// [`ToolError::Unavailable`] without `systemd-run`, [`ToolError::Failed`] when it exits
@@ -22,19 +24,21 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn spawn_detached(
     ctx: &ToolCtx,
     unit: Option<&str>,
+    kind: &'static str,
     argv: &[String],
 ) -> Result<(), ToolError> {
-    spawn_unit(ctx, unit, &[], argv).await
+    spawn_unit(ctx, unit, kind, &[], argv).await
 }
 
 /// [`spawn_detached`] with extra `systemd-run` options (`-p MemoryMax=…`, `-E VAR=…`) after
-/// the unit name. `props` are fixed strings from code, never model text.
+/// the unit name. `props` come from code (fixed strings, mono's own paths), never model text.
 ///
 /// # Errors
 /// As [`spawn_detached`].
 pub async fn spawn_unit(
     ctx: &ToolCtx,
     unit: Option<&str>,
+    kind: &'static str,
     props: &[&str],
     argv: &[String],
 ) -> Result<(), ToolError> {
@@ -52,6 +56,7 @@ pub async fn spawn_unit(
     ]
     .map(String::from)
     .into();
+    cmd.push(format!("--description=mono {kind}"));
     if let Some(u) = unit {
         cmd.push(format!("--unit={u}"));
     }
@@ -86,15 +91,21 @@ mod tests {
         f.script("systemd-run", CmdOutput::default());
         let ctx = test_ctx(f.clone());
         let imv = argv(&["imv", "-w", "mono: a", "/x.png"]);
-        spawn_detached(&ctx, Some("mono-display-1"), &imv)
+        spawn_detached(&ctx, Some("mono-display-1"), "display", &imv)
             .await
             .unwrap();
-        spawn_detached(&ctx, None, &argv(&["xdg-open", "https://a.org/${HOME}"]))
-            .await
-            .unwrap();
+        spawn_detached(
+            &ctx,
+            None,
+            "open",
+            &argv(&["xdg-open", "https://a.org/${HOME}"]),
+        )
+        .await
+        .unwrap();
         spawn_unit(
             &ctx,
             Some("mono-browser"),
+            "browser",
             &["-p", "MemoryMax=1500M", "-E", "A=b"],
             &argv(&["/usr/bin/brave", "about:blank"]),
         )
@@ -111,16 +122,27 @@ mod tests {
         ];
         let with =
             |extra: &[&str], rest: &[&str]| argv(&[&head[..], extra, &["--"], rest].concat());
+        // A fixed description: systemd's default names the whole command line in the journal.
         assert_eq!(
             f.calls(),
             [
                 with(
-                    &["--unit=mono-display-1"],
+                    &["--description=mono display", "--unit=mono-display-1"],
                     &["imv", "-w", "mono: a", "/x.png"]
                 ),
-                with(&[], &["xdg-open", "https://a.org/${HOME}"]),
                 with(
-                    &["--unit=mono-browser", "-p", "MemoryMax=1500M", "-E", "A=b"],
+                    &["--description=mono open"],
+                    &["xdg-open", "https://a.org/${HOME}"]
+                ),
+                with(
+                    &[
+                        "--description=mono browser",
+                        "--unit=mono-browser",
+                        "-p",
+                        "MemoryMax=1500M",
+                        "-E",
+                        "A=b"
+                    ],
                     &["/usr/bin/brave", "about:blank"]
                 ),
             ]
@@ -132,7 +154,9 @@ mod tests {
         let f = Rc::new(FakeRunner::new());
         let ctx = test_ctx(f.clone());
         let cmd = argv(&["mpv", "/v.mkv"]);
-        let e = spawn_detached(&ctx, None, &cmd).await.unwrap_err();
+        let e = spawn_detached(&ctx, None, "display", &cmd)
+            .await
+            .unwrap_err();
         assert_eq!(e, ToolError::Unavailable("systemd-run".into()));
         f.script(
             "systemd-run",
@@ -142,15 +166,19 @@ mod tests {
                 ..CmdOutput::default()
             },
         );
-        let e = spawn_detached(&ctx, None, &cmd).await.unwrap_err();
+        let e = spawn_detached(&ctx, None, "display", &cmd)
+            .await
+            .unwrap_err();
         assert!(matches!(e, ToolError::Failed(_)), "{e:?}");
         assert!(matches!(
-            spawn_detached(&ctx, None, &[]).await,
+            spawn_detached(&ctx, None, "display", &[]).await,
             Err(ToolError::BadArgs(_))
         ));
         f.script_hang("systemd-run", "mpv");
         let t0 = tokio::time::Instant::now();
-        let e = spawn_detached(&ctx, None, &cmd).await.unwrap_err();
+        let e = spawn_detached(&ctx, None, "display", &cmd)
+            .await
+            .unwrap_err();
         assert_eq!(e, ToolError::Timeout);
         assert_eq!(t0.elapsed(), Duration::from_secs(5));
     }

@@ -453,7 +453,7 @@ impl Browser {
         if !ctx.run.exists("xdg-open") {
             return Err(ToolError::Unavailable("xdg-open".into()));
         }
-        spawn_detached(ctx, None, &["xdg-open".into(), url.to_string()]).await?;
+        spawn_detached(ctx, None, "open", &["xdg-open".into(), url.to_string()]).await?;
         *self.last_opened.borrow_mut() = Some(url.clone());
         Ok(())
     }
@@ -697,7 +697,7 @@ mod tests {
         a.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    const HEAD: [&str; 8] = [
+    const HEAD: [&str; 9] = [
         "systemd-run",
         "--user",
         "--collect",
@@ -705,6 +705,7 @@ mod tests {
         "--expand-environment=no",
         "-p",
         "Type=exec",
+        "--description=mono open",
         "--",
     ];
 

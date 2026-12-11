@@ -494,7 +494,7 @@ impl Display {
         if let Err(e) = self.stop(ctx, t.cache.as_deref()).await {
             tracing::warn!(error = ?e, "previous display not stopped");
         }
-        if let Err(e) = spawn_detached(ctx, Some(&unit), &argv).await {
+        if let Err(e) = spawn_detached(ctx, Some(&unit), "display", &argv).await {
             if let Some(c) = &t.cache {
                 let _ = fs::remove_file(c);
             }
@@ -919,6 +919,7 @@ mod tests {
                     "--expand-environment=no",
                     "-p",
                     "Type=exec",
+                    "--description=mono display",
                     &unit,
                     "--",
                     "imv",

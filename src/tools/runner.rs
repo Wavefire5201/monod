@@ -141,6 +141,16 @@ impl CommandRunner for RealRunner {
     }
 }
 
+/// A [`FakeRunner::on_call`] callback.
+type HookFn = dyn Fn(&[String]);
+struct Hook(Box<HookFn>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
 /// Scripted runner for tests: records calls, replies per program name.
 #[derive(Debug, Default)]
 pub struct FakeRunner {
@@ -153,6 +163,8 @@ pub struct FakeRunner {
     /// `(program, argv element)` calls that never finish: they wait out the timeout.
     hang: RefCell<Vec<(String, String)>>,
     calls: RefCell<Vec<Vec<String>>>,
+    /// Run on every argv as it is called, before the reply.
+    hooks: RefCell<Vec<Hook>>,
     extra_exists: RefCell<Vec<String>>,
     /// Logging mode: argv lines appended here, unscripted programs succeed and exist.
     log: Option<PathBuf>,
@@ -216,6 +228,12 @@ impl FakeRunner {
         self
     }
 
+    /// Calls `f` with every argv as it runs, to see state that only exists during the call.
+    pub fn on_call(&self, f: impl Fn(&[String]) + 'static) -> &Self {
+        self.hooks.borrow_mut().push(Hook(Box::new(f)));
+        self
+    }
+
     /// Every argv run so far, in order (including unscripted ones).
     #[must_use]
     pub fn calls(&self) -> Vec<Vec<String>> {
@@ -269,6 +287,9 @@ impl FakeRunner {
             .first()
             .ok_or_else(|| ToolError::BadArgs("empty command".into()))?;
         self.calls.borrow_mut().push(argv.to_vec());
+        for h in self.hooks.borrow().iter() {
+            (h.0)(argv);
+        }
         if let Some(path) = &self.log {
             // Test-only and tiny; a blocking append is fine here.
             let line = serde_json::to_string(argv).unwrap_or_default();
