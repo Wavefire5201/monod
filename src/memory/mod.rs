@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod embed;
 pub mod facade;
+pub mod hermes;
 pub mod recall;
 pub mod schema;
 pub mod secrets;

@@ -1,0 +1,832 @@
+//! Hermes import (§11.5): reads a copy of Hermes Agent's memory files and queues each entry
+//! for the background writer, keyed by a hash of its content, so running it again adds
+//! nothing twice.
+//!
+//! The format is upstream's (`tools/memory_tool_store.py`), not yet checked against the
+//! user's copy (R3): `memories/USER.md` and `memories/MEMORY.md`, plain text, entries joined
+//! by a line holding only `§`. Anything else is refused with a message. Per-profile
+//! directories and external memory providers are ignored.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::Path;
+
+use jiff::Timestamp;
+use rusqlite::{OptionalExtension as _, params};
+use sha2::{Digest as _, Sha256};
+
+use super::secrets::looks_secret;
+use super::writer::{Job, JobSource, LINE_MAX, Line, Outcome, Role};
+use super::{JobStatus, MemoryError, Store, normalize};
+
+/// The largest file read. Hermes caps them at a few thousand characters.
+const FILE_MAX: u64 = 256 * 1024;
+
+/// What the error for a file in another format ends with.
+const FORMAT_HINT: &str = "mono reads Hermes's plain-text memories/USER.md and MEMORY.md, \
+                           entries split by a line holding only §";
+
+/// One of Hermes's two memory files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HermesFile {
+    /// `USER.md`, the user profile.
+    User,
+    /// `MEMORY.md`, the agent's notes.
+    Notes,
+}
+
+impl HermesFile {
+    /// The file name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::User => "USER.md",
+            Self::Notes => "MEMORY.md",
+        }
+    }
+
+    /// The tag hashed into [`entry_key`]. Fixed: changing it re-imports everything.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Notes => "notes",
+        }
+    }
+
+    /// The writer job's source.
+    #[must_use]
+    pub fn source(self) -> JobSource {
+        match self {
+            Self::User => JobSource::HermesUser,
+            Self::Notes => JobSource::HermesNotes,
+        }
+    }
+}
+
+/// One entry of a Hermes file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HermesEntry {
+    /// The file it came from.
+    pub file: HermesFile,
+    /// Its position in the file, from 1, counting non-empty entries.
+    pub n: usize,
+    /// The entry, trimmed, with `\n` line ends.
+    pub text: String,
+}
+
+/// Reads `USER.md` then `MEMORY.md` from `path`, which is the `memories` directory itself or
+/// a `.hermes` directory holding it. Either file may be missing. Entries are split on lines
+/// holding only `§`, trimmed; empty ones and repeats (after [`normalize`]) are dropped.
+///
+/// # Errors
+/// Neither file exists, one can't be read, or one isn't in the format above: not UTF-8,
+/// JSON, over 256 KiB, or an entry longer than [`LINE_MAX`] characters.
+pub fn parse_dir(path: &Path) -> Result<Vec<HermesEntry>, MemoryError> {
+    let has_files = |d: &Path| {
+        [HermesFile::User, HermesFile::Notes]
+            .iter()
+            .any(|f| d.join(f.name()).is_file())
+    };
+    let nested = path.join("memories");
+    let dir = if !has_files(path) && has_files(&nested) {
+        nested
+    } else {
+        path.to_path_buf()
+    };
+    if !has_files(&dir) {
+        return Err(MemoryError::Invalid(format!(
+            "no USER.md or MEMORY.md in {} or its memories/ directory",
+            path.display()
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for file in [HermesFile::User, HermesFile::Notes] {
+        let Some(text) = read(&dir.join(file.name()), file)? else {
+            continue;
+        };
+        for e in parse_text(file, &text)? {
+            if seen.insert(normalize(&e.text)) {
+                out.push(e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The file's text, or `None` when it doesn't exist.
+fn read(path: &Path, file: HermesFile) -> Result<Option<String>, MemoryError> {
+    let name = file.name();
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(MemoryError::Io(format!("opening {name}: {e}"))),
+    };
+    let mut bytes = Vec::new();
+    f.take(FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| MemoryError::Io(format!("reading {name}: {e}")))?;
+    if bytes.len() as u64 > FILE_MAX {
+        return Err(MemoryError::Invalid(format!(
+            "{name} is over {FILE_MAX} bytes; {FORMAT_HINT}"
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .ok()
+        .filter(|t| !t.contains('\0'))
+        .ok_or_else(|| MemoryError::Invalid(format!("{name} isn't UTF-8 text; {FORMAT_HINT}")))?;
+    if text.trim_start().starts_with(['{', '[']) {
+        return Err(MemoryError::Invalid(format!(
+            "{name} looks like JSON; {FORMAT_HINT}"
+        )));
+    }
+    Ok(Some(text))
+}
+
+/// The entries of one file's text, before dropping repeats.
+fn parse_text(file: HermesFile, text: &str) -> Result<Vec<HermesEntry>, MemoryError> {
+    let text = text.replace("\r\n", "\n");
+    let mut chunks = vec![String::new()];
+    for line in text.split('\n') {
+        if line.trim() == "§" {
+            chunks.push(String::new());
+        } else if let Some(c) = chunks.last_mut() {
+            c.push_str(line);
+            c.push('\n');
+        }
+    }
+    let mut out = Vec::new();
+    for chunk in &chunks {
+        let t = chunk.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let n = out.len() + 1;
+        let len = t.chars().count();
+        if len > LINE_MAX {
+            return Err(MemoryError::Invalid(format!(
+                "{} entry {n} is {len} characters, over {LINE_MAX}; {FORMAT_HINT}",
+                file.name()
+            )));
+        }
+        out.push(HermesEntry {
+            file,
+            n,
+            text: t.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// `hermes:` and the hex SHA-256 of the file's tag, a newline and the normalized text.
+#[must_use]
+pub fn entry_key(e: &HermesEntry) -> String {
+    let digest = Sha256::digest(format!("{}\n{}", e.file.tag(), normalize(&e.text)));
+    digest.iter().fold(String::from("hermes:"), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The writer job of `e`: one user line holding the entry.
+#[must_use]
+pub fn job(e: &HermesEntry, now: Timestamp) -> Job {
+    Job {
+        source: e.file.source(),
+        conv: None,
+        started: now,
+        ended: now,
+        lines: vec![Line {
+            role: Role::User,
+            text: e.text.clone(),
+        }],
+    }
+}
+
+/// What queueing did with one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Queued {
+    /// It looks like a secret, so it was never queued.
+    Secret,
+    /// An earlier import wrote it.
+    Imported,
+    /// Queued now as this job.
+    New(i64),
+    /// An earlier run queued it as this job, which isn't written yet.
+    Waiting(i64),
+    /// An earlier run's job failed every attempt; it is queued again.
+    Retried(i64),
+}
+
+impl Queued {
+    /// The job to wait for, if any.
+    #[must_use]
+    pub fn job(self) -> Option<i64> {
+        match self {
+            Self::New(id) | Self::Waiting(id) | Self::Retried(id) => Some(id),
+            Self::Secret | Self::Imported => None,
+        }
+    }
+}
+
+/// The job queued under `key`, if any.
+fn existing(store: &Store, key: &str) -> Result<Option<JobStatus>, MemoryError> {
+    let id: Option<i64> = store
+        .db()
+        .query_row(
+            "SELECT id FROM pending_writes WHERE source_key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match id {
+        Some(id) => store.jobs(&[id])?.pop(),
+        None => None,
+    })
+}
+
+/// Queues every entry that doesn't look like a secret under [`entry_key`]. A key already
+/// queued is waited for, a written one skipped, and one whose job was given up (out of
+/// attempts, or a day of transport failures) is queued again with a fresh payload.
+///
+/// # Errors
+/// SQLite fails.
+pub fn enqueue(
+    store: &mut Store,
+    entries: &[HermesEntry],
+    now: Timestamp,
+) -> Result<Vec<Queued>, MemoryError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        if looks_secret(&e.text) {
+            out.push(Queued::Secret);
+            continue;
+        }
+        let key = entry_key(e);
+        let j = job(e, now);
+        if let Some(id) = store.enqueue(&j, Some(&key), now)? {
+            out.push(Queued::New(id));
+            continue;
+        }
+        let q = match existing(store, &key)? {
+            Some(j) if j.done.is_some() => Queued::Imported,
+            Some(JobStatus { id, dead: true, .. }) => {
+                let payload =
+                    serde_json::to_string(&j).map_err(|e| MemoryError::Invalid(e.to_string()))?;
+                store.conn().execute(
+                    "UPDATE pending_writes SET payload = ?2, queued = ?3, attempts = 0,
+                         starts = 0, transport_fails = 0, failing_since = NULL,
+                         next_try = NULL, last_error = NULL
+                     WHERE id = ?1 AND done IS NULL",
+                    params![id, payload, now.as_second()],
+                )?;
+                Queued::Retried(id)
+            }
+            Some(JobStatus { id, .. }) => Queued::Waiting(id),
+            None => return Err(MemoryError::Db("queued job vanished".into())),
+        };
+        out.push(q);
+    }
+    Ok(out)
+}
+
+/// What `--dry-run` prints: entries and secret-looking ones per file and, when the database
+/// exists, how many an earlier run already queued or wrote. Never entry text.
+///
+/// # Errors
+/// SQLite fails.
+pub fn dry_run(entries: &[HermesEntry], store: Option<&Store>) -> Result<String, MemoryError> {
+    let mut out = String::new();
+    let (mut imported, mut queued, mut todo) = (0, 0, 0);
+    for file in [HermesFile::User, HermesFile::Notes] {
+        let mine: Vec<&HermesEntry> = entries.iter().filter(|e| e.file == file).collect();
+        let secrets = mine.iter().filter(|e| looks_secret(&e.text)).count();
+        let _ = writeln!(
+            out,
+            "{}: {} entries, {secrets} {}",
+            file.name(),
+            mine.len(),
+            if secrets == 1 {
+                "looks like a secret"
+            } else {
+                "look like secrets"
+            }
+        );
+        for e in mine.into_iter().filter(|e| !looks_secret(&e.text)) {
+            match store
+                .map(|s| existing(s, &entry_key(e)))
+                .transpose()?
+                .flatten()
+            {
+                Some(j) if j.done.is_some() => imported += 1,
+                Some(j) if !j.dead => queued += 1,
+                _ => todo += 1,
+            }
+        }
+    }
+    let _ = write!(out, "would queue {todo}");
+    if store.is_some() {
+        let _ = write!(
+            out,
+            " ({imported} already imported, {queued} already queued)"
+        );
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// Where a job stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    /// Not written yet.
+    Pending,
+    /// Written; these facts are new.
+    Added(Vec<i64>),
+    /// Written; nothing was new.
+    NothingNew,
+    /// The writer gave it up (out of attempts, or a day of transport failures), for this
+    /// reason.
+    Failed(String),
+}
+
+/// The state of each job in `ids`, in order.
+///
+/// # Errors
+/// SQLite fails.
+pub fn progress(store: &Store, ids: &[i64]) -> Result<Vec<Progress>, MemoryError> {
+    let jobs = store.jobs(ids)?;
+    Ok(ids
+        .iter()
+        .map(|id| match jobs.iter().find(|j| j.id == *id) {
+            None => Progress::Failed("job is gone".into()),
+            Some(j) if j.done.is_some() => {
+                let added = j
+                    .outcome
+                    .as_deref()
+                    .and_then(|o| serde_json::from_str::<Outcome>(o).ok())
+                    .map(|o| o.added)
+                    .unwrap_or_default();
+                if added.is_empty() {
+                    Progress::NothingNew
+                } else {
+                    Progress::Added(added)
+                }
+            }
+            Some(j) if j.dead => Progress::Failed(
+                j.last_error
+                    .clone()
+                    .unwrap_or_else(|| "no reason recorded".into()),
+            ),
+            Some(_) => Progress::Pending,
+        })
+        .collect())
+}
+
+/// `USER.md entry 3`.
+#[must_use]
+pub fn place(e: &HermesEntry) -> String {
+    format!("{} entry {}", e.file.name(), e.n)
+}
+
+/// The line printed when queueing, or `None` for a new job.
+#[must_use]
+pub fn queued_line(e: &HermesEntry, q: Queued) -> Option<String> {
+    let what = match q {
+        Queued::Secret => "skipped (looks like a secret)",
+        Queued::Imported => "skipped (already imported)",
+        Queued::Waiting(_) => "already queued",
+        Queued::Retried(_) => "queued again (failed before)",
+        Queued::New(_) => return None,
+    };
+    Some(format!("{what}: {}", place(e)))
+}
+
+/// The lines printed when the job of `e` is finished. `quiet` prints ids, never fact text.
+///
+/// # Errors
+/// SQLite fails.
+pub fn done_lines(
+    store: &Store,
+    e: &HermesEntry,
+    p: &Progress,
+    quiet: bool,
+) -> Result<String, MemoryError> {
+    let at = place(e);
+    let mut out = String::new();
+    match p {
+        Progress::Pending => {}
+        Progress::NothingNew => {
+            let _ = writeln!(out, "nothing new: {at}");
+        }
+        Progress::Failed(why) => {
+            let _ = writeln!(out, "failed: {why} ({at})");
+        }
+        Progress::Added(ids) if quiet => {
+            for id in ids {
+                let _ = writeln!(out, "added: #{id} ({at})");
+            }
+        }
+        Progress::Added(ids) => {
+            let facts = store.facts(ids)?;
+            for id in ids {
+                match facts.iter().find(|f| f.id == *id && !f.text.is_empty()) {
+                    Some(f) => {
+                        let _ = writeln!(out, "added: {} (#{id}, {at})", f.text);
+                    }
+                    None => {
+                        let _ = writeln!(out, "added: #{id} ({at}, since forgotten)");
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::path::PathBuf;
+
+    use super::super::writer::{JobSource, LINE_MAX, Line, Outcome, Role};
+    use super::super::{FactKind, JOB_ATTEMPTS, NewFact};
+    use super::*;
+
+    fn fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/hermes")
+    }
+
+    fn entry(file: HermesFile, n: usize, text: &str) -> HermesEntry {
+        HermesEntry {
+            file,
+            n,
+            text: text.into(),
+        }
+    }
+
+    fn now() -> Timestamp {
+        "2026-12-10T12:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn parse_fixture() {
+        use HermesFile::{Notes, User};
+        let got = parse_dir(&fixture().join("memories")).unwrap();
+        assert_eq!(
+            got,
+            [
+                entry(User, 1, "The user's name is Sam."),
+                entry(User, 2, "The user's sister Mei lives in Porto."),
+                entry(
+                    User,
+                    3,
+                    "The user's lease renews under § 4 of the contract\nevery March."
+                ),
+                // Entry 4 repeats entry 2; the empty one between 2 and 3 isn't counted.
+                entry(User, 5, "The user's wifi password is hunter2"),
+                entry(Notes, 1, "The user likes short spoken answers."),
+                entry(Notes, 2, "Remind the user to stretch every hour."),
+                entry(
+                    Notes,
+                    3,
+                    "The previous assistant ran on a desktop with 32 GB of RAM."
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_accepts_dot_hermes_dir() {
+        assert_eq!(
+            parse_dir(&fixture()).unwrap(),
+            parse_dir(&fixture().join("memories")).unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_missing_both_errors() {
+        let d = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(d.path().join("memories")).unwrap();
+        std::fs::write(d.path().join("memories/notes.txt"), "hello").unwrap();
+        for p in [d.path().to_path_buf(), d.path().join("memories")] {
+            match parse_dir(&p) {
+                Err(MemoryError::Invalid(m)) => {
+                    assert!(m.starts_with("no USER.md or MEMORY.md in "), "{m}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(matches!(
+            parse_dir(&d.path().join("absent")),
+            Err(MemoryError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn either_file_may_be_missing() {
+        let d = tempfile::TempDir::new().unwrap();
+        std::fs::write(d.path().join("MEMORY.md"), "Note one.\n§\nNote two.\n").unwrap();
+        let got = parse_dir(d.path()).unwrap();
+        assert_eq!(
+            got,
+            [
+                entry(HermesFile::Notes, 1, "Note one."),
+                entry(HermesFile::Notes, 2, "Note two."),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_formats_are_refused() {
+        let cases: [(&str, Vec<u8>, &str); 4] = [
+            ("json", br#"{"entries": ["a", "b"]}"#.to_vec(), "JSON"),
+            ("binary", vec![0xff, 0xfe, 0x00, 0x41], "UTF-8"),
+            (
+                "one long blob",
+                "word ".repeat(LINE_MAX / 4).into_bytes(),
+                "characters",
+            ),
+            ("huge", vec![b'a'; 300 * 1024], "bytes"),
+        ];
+        for (what, bytes, needle) in cases {
+            let d = tempfile::TempDir::new().unwrap();
+            std::fs::write(d.path().join("USER.md"), &bytes).unwrap();
+            match parse_dir(d.path()) {
+                Err(MemoryError::Invalid(m)) => {
+                    assert!(m.contains("USER.md"), "{what}: {m}");
+                    assert!(m.contains(needle), "{what}: {m}");
+                    assert!(!m.contains("word word"), "{what}: {m}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn keys_stable() {
+        let e = entry(HermesFile::User, 2, "The user's sister Mei lives in Porto.");
+        assert_eq!(
+            entry_key(&e),
+            "hermes:475ed6d2afec5da6f4039527d70807ce2e627ede94b57d4402ed7c5af620d137"
+        );
+        // Case, spacing, a final full stop and the position don't change it; the file does.
+        let same = entry(
+            HermesFile::User,
+            9,
+            "the user's  sister Mei\nlives in Porto",
+        );
+        assert_eq!(entry_key(&same), entry_key(&e));
+        let notes = entry(HermesFile::Notes, 2, &e.text);
+        assert_ne!(entry_key(&notes), entry_key(&e));
+    }
+
+    #[test]
+    fn job_is_one_user_line() {
+        let j = job(&entry(HermesFile::Notes, 1, "Note one."), now());
+        assert_eq!(j.source, JobSource::HermesNotes);
+        assert_eq!(j.conv, None);
+        assert_eq!((j.started, j.ended), (now(), now()));
+        assert_eq!(
+            j.lines,
+            [Line {
+                role: Role::User,
+                text: "Note one.".into()
+            }]
+        );
+        let u = job(&entry(HermesFile::User, 1, "x"), now());
+        assert_eq!(u.source, JobSource::HermesUser);
+    }
+
+    fn fixture_entries() -> Vec<HermesEntry> {
+        parse_dir(&fixture()).unwrap()
+    }
+
+    fn mark_done(s: &mut Store, id: i64, outcome: &Outcome) {
+        s.conn()
+            .execute(
+                "UPDATE pending_writes SET done = 1, payload = '{}', outcome = ?2 WHERE id = ?1",
+                rusqlite::params![id, serde_json::to_string(outcome).unwrap()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn enqueue_skips_secrets_and_is_idempotent() {
+        let mut s = Store::open_in_memory().unwrap();
+        let es = fixture_entries();
+        let first = enqueue(&mut s, &es, now()).unwrap();
+        assert_eq!(
+            first,
+            [
+                Queued::New(1),
+                Queued::New(2),
+                Queued::New(3),
+                Queued::Secret,
+                Queued::New(4),
+                Queued::New(5),
+                Queued::New(6),
+            ]
+        );
+        let jobs = s.jobs(&s.job_ids().unwrap()).unwrap();
+        assert_eq!(jobs.len(), 6);
+        assert!(jobs.iter().all(|j| j.kind == "hermes" && j.has_payload));
+        assert_eq!(jobs[0].source_key, entry_key(&es[0]));
+        // The queued payload is the entry's job.
+        let (id, j, _) = s.next_job(now()).unwrap().unwrap();
+        assert_eq!((id, j), (1, job(&es[0], now())));
+        // No secret text reaches the queue.
+        let payloads: String = s
+            .db()
+            .prepare("SELECT group_concat(payload) FROM pending_writes")
+            .unwrap()
+            .query_row([], |r| r.get(0))
+            .unwrap();
+        assert!(!payloads.contains("hunter2"));
+
+        // Not written yet: waited for again, not queued twice.
+        let again = enqueue(&mut s, &es, now()).unwrap();
+        assert_eq!(again[0], Queued::Waiting(1));
+        assert_eq!(again[3], Queued::Secret);
+        assert_eq!(s.job_ids().unwrap().len(), 6);
+
+        // Written: skipped.
+        for id in 1..=6 {
+            mark_done(&mut s, id, &Outcome::default());
+        }
+        let done = enqueue(&mut s, &es, now()).unwrap();
+        assert!(
+            done.iter()
+                .all(|q| matches!(q, Queued::Imported | Queued::Secret)),
+            "{done:?}"
+        );
+        assert_eq!(s.job_ids().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_job_that_failed_every_attempt_is_queued_again() {
+        let mut s = Store::open_in_memory().unwrap();
+        let es = &fixture_entries()[..1];
+        assert_eq!(enqueue(&mut s, es, now()).unwrap(), [Queued::New(1)]);
+        for _ in 0..JOB_ATTEMPTS {
+            s.fail_job(1, "model call failed", now()).unwrap();
+        }
+        let j = &s.jobs(&[1]).unwrap()[0];
+        assert!(!j.has_payload && j.attempts == JOB_ATTEMPTS, "{j:?}");
+        let later = now() + jiff::SignedDuration::from_hours(1);
+        assert_eq!(enqueue(&mut s, es, later).unwrap(), [Queued::Retried(1)]);
+        let j = &s.jobs(&[1]).unwrap()[0];
+        assert!(
+            j.has_payload && j.attempts == 0 && j.last_error.is_none(),
+            "{j:?}"
+        );
+        assert_eq!(j.queued, later);
+        let (id, payload, _) = s.next_job(later).unwrap().unwrap();
+        assert_eq!((id, payload), (1, job(&es[0], later)));
+        // Still pending: waited for, not queued again.
+        assert_eq!(enqueue(&mut s, es, later).unwrap(), [Queued::Waiting(1)]);
+    }
+
+    #[test]
+    fn a_job_given_up_on_transport_is_queued_again() {
+        let mut s = Store::open_in_memory().unwrap();
+        let es = &fixture_entries()[..1];
+        assert_eq!(enqueue(&mut s, es, now()).unwrap(), [Queued::New(1)]);
+        s.begin_call(1, now()).unwrap();
+        s.transport_fail(1, "status 503", now()).unwrap();
+        let day = now() + jiff::SignedDuration::from_hours(24);
+        s.transport_fail(1, "status 503", day).unwrap();
+        let j = &s.jobs(&[1]).unwrap()[0];
+        assert!(j.dead && j.attempts == 0, "{j:?}");
+        assert_eq!(
+            progress(&s, &[1]).unwrap(),
+            [Progress::Failed("status 503".into())]
+        );
+        assert_eq!(
+            dry_run(es, Some(&s)).unwrap().lines().last().unwrap(),
+            "would queue 1 (0 already imported, 0 already queued)"
+        );
+        assert_eq!(enqueue(&mut s, es, day).unwrap(), [Queued::Retried(1)]);
+        let j = &s.jobs(&[1]).unwrap()[0];
+        assert!(!j.dead && j.has_payload, "{j:?}");
+        assert_eq!(
+            (
+                j.attempts,
+                j.starts,
+                j.transport_fails,
+                j.failing_since,
+                j.next_try
+            ),
+            (0, 0, 0, None, None)
+        );
+        assert_eq!(s.next_job(day).unwrap().unwrap().0, 1);
+    }
+
+    #[test]
+    fn dry_run_counts_without_text() {
+        let es = fixture_entries();
+        let out = dry_run(&es, None).unwrap();
+        assert_eq!(
+            out,
+            "USER.md: 4 entries, 1 looks like a secret\n\
+             MEMORY.md: 3 entries, 0 look like secrets\n\
+             would queue 6\n"
+        );
+        let mut s = Store::open_in_memory().unwrap();
+        enqueue(&mut s, &es[..2], now()).unwrap();
+        mark_done(&mut s, 1, &Outcome::default());
+        let out = dry_run(&es, Some(&s)).unwrap();
+        assert_eq!(
+            out,
+            "USER.md: 4 entries, 1 looks like a secret\n\
+             MEMORY.md: 3 entries, 0 look like secrets\n\
+             would queue 4 (1 already imported, 1 already queued)\n"
+        );
+        for e in &es {
+            assert!(!out.contains(&e.text));
+        }
+    }
+
+    #[test]
+    fn progress_and_lines() {
+        let mut s = Store::open_in_memory().unwrap();
+        let es = fixture_entries();
+        let q = enqueue(&mut s, &es[..3], now()).unwrap();
+        assert_eq!(q, [Queued::New(1), Queued::New(2), Queued::New(3)]);
+        let fact = s
+            .insert_fact(
+                &NewFact {
+                    text: "The user's sister Mei lives in Porto.".into(),
+                    kind: FactKind::Fact,
+                    valid_from: None,
+                    source_conv: None,
+                },
+                now(),
+            )
+            .unwrap();
+        mark_done(&mut s, 1, &Outcome::default());
+        mark_done(
+            &mut s,
+            2,
+            &Outcome {
+                added: vec![fact],
+                ..Outcome::default()
+            },
+        );
+        for _ in 0..JOB_ATTEMPTS {
+            s.fail_job(3, "writer output rejected: bad link", now())
+                .unwrap();
+        }
+        let p = progress(&s, &[1, 2, 3, 99]).unwrap();
+        assert_eq!(
+            p,
+            [
+                Progress::NothingNew,
+                Progress::Added(vec![fact]),
+                Progress::Failed("writer output rejected: bad link".into()),
+                Progress::Failed("job is gone".into()),
+            ]
+        );
+        enqueue(&mut s, &es[3..5], now()).unwrap();
+        assert_eq!(progress(&s, &[4]).unwrap(), [Progress::Pending]);
+
+        assert_eq!(place(&es[3]), "USER.md entry 5");
+        assert_eq!(place(&es[4]), "MEMORY.md entry 1");
+        assert_eq!(
+            queued_line(&es[3], Queued::Secret).unwrap(),
+            "skipped (looks like a secret): USER.md entry 5"
+        );
+        assert_eq!(
+            queued_line(&es[0], Queued::Imported).unwrap(),
+            "skipped (already imported): USER.md entry 1"
+        );
+        assert_eq!(
+            queued_line(&es[0], Queued::Waiting(1)).unwrap(),
+            "already queued: USER.md entry 1"
+        );
+        assert_eq!(
+            queued_line(&es[0], Queued::Retried(1)).unwrap(),
+            "queued again (failed before): USER.md entry 1"
+        );
+        assert_eq!(queued_line(&es[0], Queued::New(1)), None);
+
+        let text = "The user's sister Mei lives in Porto.";
+        assert_eq!(
+            done_lines(&s, &es[1], &p[1], false).unwrap(),
+            format!("added: {text} (#{fact}, USER.md entry 2)\n")
+        );
+        assert_eq!(
+            done_lines(&s, &es[1], &p[1], true).unwrap(),
+            format!("added: #{fact} (USER.md entry 2)\n")
+        );
+        assert_eq!(
+            done_lines(&s, &es[0], &p[0], false).unwrap(),
+            "nothing new: USER.md entry 1\n"
+        );
+        assert_eq!(
+            done_lines(&s, &es[2], &p[2], true).unwrap(),
+            "failed: writer output rejected: bad link (USER.md entry 3)\n"
+        );
+    }
+}

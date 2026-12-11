@@ -1,5 +1,6 @@
 //! `monoctl` entry point.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -12,6 +13,7 @@ use mono::config::{Config, Paths, Provider};
 use mono::memory::Store;
 use mono::memory::cli::{self, Consent, Forgot};
 use mono::memory::embed::POTION;
+use mono::memory::hermes;
 use mono::protocol::{ClientMsg, ServerMsg, Source, StatusInfo, decode_server, encode_client};
 use serde_json::Value;
 
@@ -30,7 +32,7 @@ fn main() -> ExitCode {
         Some("memory") => memory(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             eprintln!(
-                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | memory list|search|forget|export|fetch-model | --version"
+                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | memory list|search|forget|export|import-hermes|fetch-model | --version"
             );
             ExitCode::from(2)
         }
@@ -287,7 +289,7 @@ fn doctor(args: &[String]) -> ExitCode {
     }
 }
 
-const MEMORY_USAGE: &str = "usage: monoctl memory list [--all] [--json] | search TEXT... | forget ID... [--yes] | export [PATH] [--force] | fetch-model";
+const MEMORY_USAGE: &str = "usage: monoctl memory list [--all] [--json] | search TEXT... | forget ID... [--yes] | export [PATH] [--force] | import-hermes PATH [--dry-run] [--no-wait] [--quiet] | fetch-model";
 
 /// `memory list|search|forget|export|fetch-model`. All but `fetch-model` open `memory.db`
 /// directly, so they work with monod running or stopped.
@@ -301,6 +303,7 @@ fn memory(args: &[String]) -> ExitCode {
         "search" => memory_search(rest),
         "forget" => memory_forget(rest),
         "export" => memory_export(rest),
+        "import-hermes" => memory_import_hermes(rest),
         "fetch-model" if rest.is_empty() => fetch_model().map(|()| ExitCode::SUCCESS),
         _ => {
             eprintln!("{MEMORY_USAGE}");
@@ -464,6 +467,131 @@ fn memory_export(args: &[String]) -> Result<ExitCode, String> {
         ),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// How often `import-hermes` checks on its jobs, and for how long.
+const IMPORT_POLL: Duration = Duration::from_secs(2);
+const IMPORT_WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// `memory import-hermes PATH [--dry-run] [--no-wait] [--quiet]`: queues each entry of a copy
+/// of Hermes's memory files for monod's writer, then waits for the writes. `--quiet` prints
+/// counts and ids, never fact text.
+fn memory_import_hermes(args: &[String]) -> Result<ExitCode, String> {
+    const USAGE: &str =
+        "usage: monoctl memory import-hermes PATH [--dry-run] [--no-wait] [--quiet]";
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let (dry, no_wait, quiet) = (flag("--dry-run"), flag("--no-wait"), flag("--quiet"));
+    let paths: Vec<&String> = args
+        .iter()
+        .filter(|a| !matches!(a.as_str(), "--dry-run" | "--no-wait" | "--quiet"))
+        .collect();
+    let [path] = paths.as_slice() else {
+        return Ok(usage_err(USAGE));
+    };
+    if path.starts_with("--") {
+        return Ok(usage_err(USAGE));
+    }
+    let entries = hermes::parse_dir(Path::new(path)).map_err(|e| e.to_string())?;
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let db = cli::db_path(&paths);
+    if dry {
+        let store = cli::open_existing(&db).map_err(|e| e.to_string())?;
+        print!(
+            "{}",
+            hermes::dry_run(&entries, store.as_ref()).map_err(|e| e.to_string())?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut store = Store::open(&db).map_err(|e| e.to_string())?;
+    let queued =
+        hermes::enqueue(&mut store, &entries, jiff::Timestamp::now()).map_err(|e| e.to_string())?;
+    let mut skipped = 0;
+    let mut waiting: Vec<(&hermes::HermesEntry, i64)> = Vec::new();
+    for (e, q) in entries.iter().zip(&queued) {
+        if let Some(line) = hermes::queued_line(e, *q) {
+            println!("{line}");
+        }
+        match q.job() {
+            Some(id) => waiting.push((e, id)),
+            None => skipped += 1,
+        }
+    }
+    let n = waiting.len();
+    if n > 0 && no_wait {
+        println!("queued {n}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if n > 0 {
+        match fetch_status() {
+            Err(_) => {
+                println!("queued {n}; monod will write them when it runs");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(s) if s.memory != "on" => {
+                println!(
+                    "queued {n}; monod's memory is {}, so they wait until it's on",
+                    s.memory
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(_) => println!("queued {n}; waiting for monod to write them"),
+        }
+    }
+    wait_for_writes(&store, waiting, skipped, quiet)
+}
+
+/// Prints each queued entry's result as monod writes it, for up to [`IMPORT_WAIT`], then the
+/// totals. Fails when the writer gave a job up.
+fn wait_for_writes(
+    store: &Store,
+    mut waiting: Vec<(&hermes::HermesEntry, i64)>,
+    skipped: usize,
+    quiet: bool,
+) -> Result<ExitCode, String> {
+    let (mut facts, mut written, mut failed) = (0, 0, 0);
+    let end = std::time::Instant::now() + IMPORT_WAIT;
+    while !waiting.is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(IMPORT_POLL);
+        let ids: Vec<i64> = waiting.iter().map(|(_, id)| *id).collect();
+        let progress = hermes::progress(store, &ids).map_err(|e| e.to_string())?;
+        let mut still = Vec::new();
+        for ((e, id), p) in waiting.into_iter().zip(progress) {
+            match &p {
+                hermes::Progress::Pending => {
+                    still.push((e, id));
+                    continue;
+                }
+                hermes::Progress::Added(ids) => {
+                    facts += ids.len();
+                    written += 1;
+                }
+                hermes::Progress::NothingNew => written += 1,
+                hermes::Progress::Failed(_) => failed += 1,
+            }
+            print!(
+                "{}",
+                hermes::done_lines(store, e, &p, quiet).map_err(|e| e.to_string())?
+            );
+        }
+        waiting = still;
+    }
+    let mut total = format!("added {facts} facts from {written} entries, skipped {skipped}");
+    if failed > 0 {
+        let _ = write!(total, ", failed {failed}");
+    }
+    if !waiting.is_empty() {
+        let _ = write!(
+            total,
+            "; {} still queued, monod will finish them",
+            waiting.len()
+        );
+    }
+    println!("{total}");
+    Ok(if failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// Downloads the embedding model at its pinned revision and verifies every file. This is the
