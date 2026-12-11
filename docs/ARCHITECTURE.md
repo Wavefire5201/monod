@@ -104,7 +104,7 @@ over CDP. `monod` itself writes no CDP code.
   (`brave.p3a.enabled`, `brave.stats.reporting_enabled`, `user_experience_metrics.reporting_enabled`
   all false) and `Default/Preferences` (`webrtc.ip_handling_policy = "disable_non_proxied_udp"`,
   plus `nonproxied_udp_enabled` and `multiple_routes_enabled` false). Other keys stay. Only a
-  regular file is read, and the result is written to a new temp file renamed into place, so a
+  regular file is read, and the result is written to a new, fsynced temp file renamed into place, so a
   symlink there is replaced, never followed.
 - **CLI calls** carry their environment and working directory as an argv prefix:
   `["env", "-C", "$XDG_RUNTIME_DIR/mono/agent-browser",
@@ -157,7 +157,9 @@ Plain http is one request per client connection:
 - The request goes upstream with `Host` rewritten to the URI's authority, `Proxy-*`,
   `Connection` and `Keep-Alive` dropped, and `Connection: close` added.
 - Its body is forwarded only by `Content-Length` (a chunked request gets a 411).
-- The reply's hop-by-hop headers are replaced by `Connection: close` and
+- Interim replies (1xx but 101, such as 103 Early Hints) pass on with hop-by-hop headers
+  dropped, at most 8.
+- The final reply's hop-by-hop headers are replaced by `Connection: close` and
   `Proxy-Connection: close`.
 - After the reply body (by `Content-Length`, or to the upstream's EOF) the client is closed.
 

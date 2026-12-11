@@ -59,6 +59,8 @@ impl Default for Limits {
     }
 }
 
+/// Interim (1xx) replies passed on before the final one.
+const INTERIM_MAX: usize = 8;
 /// Largest request or response head read, in bytes.
 const HEAD_MAX: usize = 16 * 1024;
 /// `SO_RCVBUF` and `SO_SNDBUF` of both sockets of a connection: bounds the kernel memory a
@@ -187,15 +189,17 @@ struct Forward {
 
 /// Reads up to the end of a head; returns the head and any bytes after it.
 async fn read_head(s: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let mut buf = Vec::with_capacity(1024);
+    read_head_after(s, Vec::new()).await
+}
+
+/// [`read_head`] over `pending` bytes already read, then the socket.
+async fn read_head_after(
+    s: &mut TcpStream,
+    mut buf: Vec<u8>,
+) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut chunk = [0u8; 4096];
+    let mut from = 0;
     loop {
-        let n = s.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let from = buf.len().saturating_sub(3);
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(i) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
             let end = from + i + 4;
             let rest = buf.split_off(end);
@@ -204,6 +208,12 @@ async fn read_head(s: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> 
         if buf.len() > HEAD_MAX {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
         }
+        from = buf.len().saturating_sub(3);
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -312,6 +322,30 @@ fn parse(head: &[u8]) -> Result<Request, &'static [u8]> {
             head_only: method == "HEAD",
         }),
     })
+}
+
+/// The status code of a response head.
+fn status_code(head: &[u8]) -> Option<u16> {
+    let line = std::str::from_utf8(head).ok()?.split("\r\n").next()?;
+    line.split(' ').nth(1)?.parse().ok()
+}
+
+/// An interim response head without its hop-by-hop headers.
+fn strip_hop_by_hop(head: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let mut out = format!("{}\r\n", lines.next()?);
+    for h in lines.take_while(|l| !l.is_empty()) {
+        if !DROPPED
+            .iter()
+            .any(|d| header_name(h).eq_ignore_ascii_case(d))
+        {
+            out.push_str(h);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\r\n");
+    Some(out.into_bytes())
 }
 
 /// A response head with its hop-by-hop headers replaced by `Connection: close` and
@@ -425,10 +459,30 @@ async fn forward(
     up.write_all(&f.head).await?;
     up.write_all(&rest[..first]).await?;
     copy_n(&mut client, &mut up, Some(f.body - first as u64), lim.idle).await?;
-    let reply = tokio::time::timeout(lim.idle, read_head(&mut up)).await;
-    let Ok(Ok(Some((head, extra)))) = reply else {
-        client.write_all(BAD_GATEWAY).await?;
-        return Ok(());
+    // Interim replies (103 Early Hints, 100 Continue) go on as they are; 101 is final.
+    let mut pending = Vec::new();
+    let mut interim = 0;
+    let (head, extra) = loop {
+        let reply = tokio::time::timeout(lim.idle, read_head_after(&mut up, pending)).await;
+        let Ok(Ok(Some((head, extra)))) = reply else {
+            client.write_all(BAD_GATEWAY).await?;
+            return Ok(());
+        };
+        let code = status_code(&head);
+        if !code.is_some_and(|c| (100..200).contains(&c) && c != 101) {
+            break (head, extra);
+        }
+        interim += 1;
+        if interim > INTERIM_MAX {
+            client.write_all(BAD_GATEWAY).await?;
+            return Ok(());
+        }
+        let Some(passed) = strip_hop_by_hop(&head) else {
+            client.write_all(BAD_GATEWAY).await?;
+            return Ok(());
+        };
+        client.write_all(&passed).await?;
+        pending = extra;
     };
     let Some((head, body)) = rewrite_reply(&head, f.head_only) else {
         client.write_all(BAD_GATEWAY).await?;
@@ -799,6 +853,37 @@ mod tests {
                     reply,
                     "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\
                      Proxy-Connection: close\r\n\r\nall of it"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn interim_replies_pass_before_the_final_one() {
+        LocalSet::new()
+            .run_until(async {
+                let up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let up_addr = up.local_addr().unwrap();
+                tokio::task::spawn_local(async move {
+                    let (mut s, _) = up.accept().await.unwrap();
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b).await.unwrap();
+                    // Both heads in one write: the second one is already buffered.
+                    s.write_all(
+                        b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n\
+                          HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                });
+                let (c, _) = redirect(up_addr);
+                let p = Proxy::start(policy(), c, Limits::default()).await.unwrap();
+                let reply = ask(p.port(), b"GET http://public.test/ HTTP/1.1\r\n\r\n").await;
+                assert_eq!(
+                    reply,
+                    "HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n\
+                     HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\
+                     Proxy-Connection: close\r\n\r\nok"
                 );
             })
             .await;

@@ -618,8 +618,8 @@ fn seed_profile(profile: &Path) -> Result<(), ToolError> {
 }
 
 /// Writes `patch` (a JSON object literal) over the object in `file`, recursively. Only a
-/// regular file is read, and the result goes through a new temp file renamed into place, so a
-/// symlink at `file` is replaced, never followed.
+/// regular file is read, and the result goes through a new, fsynced temp file renamed into
+/// place, so a symlink at `file` is replaced, never followed.
 fn merge_json(file: &Path, patch: &str) -> Result<(), ToolError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
@@ -653,7 +653,11 @@ fn merge_json(file: &Path, patch: &str) -> Result<(), ToolError> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(doc.to_string().as_bytes()))
+        .and_then(|mut f| {
+            f.write_all(doc.to_string().as_bytes())?;
+            // On disk before it replaces the old file.
+            f.sync_all()
+        })
         .and_then(|()| std::fs::rename(&tmp, file));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
