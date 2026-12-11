@@ -63,6 +63,20 @@ handed to the systemd user manager as transient units, so they outlive the daemo
 its cgroup. `monod` opens no network listener, with one exception: while the agent browser runs,
 its filtering proxy listens on an ephemeral `127.0.0.1` port (see Browser).
 
+## Screen
+
+`screen.describe` is registered only when, at startup, the local model's `/v1/models` reports
+image input (`[screen] enabled = "auto"`), and the schemas stay fixed after that. Before `grim`
+runs, the focused monitor must be on (DPMS), no `hyprlock` may be in `/proc`, and
+`monoline ipc lock isLocked` must print `false`. The JPEG goes to `$XDG_RUNTIME_DIR/mono/screen-<n>.jpg`
+(tmpfs, 0700) and is deleted right after it is read. Startup also removes any left behind.
+
+Pixels never leave the machine. Only the provider named `local` whose URL host is a loopback IP
+gets the image; any other provider, including a fallback mid-turn, gets "The screenshot can't
+be sent to the cloud model." in its place, and history never holds an image. The local model's
+own reply about the screen is ordinary conversation history, though, so its words can reach a
+cloud provider on a later turn that falls back.
+
 ## Browser
 
 `browser.open` and `browser.search` hand the URL to the everyday browser with `xdg-open` and read
