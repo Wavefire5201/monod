@@ -4,7 +4,9 @@
 //! focused monitor must be on (DPMS), no `hyprlock` may be running and monoline must say the
 //! session is unlocked: `grim` hangs while locked, and a locked screen is not to be read.
 
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::prelude::*;
@@ -24,11 +26,14 @@ const MAX_WIDTH: f64 = 1280.0;
 /// Most characters of `question`.
 const QUESTION_MAX: usize = 200;
 /// Largest screenshot file read.
-const MAX_BYTES: u64 = 16 << 20;
+const MAX_BYTES: u64 = 4 << 20;
 /// Untrusted source of the screenshot.
 const SOURCE: &str = "screen";
-/// The screenshot's file name under the cache dir.
-const FILE: &str = "screen.jpg";
+/// Screenshot files in the runtime dir: `screen-<n>.jpg`.
+const PREFIX: &str = "screen-";
+const SUFFIX: &str = ".jpg";
+/// Where earlier builds put the screenshot, under the cache dir.
+const OLD_FILE: &str = "screen.jpg";
 const OFF: &str = "The screen is off.";
 const LOCKED: &str = "The screen is locked.";
 
@@ -50,11 +55,16 @@ struct Args {
 /// The `screen` tool; the root is where `/proc` is looked for.
 pub struct Screen {
     root: PathBuf,
+    /// Last screenshot number, so concurrent calls never share a file.
+    shots: Cell<u64>,
 }
 
 impl Default for Screen {
     fn default() -> Self {
-        Self { root: "/".into() }
+        Self {
+            root: "/".into(),
+            shots: Cell::new(0),
+        }
     }
 }
 
@@ -77,7 +87,9 @@ impl Screen {
         if self.hyprlock_running()? || monoline_locked(ctx).await? {
             return Err(ToolError::Refused(LOCKED.into()));
         }
-        capture(ctx, m).await
+        let n = self.shots.get() + 1;
+        self.shots.set(n);
+        capture(ctx, m, n).await
     }
 
     /// Whether any process under the root's `/proc` is `hyprlock`.
@@ -114,12 +126,16 @@ async fn monoline_locked(ctx: &ToolCtx) -> Result<bool, ToolError> {
     }
 }
 
-/// Runs `grim` on `m` into the cache dir and returns the JPEG as a data URL. The file is
-/// deleted on every path out, a timeout included.
-async fn capture(ctx: &ToolCtx, m: &HMonitor) -> Result<ToolOutput, ToolError> {
+/// Runs `grim` on `m` into `screen-<n>.jpg` in the runtime dir (tmpfs, 0700) and returns the
+/// JPEG as a data URL. The file is deleted on every path out, a timeout included.
+async fn capture(ctx: &ToolCtx, m: &HMonitor, n: u64) -> Result<ToolOutput, ToolError> {
     let failed = |what: &str, e: std::io::Error| ToolError::Failed(format!("{what}: {e}"));
-    std::fs::create_dir_all(&ctx.paths.cache).map_err(|e| failed("cache dir", e))?;
-    let path = ctx.paths.cache.join(FILE);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&ctx.paths.runtime)
+        .map_err(|e| failed("runtime dir", e))?;
+    let path = ctx.paths.runtime.join(format!("{PREFIX}{n}{SUFFIX}"));
     // A file left by a crash must never pass for this screenshot.
     let file = Removed::new(path);
     let argv = [
@@ -156,24 +172,46 @@ async fn capture(ctx: &ToolCtx, m: &HMonitor) -> Result<ToolOutput, ToolError> {
     })
 }
 
+/// Removes screenshots a crashed run left: `screen-*.jpg` in the runtime dir and the old
+/// fixed-name file in the cache dir. Run once at startup.
+pub fn sweep_screenshots(paths: &crate::config::Paths) {
+    let _ = std::fs::remove_file(paths.cache.join(OLD_FILE));
+    let Ok(dir) = std::fs::read_dir(&paths.runtime) else {
+        return;
+    };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let ours = name
+            .to_str()
+            .is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX));
+        if ours {
+            remove(&e.path());
+        }
+    }
+}
+
+fn remove(p: &Path) {
+    let _ = std::fs::remove_file(p);
+}
+
 /// A path that is removed now and again when dropped.
 struct Removed(PathBuf);
 
 impl Removed {
     fn new(path: PathBuf) -> Self {
-        let _ = std::fs::remove_file(&path);
+        remove(&path);
         Self(path)
     }
 }
 
 impl Drop for Removed {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        remove(&self.0);
     }
 }
 
-/// `grim -s` for `m`: at most [`MAX_WIDTH`] logical pixels wide, never upscaled; three
-/// decimals.
+/// `grim -s` for `m`: at most [`MAX_WIDTH`] logical pixels wide, never upscaled; floored to
+/// three decimals so rounding never widens the image.
 fn scale_arg(m: &HMonitor) -> String {
     let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
     let logical = f64::from(m.width) / scale;
@@ -182,7 +220,7 @@ fn scale_arg(m: &HMonitor) -> String {
     } else {
         1.0
     };
-    format!("{}", (s * 1000.0).round() / 1000.0)
+    format!("{}", (s * 1000.0).floor() / 1000.0)
 }
 
 impl Tool for Screen {
@@ -234,6 +272,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     use serde_json::json;
@@ -273,12 +312,12 @@ mod tests {
         ]
     }
 
-    fn ctx_in(run: Rc<dyn CommandRunner>, cache: &Path) -> ToolCtx {
+    fn ctx_in(run: Rc<dyn CommandRunner>, runtime: &Path) -> ToolCtx {
         let paths = Paths {
             config: "/c".into(),
             state: "/s".into(),
-            cache: cache.into(),
-            runtime: "/r".into(),
+            cache: "/k".into(),
+            runtime: runtime.into(),
         };
         ToolCtx::new(run, Rc::new(Config::default()), Rc::new(paths)).unwrap()
     }
@@ -299,11 +338,25 @@ mod tests {
     fn screen_at(root: &Path) -> Screen {
         Screen {
             root: root.to_path_buf(),
+            ..Screen::default()
         }
     }
 
+    /// Screenshot files left in `dir`.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("screen"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Delegates to a [`FakeRunner`]; a `grim` call also writes `jpeg` to its output path, as
-    /// the real one would.
+    /// the real one would, then yields a few times so concurrent calls interleave. An empty
+    /// `jpeg` writes the output path itself.
     struct Grim {
         inner: FakeRunner,
         jpeg: Vec<u8>,
@@ -316,10 +369,21 @@ mod tests {
             timeout: Duration,
             cap: usize,
         ) -> RunFuture<'a> {
-            if argv[0] == "grim" {
-                std::fs::write(argv.last().unwrap(), &self.jpeg).unwrap();
-            }
-            self.inner.run_capped(argv, timeout, cap)
+            Box::pin(async move {
+                if argv[0] == "grim" {
+                    let out = argv.last().unwrap();
+                    let body = if self.jpeg.is_empty() {
+                        out.as_bytes()
+                    } else {
+                        &self.jpeg
+                    };
+                    std::fs::write(out, body).unwrap();
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                self.inner.run_capped(argv, timeout, cap).await
+            })
         }
         fn exists(&self, program: &str) -> bool {
             self.inner.exists(program)
@@ -504,11 +568,12 @@ mod tests {
             (2560, 1.0, "0.5"),
             (2560, 2.0, "1"),
             (1920, 1.5, "1"),
-            (1920, 1.0, "0.667"),
+            (1920, 1.0, "0.666"),
             (3840, 1.0, "0.333"),
             (1280, 1.0, "1"),
             (1024, 1.0, "1"),
             (3840, 0.0, "0.333"),
+            (2880, 1.0, "0.444"),
         ] {
             assert_eq!(
                 scale_arg(&monitor("DP-1", w, s, true, true)),
@@ -516,14 +581,22 @@ mod tests {
                 "{w}@{s}"
             );
         }
+        // Floored, so the image is never wider than 1280.
+        for w in (1281..=7680).step_by(7) {
+            for s in [1.0, 1.25, 1.5, 2.0] {
+                let m = monitor("DP-1", w, s, true, true);
+                let k: f64 = scale_arg(&m).parse().unwrap();
+                assert!(f64::from(w) / s * k <= 1280.0, "{w}@{s}: {k}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn captures_the_focused_monitor_and_deletes_the_file() {
         let root = proc_root(&[("1", "systemd")]);
         let tmp = tempfile::tempdir().unwrap();
-        // The cache dir is created on demand.
-        let cache = tmp.path().join("cache/mono");
+        // The runtime dir is created on demand, private.
+        let cache = tmp.path().join("run/mono");
         let jpeg = b"\xff\xd8\xff\xe0fake jpeg".to_vec();
         let g = Rc::new(Grim {
             inner: unlocked(),
@@ -538,7 +611,7 @@ mod tests {
         );
         assert!(o.bulk && o.template.is_none());
         assert_eq!(o.untrusted.as_deref(), Some("screen"));
-        let file = cache.join("screen.jpg");
+        let file = cache.join("screen-1.jpg");
         let calls = g.inner.calls();
         assert_eq!(
             calls,
@@ -559,13 +632,100 @@ mod tests {
             ]
         );
         assert!(!file.exists(), "the screenshot is deleted after reading");
+        let mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_use_their_own_files() {
+        let root = proc_root(&[]);
+        let run = tempfile::tempdir().unwrap();
+        let g = Rc::new(Grim {
+            inner: unlocked(),
+            jpeg: Vec::new(),
+        });
+        let ctx = ctx_in(g.clone(), run.path());
+        let tool = screen_at(root.path());
+        let mons = desk();
+        let (a, b) = tokio::join!(tool.shoot(&ctx, &mons), tool.shoot(&ctx, &mons));
+        let body = |o: ToolOutput| {
+            let url = o.image.unwrap();
+            let b64 = url.strip_prefix("data:image/jpeg;base64,").unwrap();
+            String::from_utf8(BASE64_STANDARD.decode(b64).unwrap()).unwrap()
+        };
+        let (first, second) = (body(a.unwrap()), body(b.unwrap()));
+        assert_ne!(first, second);
+        for got in [&first, &second] {
+            let name = Path::new(got).file_name().unwrap().to_str().unwrap();
+            let n = name
+                .strip_prefix("screen-")
+                .and_then(|r| r.strip_suffix(".jpg"));
+            assert!(n.is_some_and(|n| n.parse::<u64>().is_ok()), "{got}");
+            assert_eq!(Path::new(got).parent(), Some(run.path()));
+        }
+        assert!(
+            leftovers(run.path()).is_empty(),
+            "{:?}",
+            leftovers(run.path())
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_screenshot_fails() {
+        let root = proc_root(&[]);
+        let run = tempfile::tempdir().unwrap();
+        let g = Rc::new(Grim {
+            inner: unlocked(),
+            jpeg: vec![0xff; 4 * 1024 * 1024 + 1],
+        });
+        let ctx = ctx_in(g.clone(), run.path());
+        let r = screen_at(root.path()).shoot(&ctx, &desk()).await;
+        assert!(matches!(r, Err(ToolError::Failed(_))), "{r:?}");
+        assert!(leftovers(run.path()).is_empty());
+        let g = Rc::new(Grim {
+            inner: unlocked(),
+            jpeg: vec![0xff; 4 * 1024 * 1024],
+        });
+        let ctx = ctx_in(g.clone(), run.path());
+        assert!(screen_at(root.path()).shoot(&ctx, &desk()).await.is_ok());
+        assert!(leftovers(run.path()).is_empty());
+    }
+
+    #[test]
+    fn sweep_removes_leftover_screenshots() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: d.path().join("c"),
+            state: d.path().join("s"),
+            cache: d.path().join("k"),
+            runtime: d.path().join("r"),
+        };
+        // Nothing there yet: no error, nothing created.
+        sweep_screenshots(&paths);
+        assert!(!paths.runtime.exists() && !paths.cache.exists());
+        for dir in [&paths.runtime, &paths.cache] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for f in ["screen-1.jpg", "screen-77.jpg", "mono.sock", "screen.txt"] {
+            std::fs::write(paths.runtime.join(f), "x").unwrap();
+        }
+        for f in ["screen.jpg", "screen-2.jpg"] {
+            std::fs::write(paths.cache.join(f), "x").unwrap();
+        }
+        sweep_screenshots(&paths);
+        let mut left = leftovers(&paths.runtime);
+        left.sort();
+        assert_eq!(left, ["screen.txt"]);
+        assert!(paths.runtime.join("mono.sock").exists());
+        // Only the old fixed name goes from the cache.
+        assert_eq!(leftovers(&paths.cache), ["screen-2.jpg"]);
     }
 
     #[tokio::test]
     async fn a_stale_file_is_never_sent() {
         let root = proc_root(&[]);
         let cache = tempfile::tempdir().unwrap();
-        let file = cache.path().join("screen.jpg");
+        let file = cache.path().join("screen-1.jpg");
         std::fs::write(&file, b"old screenshot").unwrap();
         // grim "succeeds" but writes nothing.
         let f = Rc::new(unlocked());
@@ -596,7 +756,7 @@ mod tests {
         let ctx = ctx_in(g.clone(), cache.path());
         let r = screen_at(root.path()).shoot(&ctx, &desk()).await;
         assert!(matches!(r, Err(ToolError::Failed(_))), "{r:?}");
-        assert!(!cache.path().join("screen.jpg").exists());
+        assert!(leftovers(cache.path()).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -612,7 +772,7 @@ mod tests {
         assert_eq!(r, Err(ToolError::Timeout));
         assert_eq!(t0.elapsed(), Duration::from_secs(5));
         assert_eq!(grim_calls(&f.calls()), 1);
-        assert!(!cache.path().join("screen.jpg").exists());
+        assert!(leftovers(cache.path()).is_empty());
     }
 
     #[tokio::test]

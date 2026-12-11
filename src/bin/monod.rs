@@ -49,6 +49,8 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
+    // Screenshots a crashed run left behind, whether or not `screen` is offered now.
+    mono::tools::sweep_screenshots(&paths);
     let agent = match agent(&config, &paths).await {
         Ok(a) => Rc::new(a),
         Err(e) => return fail(&e),
