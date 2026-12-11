@@ -6,10 +6,28 @@
   },
   "query": {
     "pages": {
+      "1000": {
+        "pageid": 1000,
+        "ns": 6,
+        "title": "File:Red panda mirror (placeholder).jpg",
+        "index": 0,
+        "imagerepository": "shared",
+        "imageinfo": [
+          {
+            "thumburl": "https://mirror.example/thumb/red-panda.jpg",
+            "thumbwidth": 1280,
+            "thumbheight": 853,
+            "url": "https://mirror.example/full/red-panda.jpg",
+            "descriptionurl": "https://mirror.example/wiki/File:Red_panda.jpg",
+            "descriptionshorturl": "https://mirror.example/w/index.php?curid=1000",
+            "mime": "image/jpeg"
+          }
+        ]
+      },
       "1002": {
         "pageid": 1002,
         "ns": 6,
-        "title": "File:Red panda (placeholder).jpg",
+        "title": "File:Red panda $(touch x).jpg",
         "index": 2,
         "imagerepository": "local",
         "imageinfo": [

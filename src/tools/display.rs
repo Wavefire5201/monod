@@ -1,7 +1,10 @@
-//! `display` tool: a picture in `imv` or a video in `mpv`, one at a time. A Hyprland rule
-//! floats and centres the `mono-display` app id and `imv` windows titled `mono: …`.
+//! `display` tool: a picture in `imv` or a video in `mpv`, one at a time, both with the app
+//! id `mono-display`, which a Hyprland rule floats and centres.
+//!
+//! No text a page, search or file chose reaches a viewer's argv beyond the absolute target:
+//! imv shell-expands its window title (`title_text`, wordexp), so it gets no `-w`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
@@ -34,12 +37,12 @@ const API_TIMEOUT: Duration = Duration::from_secs(10);
 /// Least `MemAvailable`, in KiB, for starting a video (ruling #29): mpv and yt-dlp take
 /// hundreds of MB, and the local model's watchdog kills its server below 2.5 GB.
 const MIN_AVAILABLE_KIB: u64 = 3 << 20;
-/// Limit for `systemctl --user stop`.
+/// Limit for each `systemctl --user` call.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
-/// `systemctl stop`'s exit status for a unit that isn't loaded (it already ended).
-const NOT_LOADED: i32 = 5;
-/// Longest name in a window title.
-const TITLE_MAX: usize = 80;
+/// Every display unit, for `systemctl`: tracked or left by a crashed run.
+const UNITS: &str = "mono-display-*";
+/// The viewers' Wayland app id, which the window rule matches.
+const APP_ID: &str = "mono-display";
 /// Longest host in a confirm question.
 const HOST_MAX: usize = 60;
 /// Bytes of a download the sniff looks at.
@@ -195,6 +198,19 @@ fn clear_cache(dir: &Path, keep: Option<&Path>) {
     }
 }
 
+/// Runs a `systemctl` command and returns its stdout; a non-zero exit is `Failed`.
+async fn systemctl(ctx: &ToolCtx, cmd: &[String]) -> Result<String, ToolError> {
+    let o = ctx.run.run(cmd, STOP_TIMEOUT).await?;
+    if o.status != 0 {
+        return Err(ToolError::Failed(format!(
+            "systemctl exited {}: {}",
+            o.status,
+            single_line(&o.stderr, 200)
+        )));
+    }
+    Ok(o.stdout)
+}
+
 /// Maps a 403 or 429 from Commons to `Unavailable` (ruling #33).
 fn throttled(e: ToolError) -> ToolError {
     match net::http_status(&e) {
@@ -241,8 +257,6 @@ struct Page {
     #[serde(default)]
     index: u32,
     #[serde(default)]
-    title: String,
-    #[serde(default)]
     imageinfo: Vec<Info>,
 }
 
@@ -252,8 +266,9 @@ struct Info {
     mime: Option<String>,
 }
 
-/// The first picture Commons finds for `q`, in search order: its thumbnail and title.
-async fn commons(ctx: &ToolCtx, q: &str) -> Result<(Url, String), ToolError> {
+/// The thumbnail of the first picture Commons finds for `q`, in search order. Titles are
+/// never used: they are uploaders' text.
+async fn commons(ctx: &ToolCtx, q: &str) -> Result<Url, ToolError> {
     let mut api = ctx.endpoints.commons.join("w/api.php").map_err(failed)?;
     api.query_pairs_mut()
         .append_pair("action", "query")
@@ -283,23 +298,24 @@ async fn commons(ctx: &ToolCtx, q: &str) -> Result<(Url, String), ToolError> {
                     .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"))
             })?;
             let thumb = web_url(info.thumburl.as_deref()?).ok()?;
-            let title = p.title.strip_prefix("File:").unwrap_or(&p.title).to_owned();
-            Some((thumb, title))
+            from_upload(&thumb, &ctx.endpoints.commons_upload).then_some(thumb)
         })
         .ok_or_else(|| ToolError::NotFound(NO_MATCH.into()))
 }
 
-/// `name` as an `imv` window title the window rule matches.
-fn window_title(name: &str) -> String {
-    format!("mono: {}", single_line(name, TITLE_MAX))
+/// Whether `url` lies under `base` (`https://upload.wikimedia.org/`): same scheme, host and
+/// port, and a path below its path.
+fn from_upload(url: &Url, base: &Url) -> bool {
+    url.scheme() == base.scheme()
+        && url.host_str() == base.host_str()
+        && url.port_or_known_default() == base.port_or_known_default()
+        && url.path().starts_with(base.path())
 }
 
 /// What to start and what the overlay shows.
 struct Target {
     /// The file or address handed to the viewer.
     arg: String,
-    /// The window's name, for `imv`'s title.
-    name: String,
     /// The display event's `ref`.
     shown: String,
     /// The downloaded picture, if any.
@@ -313,8 +329,6 @@ pub struct Display {
     home: PathBuf,
     /// `/proc/meminfo`, or a test's stand-in.
     meminfo: PathBuf,
-    /// The unit started last; the cache holds only its picture.
-    unit: RefCell<Option<String>>,
     /// The millisecond in the last unit name, so each name is new.
     last_ms: Cell<i64>,
 }
@@ -334,7 +348,6 @@ impl Display {
         Self {
             home,
             meminfo,
-            unit: RefCell::new(None),
             last_ms: Cell::new(0),
         }
     }
@@ -357,28 +370,29 @@ impl Display {
         }
     }
 
-    /// Stops the unit started last, if any, and empties the cache but `keep`. True when a
-    /// unit was running.
-    async fn stop(&self, ctx: &ToolCtx, keep: Option<&Path>) -> Result<bool, ToolError> {
-        let unit = self.unit.borrow_mut().take();
-        let stopped = match unit {
-            None => Ok(false),
-            Some(unit) => {
-                let cmd = ["systemctl", "--user", "stop", &unit].map(String::from);
-                match ctx.run.run(&cmd, STOP_TIMEOUT).await {
-                    Ok(o) if o.status == 0 => Ok(true),
-                    Ok(o) if o.status == NOT_LOADED => Ok(false),
-                    Ok(o) => Err(ToolError::Failed(format!(
-                        "systemctl stop exited {}: {}",
-                        o.status,
-                        single_line(&o.stderr, 200)
-                    ))),
-                    Err(e) => Err(e),
-                }
-            }
-        };
+    /// Stops every display unit and empties the cache but `keep`.
+    async fn stop(&self, ctx: &ToolCtx, keep: Option<&Path>) -> Result<(), ToolError> {
+        let cmd = ["systemctl", "--user", "stop", UNITS].map(String::from);
+        let out = systemctl(ctx, &cmd).await;
         clear_cache(&cache_dir(ctx), keep);
-        stopped
+        out.map(drop)
+    }
+
+    /// `close`: whether a display unit was active, then [`Self::stop`].
+    async fn close(&self, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
+        let cmd = [
+            "systemctl",
+            "--user",
+            "list-units",
+            UNITS,
+            "--state=active",
+            "--no-legend",
+            "--plain",
+        ]
+        .map(String::from);
+        let active = !systemctl(ctx, &cmd).await?.trim().is_empty();
+        self.stop(ctx, None).await?;
+        Ok(spoken(if active { "Closed it." } else { NOTHING }))
     }
 
     /// A file in the user's folders that `media` takes, checked as `files.open` checks.
@@ -392,7 +406,6 @@ impl Display {
         let arg = canon.to_str().ok_or_else(|| refused(BAD_NAME))?.to_owned();
         files::probe(ctx, &arg, media).await?;
         Ok(Target {
-            name: files::name_of(&canon).unwrap_or_default(),
             shown: files::home_relative(&self.home, &canon),
             arg,
             cache: None,
@@ -400,21 +413,18 @@ impl Display {
     }
 
     async fn image(&self, ctx: &ToolCtx, src: Source) -> Result<Target, ToolError> {
-        let (file, name, shown) = match src {
+        let (file, shown) = match src {
             Source::Path(p) => return self.local(ctx, p, Media::Image).await,
-            Source::Url(u) => {
-                let host = u.host_str().unwrap_or_default().to_owned();
-                (download(ctx, &u).await?, host, u.to_string())
-            }
+            Source::Url(u) => (download(ctx, &u).await?, u.to_string()),
             Source::Query(q) => {
-                let (thumb, title) = commons(ctx, &q).await?;
+                let thumb = commons(ctx, &q).await?;
                 let file = download(ctx, &thumb).await.map_err(throttled)?;
-                (file, title, format!("query:{q}"))
+                (file, format!("query:{q}"))
             }
         };
         Ok(Target {
+            // Absolute (under the cache) and named by a hash, never by the page.
             arg: file.to_str().ok_or_else(|| refused(BAD_NAME))?.to_owned(),
-            name,
             shown,
             cache: Some(file),
         })
@@ -429,7 +439,6 @@ impl Display {
                 net::check_url(&ctx.net, &u).await?;
                 Ok(Target {
                     arg: u.to_string(),
-                    name: String::new(),
                     shown: u.to_string(),
                     cache: None,
                 })
@@ -440,7 +449,6 @@ impl Display {
                 }
                 Ok(Target {
                     arg: format!("ytdl://ytsearch1:{q}"),
-                    name: String::new(),
                     shown: format!("query:{q}"),
                     cache: None,
                 })
@@ -470,18 +478,13 @@ impl Display {
             self.video(ctx, src).await?
         };
         let argv: Vec<String> = if action == Action::ShowImage {
-            vec![
-                "imv".into(),
-                "-w".into(),
-                window_title(&t.name),
-                "--".into(),
-                t.arg,
-            ]
+            // No `-w`: imv shell-expands the title.
+            vec!["imv".into(), "-i".into(), APP_ID.into(), "--".into(), t.arg]
         } else {
             let ipc = ctx.paths.runtime.join("mpv.sock");
             vec![
                 "mpv".into(),
-                "--wayland-app-id=mono-display".into(),
+                format!("--wayland-app-id={APP_ID}"),
                 format!("--input-ipc-server={}", ipc.display()),
                 "--force-window=immediate".into(),
                 "--".into(),
@@ -498,7 +501,6 @@ impl Display {
             }
             return Err(e);
         }
-        *self.unit.borrow_mut() = Some(unit);
         Ok(ToolOutput {
             display: Some((kind, t.shown)),
             ..spoken(done)
@@ -574,11 +576,7 @@ impl Tool for Display {
             let a: Args =
                 serde_json::from_value(args).map_err(|e| ToolError::BadArgs(e.to_string()))?;
             match a.action {
-                Action::Close => Ok(spoken(if self.stop(ctx, None).await? {
-                    "Closed it."
-                } else {
-                    NOTHING
-                })),
+                Action::Close => self.close(ctx).await,
                 action => {
                     let src = source(a)?;
                     self.show(ctx, action, src).await
@@ -587,7 +585,7 @@ impl Tool for Display {
         })
     }
 
-    // Closes what is showing and empties the picture cache (ruling #27).
+    // Closes every display unit and empties the picture cache (ruling #27).
     fn shutdown<'a>(&'a self, ctx: &'a ToolCtx) -> ToolFuture<'a> {
         Box::pin(async move {
             self.stop(ctx, None).await?;
@@ -612,7 +610,7 @@ mod tests {
     use crate::config::{self, Config, Paths};
     use crate::safety::{OUTSIDE, Taint, effective_tier};
     use crate::tools::files::WONT_OPEN;
-    use crate::tools::{CmdOutput, FakeRunner, NetPolicy, test_ctx, tool_tokens};
+    use crate::tools::{CmdOutput, Endpoints, FakeRunner, NetPolicy, test_ctx, tool_tokens};
 
     const FIXTURE: &str = include_str!("../../tests/data/commons.json");
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
@@ -763,6 +761,7 @@ mod tests {
             runtime: runtime.clone(),
         });
         ctx.endpoints.commons = base.clone();
+        ctx.endpoints.commons_upload = base.join("thumb/").unwrap();
         ctx.net = NetPolicy {
             allow_hosts: vec![format!(
                 "{}:{}",
@@ -827,6 +826,46 @@ mod tests {
         a.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn stop_all() -> Vec<String> {
+        argv(&["systemctl", "--user", "stop", "mono-display-*"])
+    }
+
+    fn list_active() -> Vec<String> {
+        argv(&[
+            "systemctl",
+            "--user",
+            "list-units",
+            "mono-display-*",
+            "--state=active",
+            "--no-legend",
+            "--plain",
+        ])
+    }
+
+    /// Makes `list-units` report one active display unit.
+    fn one_active(r: &Rig) {
+        r.run.script_when(
+            "systemctl",
+            "list-units",
+            CmdOutput {
+                stdout: "mono-display-1.service loaded active running /usr/bin/imv\n".into(),
+                ..CmdOutput::default()
+            },
+        );
+    }
+
+    /// No argv element carries shell syntax or text the page or file chose.
+    fn no_derived_text(r: &Rig, words: &[&str]) {
+        for c in r.run.calls() {
+            for a in &c {
+                assert!(!a.contains(['$', '`']), "{c:?}");
+                for w in words {
+                    assert!(!a.contains(w), "{w:?} in {c:?}");
+                }
+            }
+        }
+    }
+
     fn cache_file(r: &Rig, url: &Url, ext: &str) -> PathBuf {
         r.cache.join(format!("{}.{ext}", cache_stem(url)))
     }
@@ -875,23 +914,51 @@ mod tests {
         let unit = format!("--unit={}", r.unit(0));
         assert_eq!(
             r.run.calls(),
-            [argv(&[
-                "systemd-run",
-                "--user",
-                "--collect",
-                "--quiet",
-                "--expand-environment=no",
-                "-p",
-                "Type=exec",
-                &unit,
-                "--",
-                "imv",
-                "-w",
-                "mono: Red panda (placeholder).jpg",
-                "--",
-                file.to_str().unwrap(),
-            ])]
+            [
+                stop_all(),
+                argv(&[
+                    "systemd-run",
+                    "--user",
+                    "--collect",
+                    "--quiet",
+                    "--expand-environment=no",
+                    "-p",
+                    "Type=exec",
+                    &unit,
+                    "--",
+                    "imv",
+                    "-i",
+                    "mono-display",
+                    "--",
+                    file.to_str().unwrap(),
+                ]),
+            ]
         );
+        // The title `Red panda $(touch x).jpg` reaches no program.
+        no_derived_text(&r, &["Red panda", "touch"]);
+    }
+
+    #[test]
+    fn thumbnails_come_only_from_the_upload_host() {
+        let up = Endpoints::default().commons_upload;
+        assert_eq!(up.as_str(), "https://upload.wikimedia.org/");
+        let ok = |u: &str| from_upload(&Url::parse(u).unwrap(), &up);
+        assert!(ok(
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/x.jpg/1280px-x.jpg"
+        ));
+        for bad in [
+            "http://upload.wikimedia.org/x.jpg",
+            "https://upload.wikimedia.org.evil.example/x.jpg",
+            "https://upload.wikimedia.org:8443/x.jpg",
+            "https://evil.example/upload.wikimedia.org/x.jpg",
+            "https://commons.wikimedia.org/x.jpg",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        let sub = Url::parse("http://127.0.0.1:9/thumb/").unwrap();
+        let in_sub = |u: &str| from_upload(&Url::parse(u).unwrap(), &sub);
+        assert!(in_sub("http://127.0.0.1:9/thumb/a.jpg"));
+        assert!(!in_sub("http://127.0.0.1:9/full/a.jpg"));
     }
 
     #[tokio::test]
@@ -928,16 +995,12 @@ mod tests {
         let url = r.base.join("/b.png").unwrap();
         assert_eq!(o.display, Some((DisplayKind::Image, url.to_string())));
         let calls = r.run.calls();
-        let progs: Vec<&str> = calls.iter().map(|c| c[0].as_str()).collect();
-        assert_eq!(progs, ["systemd-run", "systemctl", "systemd-run"]);
-        assert_eq!(calls[1], argv(&["systemctl", "--user", "stop", &r.unit(0)]));
-        assert!(calls[0].contains(&format!("--unit={}", r.unit(0))));
-        assert!(calls[2].contains(&format!("--unit={}", r.unit(1))));
-        let host = r.base.host_str().unwrap();
-        assert_eq!(
-            r.started()[1][..3],
-            argv(&["imv", "-w", &format!("mono: {host}")])
-        );
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0], stop_all());
+        assert_eq!(calls[2], stop_all());
+        assert!(calls[1].contains(&format!("--unit={}", r.unit(0))));
+        assert!(calls[3].contains(&format!("--unit={}", r.unit(1))));
+        assert_eq!(r.started()[1][..3], argv(&["imv", "-i", "mono-display"]));
         // The same picture again keeps its (rewritten) file.
         r.image_url("/b.png").await.unwrap();
         assert_eq!(r.cached(), [b]);
@@ -1029,11 +1092,29 @@ mod tests {
             r.started(),
             [argv(&[
                 "imv",
-                "-w",
-                "mono: cat.png",
+                "-i",
+                "mono-display",
                 "--",
                 pic.to_str().unwrap()
             ])]
+        );
+        // A file name with shell syntax goes only as the target path.
+        let odd = r.docs.join("a $(id) `id`.png");
+        fs::write(&odd, PNG).unwrap();
+        r.go(json!({"action": "show_image", "path": odd}))
+            .await
+            .unwrap();
+        let started = r.started();
+        assert_eq!(
+            started[1],
+            argv(&["imv", "-i", "mono-display", "--", odd.to_str().unwrap()])
+        );
+        assert!(
+            started
+                .iter()
+                .flatten()
+                .filter(|a| a.contains('$'))
+                .all(|a| a == odd.to_str().unwrap())
         );
         assert!(
             r.run
@@ -1086,7 +1167,7 @@ mod tests {
                 .await,
             Err(refused(OUTSIDE))
         );
-        assert_eq!(r.started().len(), 1);
+        assert_eq!(r.started().len(), 2);
         let clip = r.docs.join("clip.mp4");
         fs::write(&clip, b"\0\0\0\x18ftypmp42").unwrap();
         let o = r
@@ -1097,7 +1178,7 @@ mod tests {
             o.display,
             Some((DisplayKind::Video, "~/Docs/clip.mp4".into()))
         );
-        assert_eq!(r.started()[1].last().unwrap(), clip.to_str().unwrap());
+        assert_eq!(r.started()[2].last().unwrap(), clip.to_str().unwrap());
     }
 
     #[tokio::test]
@@ -1253,54 +1334,69 @@ mod tests {
     #[tokio::test]
     async fn close_stops_the_unit_or_says_nothing_is_showing() {
         let r = rig().await;
+        // Nothing active: say so, and still sweep any leftover.
         let o = r.go(json!({"action": "close"})).await.unwrap();
         assert_eq!(o.template.as_deref(), Some("Nothing is showing."));
         assert!(o.display.is_none());
-        assert!(r.run.calls().is_empty());
+        assert_eq!(r.run.calls(), [list_active(), stop_all()]);
         r.image_url("/a.png").await.unwrap();
+        one_active(&r);
         let o = r.go(json!({"action": "close"})).await.unwrap();
         assert_eq!(o.template.as_deref(), Some("Closed it."));
         assert_eq!(
-            r.run.calls().last().unwrap(),
-            &argv(&["systemctl", "--user", "stop", &r.unit(0)])
+            r.run.calls()[r.run.calls().len() - 2..],
+            [list_active(), stop_all()]
         );
         assert!(r.cached().is_empty());
-        let o = r.go(json!({"action": "close"})).await.unwrap();
-        assert_eq!(o.template.as_deref(), Some("Nothing is showing."));
-        // A window the user already closed: its unit is gone.
-        r.image_url("/a.png").await.unwrap();
-        r.run.script(
+        // A unit monod never tracked (a crashed run's) counts too.
+        let fresh = rig().await;
+        one_active(&fresh);
+        let o = fresh.go(json!({"action": "close"})).await.unwrap();
+        assert_eq!(o.template.as_deref(), Some("Closed it."));
+        // A failing systemctl is a failure, not "nothing".
+        let bad = rig().await;
+        bad.run.script(
             "systemctl",
             CmdOutput {
-                status: 5,
+                status: 1,
+                stderr: "Failed to connect to bus".into(),
                 ..CmdOutput::default()
             },
         );
-        let o = r.go(json!({"action": "close"})).await.unwrap();
-        assert_eq!(o.template.as_deref(), Some("Nothing is showing."));
-        assert!(r.cached().is_empty());
+        assert!(matches!(
+            bad.go(json!({"action": "close"})).await,
+            Err(ToolError::Failed(_))
+        ));
     }
 
     #[tokio::test]
-    async fn shutdown_stops_the_unit_and_empties_the_cache() {
+    async fn a_failing_stop_still_shows_the_next() {
         let r = rig().await;
-        r.tool.shutdown(&r.ctx).await.unwrap();
-        assert!(r.run.calls().is_empty());
-        r.image_url("/a.png").await.unwrap();
-        // A leftover from a crashed run goes too.
-        fs::write(r.cache.join("0000000000000000.png"), PNG).unwrap();
-        r.tool.shutdown(&r.ctx).await.unwrap();
-        assert_eq!(
-            r.run.calls().last().unwrap(),
-            &argv(&["systemctl", "--user", "stop", &r.unit(0)])
+        r.run.script_when(
+            "systemctl",
+            "stop",
+            CmdOutput {
+                status: 1,
+                ..CmdOutput::default()
+            },
         );
-        assert!(r.cached().is_empty());
+        r.image_url("/a.png").await.unwrap();
+        assert_eq!(r.started().len(), 1);
     }
 
-    #[test]
-    fn window_titles_are_one_line() {
-        assert_eq!(window_title("a\nb\u{7}<c> d"), "mono: a b c d");
-        assert_eq!(window_title(&"x".repeat(200)).chars().count(), 86);
+    #[tokio::test]
+    async fn shutdown_stops_every_display_unit_and_empties_the_cache() {
+        let r = rig().await;
+        // A leftover unit or file from a crashed run goes too.
+        fs::create_dir_all(&r.cache).unwrap();
+        fs::write(r.cache.join("0000000000000000.png"), PNG).unwrap();
+        r.tool.shutdown(&r.ctx).await.unwrap();
+        assert_eq!(r.run.calls(), [stop_all()]);
+        assert!(r.cached().is_empty());
+        r.image_url("/a.png").await.unwrap();
+        r.tool.shutdown(&r.ctx).await.unwrap();
+        assert_eq!(r.run.calls().last().unwrap(), &stop_all());
+        assert!(r.cached().is_empty());
     }
 
     #[test]

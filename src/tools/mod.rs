@@ -204,6 +204,8 @@ pub struct Endpoints {
     pub ddg: Url,
     /// Wikimedia Commons API base.
     pub commons: Url,
+    /// Where Commons thumbnails must come from; others are skipped.
+    pub commons_upload: Url,
 }
 
 impl Default for Endpoints {
@@ -216,6 +218,7 @@ impl Default for Endpoints {
             geocoding: u("https://geocoding-api.open-meteo.com"),
             ddg: u("https://html.duckduckgo.com"),
             commons: u("https://commons.wikimedia.org"),
+            commons_upload: u("https://upload.wikimedia.org"),
         }
     }
 }
@@ -964,6 +967,7 @@ mod tests {
         let e = Endpoints::default();
         assert_eq!(e.ddg.as_str(), "https://html.duckduckgo.com/");
         assert_eq!(e.commons.as_str(), "https://commons.wikimedia.org/");
+        assert_eq!(e.commons_upload.as_str(), "https://upload.wikimedia.org/");
     }
 
     #[tokio::test]
