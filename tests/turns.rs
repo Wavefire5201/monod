@@ -20,6 +20,8 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 const CONFIRM_TIMEOUT: f64 = 0.3;
+/// What monod runs first: a `mono-browser` unit a crashed run left behind is stopped.
+const STARTUP_STOP: [&str; 4] = ["systemctl", "--user", "stop", "mono-browser"];
 
 struct Daemon {
     child: Child,
@@ -38,13 +40,22 @@ impl Daemon {
         self.dir.path().join("run/mono/mono.sock")
     }
 
-    /// Every argv the fake runner saw.
-    fn runner_log(&self) -> Vec<Vec<String>> {
+    /// Every argv the fake runner saw, startup's included.
+    fn raw_runner_log(&self) -> Vec<Vec<String>> {
         std::fs::read_to_string(self.dir.path().join("runner.log"))
             .unwrap_or_default()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    /// Every argv the fake runner saw after startup's leftover-browser stop.
+    fn runner_log(&self) -> Vec<Vec<String>> {
+        let mut log = self.raw_runner_log();
+        if log.first().is_some_and(|a| *a == STARTUP_STOP) {
+            log.remove(0);
+        }
+        log
     }
 
     fn ran(&self, program: &str) -> bool {
@@ -1446,6 +1457,14 @@ async fn untainted_act_runs() {
     assert!(confirms(&msgs).is_empty(), "{msgs:?}");
     assert_eq!(done_text(&msgs), "Done.");
     assert_eq!(d.runner_log(), vec![vec!["echo".to_owned(), "hi".into()]]);
+}
+
+#[tokio::test]
+async fn startup_stops_a_leftover_browser() {
+    let fake = Fake::start(Script::text(&["Hi."])).await;
+    let d = spawn(&fake, 5.0);
+    let _c = Client::connect(&d.sock()).await;
+    assert_eq!(d.raw_runner_log(), [STARTUP_STOP]);
 }
 
 #[tokio::test]

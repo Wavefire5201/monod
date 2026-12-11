@@ -366,12 +366,20 @@ impl Daemon {
         self.dir.join("run/mono/mono.sock")
     }
 
+    /// Every argv after startup's leftover-browser stop.
     fn runner_log(&self) -> Vec<Vec<String>> {
-        std::fs::read_to_string(self.dir.join("runner.log"))
+        let mut log: Vec<Vec<String>> = std::fs::read_to_string(self.dir.join("runner.log"))
             .unwrap_or_default()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+            .collect();
+        if log
+            .first()
+            .is_some_and(|a| *a == ["systemctl", "--user", "stop", "mono-browser"])
+        {
+            log.remove(0);
+        }
+        log
     }
 }
 

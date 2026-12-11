@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 pub use apps::{App, AppIndex, Apps, FAST_SCORE};
+pub use browser::stop_leftover as stop_leftover_browser;
 pub use runner::{CmdOutput, CommandRunner, FakeRunner, RealRunner, RunFuture};
 pub use screen::sweep_screenshots;
 pub use testing::{EchoAct, EchoConfirm, EchoPage, EchoScreen};

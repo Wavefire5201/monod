@@ -49,9 +49,12 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    // Screenshots a crashed run left behind, whether or not `screen` is offered now.
+    // Screenshots and a browser unit a crashed run left behind, whether or not `screen` is
+    // offered now; this process owns no browser yet.
     mono::tools::sweep_screenshots(&paths);
-    let agent = match agent(&config, &paths).await {
+    let run = runner();
+    mono::tools::stop_leftover_browser(run.as_ref()).await;
+    let agent = match agent(&config, &paths, run).await {
         Ok(a) => Rc::new(a),
         Err(e) => return fail(&e),
     };
@@ -68,7 +71,11 @@ async fn main() -> ExitCode {
 
 /// Builds the agent. Optional tools are decided here, once, so the schemas stay byte-identical
 /// for the daemon's life (ruling #37).
-async fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::LlmError> {
+async fn agent(
+    config: &Config,
+    paths: &Paths,
+    run: Rc<dyn CommandRunner>,
+) -> Result<AgentCtx, mono::llm::LlmError> {
     let router = Router::new(Client::new()?, config.llm.clone());
     let screen = match config.screen.enabled {
         ScreenMode::On => true,
@@ -89,7 +96,7 @@ async fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::Ll
         .clone()
         .map_or_else(Hypr::from_env, Hypr::at);
     let tool_ctx =
-        ToolCtx::new(runner(), Rc::new(config.clone()), Rc::new(paths.clone()))?.with_hypr(hypr);
+        ToolCtx::new(run, Rc::new(config.clone()), Rc::new(paths.clone()))?.with_hypr(hypr);
     Ok(AgentCtx::new(router, tools, tool_ctx, config))
 }
 

@@ -16,7 +16,7 @@ use super::proxy::{Connect, Limits, Proxy};
 use crate::config;
 use crate::net::{NOT_WEB, PRIVATE, check_url};
 use crate::text::single_line;
-use crate::tools::detach::spawn_unit;
+use crate::tools::detach::{PART_OF, spawn_unit};
 use crate::tools::display::mem_available_kib;
 use crate::tools::{CmdOutput, CommandRunner, ToolCtx, ToolError};
 
@@ -47,7 +47,9 @@ const PROFILE: &str = "browser-profile";
 /// `systemd-run` options of the browser unit. Brave's session bus is cut: with it, Chromium
 /// moves its processes into a scope of their own, out of `MemoryMax` (Task 3's probe).
 /// `RuntimeMaxSec` is a backstop for a unit every stop path missed.
-const UNIT_PROPS: [&str; 6] = [
+const UNIT_PROPS: [&str; 8] = [
+    "-p",
+    PART_OF,
     "-p",
     "MemoryMax=1500M",
     "-p",
@@ -591,6 +593,14 @@ async fn shut(state: &State, run: &dyn CommandRunner) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// Stops a `mono-browser` unit a crashed or killed monod left behind; run once at startup,
+/// when this process can't own one yet. A failure is logged, never fatal.
+pub async fn stop_leftover(run: &dyn CommandRunner) {
+    if let Err(e) = systemctl(run, "stop").await {
+        tracing::debug!(error = ?e, "no leftover browser stopped");
+    }
+}
+
 /// `systemctl --user is-active mono-browser` says `active`.
 async fn unit_active(ctx: &ToolCtx) -> Result<bool, ToolError> {
     let out = systemctl(ctx.run.as_ref(), "is-active").await?;
@@ -894,6 +904,8 @@ pub(crate) mod testing {
                 "--description=mono browser",
                 "--unit=mono-browser",
                 "-p",
+                "PartOf=mono.service",
+                "-p",
                 "MemoryMax=1500M",
                 "-p",
                 "RuntimeMaxSec=4h",
@@ -996,9 +1008,30 @@ mod tests {
 
     use super::testing::*;
     use super::*;
-    use crate::tools::CmdOutput;
+    use crate::tools::{CmdOutput, FakeRunner};
 
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn startup_stops_a_leftover_unit() {
+        let run = FakeRunner::new();
+        run.script("systemctl", CmdOutput::default());
+        stop_leftover(&run).await;
+        // Not loaded (exit 5) or no systemctl: logged, never fatal.
+        run.script(
+            "systemctl",
+            CmdOutput {
+                status: 5,
+                ..CmdOutput::default()
+            },
+        );
+        stop_leftover(&run).await;
+        stop_leftover(&FakeRunner::new()).await;
+        let stop: Vec<String> = ["systemctl", "--user", "stop", "mono-browser"]
+            .map(String::from)
+            .into();
+        assert_eq!(run.calls(), [stop.clone(), stop]);
+    }
 
     #[test]
     fn daemon_outlives_the_session_idle() {

@@ -5,6 +5,8 @@
 mod proxy;
 mod session;
 
+pub use session::stop_leftover;
+
 use std::cell::{Cell, RefCell};
 
 use schemars::JsonSchema;

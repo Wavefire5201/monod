@@ -70,8 +70,8 @@ executable or exec-capable (magic bytes, markers, playlists), and `xdg-mime quer
 names one of 34 exact MIME types (images, audio, video, PDF, text, office documents); anything else is
 refused. `files.write` creates or appends text under `[files] write` only.
 
-`display` runs `imv` or `mpv` as a transient unit with the app id `mono-display`, one at a
-time; a window rule floats and centres that class (README). imv shell-expands its window title,
+`display` runs `imv` or `mpv` as a transient unit (`PartOf=mono.service`, so it closes with
+the daemon) with the app id `mono-display`, one at a time; a window rule floats and centres that class (README). imv shell-expands its window title,
 so mono passes no `-w`: no text a page, search or file chose reaches a viewer's argv beyond the
 absolute target path.
 
@@ -152,7 +152,7 @@ over CDP. `monod` itself writes no CDP code.
 
   ```
   systemd-run --user --collect --quiet --expand-environment=no -p Type=exec
-    --description="mono browser" --unit=mono-browser
+    --description="mono browser" --unit=mono-browser -p PartOf=mono.service
     -p MemoryMax=1500M -p RuntimeMaxSec=4h -E DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
     -- /usr/bin/brave --headless=new --user-data-dir=$XDG_STATE_HOME/mono/browser-profile
     --remote-debugging-address=127.0.0.1 --remote-debugging-port=<cdp_port>
@@ -167,7 +167,8 @@ over CDP. `monod` itself writes no CDP code.
   stays in the unit. `systemctl --user stop mono-browser` ends the whole tree either way.
 - **Session:** the first `read` checks `systemctl --user is-active mono-browser`. A unit this
   `monod` started is reused. One it didn't start (left by a crashed run) is stopped first, since
-  its Brave points at a proxy port that no longer exists. If the CDP port still answers, the
+  its Brave points at a proxy port that no longer exists; `monod` also stops any `mono-browser`
+  at startup, and `PartOf=mono.service` stops it with the daemon. If the CDP port still answers, the
   session refuses ("the browser port is busy") rather than attach to a browser that isn't ours.
   It also refuses below 4 GB `MemAvailable`. Then it starts the proxy, prepares the profile,
   starts the unit and waits up to 5 s for the port. Five idle minutes (`[browser] idle`) after
