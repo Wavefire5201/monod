@@ -77,7 +77,7 @@ over CDP. `monod` itself writes no CDP code.
 
   ```
   systemd-run --user --collect --quiet --expand-environment=no -p Type=exec --unit=mono-browser
-    -p MemoryMax=1500M -E DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+    -p MemoryMax=1500M -p RuntimeMaxSec=4h -E DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
     -- /usr/bin/brave --headless=new --user-data-dir=$XDG_STATE_HOME/mono/browser-profile
     --remote-debugging-address=127.0.0.1 --remote-debugging-port=<cdp_port>
     --no-first-run --no-default-browser-check --disable-extensions
@@ -96,14 +96,20 @@ over CDP. `monod` itself writes no CDP code.
   It also refuses below 4 GB `MemAvailable`. Then it starts the proxy, prepares the profile,
   starts the unit and waits up to 5 s for the port. Five idle minutes (`[browser] idle`) after
   the last call it runs `agent-browser close` and stops the unit. Daemon shutdown does the same.
+  The session is recorded, with its idle task running, before the unit starts. So a turn
+  cancelled mid-start still ends it: a drop guard moves the idle deadline to now. A failed
+  `systemctl stop` keeps the session, which is retried one idle period later or on the next stop.
+  `RuntimeMaxSec=4h` is the backstop for a unit every path missed.
 - **Profile settings:** before every start, monod merges its keys into the profile's `Local State`
   (`brave.p3a.enabled`, `brave.stats.reporting_enabled`, `user_experience_metrics.reporting_enabled`
   all false) and `Default/Preferences` (`webrtc.ip_handling_policy = "disable_non_proxied_udp"`,
-  plus `nonproxied_udp_enabled` and `multiple_routes_enabled` false). Other keys stay.
+  plus `nonproxied_udp_enabled` and `multiple_routes_enabled` false). Other keys stay. Only a
+  regular file is read, and the result is written to a new temp file renamed into place, so a
+  symlink there is replaced, never followed.
 - **CLI calls** carry their environment and working directory as an argv prefix:
   `["env", "-C", "$XDG_RUNTIME_DIR/mono/agent-browser",
   "AGENT_BROWSER_SOCKET_DIR=$XDG_RUNTIME_DIR/mono/agent-browser",
-  "AGENT_BROWSER_IDLE_TIMEOUT_MS=300000", "AGENT_BROWSER_NO_VERSION_CHECK=1", "agent-browser",
+  "AGENT_BROWSER_IDLE_TIMEOUT_MS=<max(idle + 60 s, 300 s)>", "AGENT_BROWSER_NO_VERSION_CHECK=1", "agent-browser",
   "--cdp", "<port>", …]`, run with a 1 MiB output cap. The socket dir is mode 0700, and as the
   working directory it keeps the CLI from picking up an `agent-browser.json` from monod's
   `$HOME`. `AGENT_BROWSER_NO_VERSION_CHECK=1` stops the daemon's per-start HTTPS fetch of
@@ -144,9 +150,22 @@ web sockets) and absolute-URI `http://` requests. For each one it resolves the h
 same resolver and rule as `web_fetch` (`net::check_url`) and refuses with a 403 when any answer
 is loopback, private, link-local, CGNAT, ULA or unspecified, names that resolve there included.
 Otherwise it connects only to the checked addresses, so a second DNS answer can't differ, and
-pipes bytes. Plain http is one request per connection (`Connection: close` upstream), with
-`Proxy-*` headers dropped. At most 64 connections, a 10 s head timeout and a 60 s idle timeout
-apply. A navigation that fails after the proxy refused something is reported as "I can't open
+pipes bytes. The proxy gets no `allow_hosts` exemption (a configured `SearXNG` is reachable by
+`web_search`, not by page script).
+
+Plain http is one request per client connection:
+- The request goes upstream with `Host` rewritten to the URI's authority, `Proxy-*`,
+  `Connection` and `Keep-Alive` dropped, and `Connection: close` added.
+- Its body is forwarded only by `Content-Length` (a chunked request gets a 411).
+- The reply's hop-by-hop headers are replaced by `Connection: close` and
+  `Proxy-Connection: close`.
+- After the reply body (by `Content-Length`, or to the upstream's EOF) the client is closed.
+
+So a second request on the connection never reaches the upstream, even one that answers
+keep-alive.
+
+At most 32 connections, a 10 s head timeout, a 60 s idle timeout and 256 KiB `SO_RCVBUF` and
+`SO_SNDBUF` on both sockets apply. A navigation that fails after the proxy refused something is reported as "I can't open
 local or private addresses." `--proxy-bypass-list=<-loopback>` removes Chromium's implicit
 loopback bypass.
 
