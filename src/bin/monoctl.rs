@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use mono::config::{Config, Paths, Provider};
+use mono::memory::Store;
+use mono::memory::cli::{self, Consent, Forgot};
+use mono::memory::embed::POTION;
 use mono::protocol::{ClientMsg, ServerMsg, Source, StatusInfo, decode_server, encode_client};
 use serde_json::Value;
 
@@ -26,7 +30,7 @@ fn main() -> ExitCode {
         Some("memory") => memory(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             eprintln!(
-                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | memory fetch-model | --version"
+                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | memory list|search|forget|export|fetch-model | --version"
             );
             ExitCode::from(2)
         }
@@ -241,12 +245,7 @@ fn run_ask(text: &str) -> Result<(), String> {
     }
 }
 
-/// One line from `input`; only `y`/`yes` (any case) is yes, EOF and errors are no.
-fn read_yes(input: &mut impl BufRead) -> bool {
-    let mut line = String::new();
-    input.read_line(&mut line).is_ok_and(|n| n > 0)
-        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
+use mono::memory::cli::read_yes;
 
 /// `doctor [--setup [--force]]`: check the install, or copy the CPA key into place.
 fn doctor(args: &[String]) -> ExitCode {
@@ -288,14 +287,28 @@ fn doctor(args: &[String]) -> ExitCode {
     }
 }
 
-/// `memory fetch-model`.
+const MEMORY_USAGE: &str = "usage: monoctl memory list [--all] [--json] | search TEXT... | forget ID... [--yes] | export [PATH] [--force] | fetch-model";
+
+/// `memory list|search|forget|export|fetch-model`. All but `fetch-model` open `memory.db`
+/// directly, so they work with monod running or stopped.
 fn memory(args: &[String]) -> ExitCode {
-    if args.len() != 1 || args[0] != "fetch-model" {
-        eprintln!("usage: monoctl memory fetch-model");
+    let Some((cmd, rest)) = args.split_first() else {
+        eprintln!("{MEMORY_USAGE}");
         return ExitCode::from(2);
-    }
-    match fetch_model() {
-        Ok(()) => ExitCode::SUCCESS,
+    };
+    let result = match cmd.as_str() {
+        "list" => memory_list(rest),
+        "search" => memory_search(rest),
+        "forget" => memory_forget(rest),
+        "export" => memory_export(rest),
+        "fetch-model" if rest.is_empty() => fetch_model().map(|()| ExitCode::SUCCESS),
+        _ => {
+            eprintln!("{MEMORY_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("monoctl: {msg}");
             ExitCode::FAILURE
@@ -303,24 +316,156 @@ fn memory(args: &[String]) -> ExitCode {
     }
 }
 
+fn usage_err(what: &str) -> ExitCode {
+    eprintln!("{what}");
+    ExitCode::from(2)
+}
+
+/// The database read-only, or `None` when monod hasn't made it yet.
+fn read_store() -> Result<(Paths, Option<Store>), String> {
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let store = cli::open_existing(&cli::db_path(&paths)).map_err(|e| e.to_string())?;
+    Ok((paths, store))
+}
+
+fn memory_list(args: &[String]) -> Result<ExitCode, String> {
+    if let Some(bad) = args
+        .iter()
+        .find(|a| !matches!(a.as_str(), "--all" | "--json"))
+    {
+        return Ok(usage_err(&format!(
+            "monoctl memory list: unknown argument {bad}"
+        )));
+    }
+    let all = args.iter().any(|a| a == "--all");
+    let (_, store) = read_store()?;
+    let facts = match &store {
+        Some(s) => s.list(all).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", cli::list_json(&facts));
+    } else {
+        print!("{}", cli::list_text(&facts, &TimeZone::system()));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn memory_search(args: &[String]) -> Result<ExitCode, String> {
+    let query = args.join(" ");
+    if query.trim().is_empty() {
+        return Ok(usage_err("usage: monoctl memory search TEXT..."));
+    }
+    let (paths, store) = read_store()?;
+    let Some(store) = store else {
+        println!("No matches.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let (emb, why) = cli::load_embedder(&paths, &POTION);
+    if emb.is_none() {
+        eprintln!("monoctl: keyword search only: {why}");
+    }
+    let hits = cli::search(&store, emb.as_deref(), &query).map_err(|e| e.to_string())?;
+    print!("{}", cli::search_text(&hits, &TimeZone::system()));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn memory_forget(args: &[String]) -> Result<ExitCode, String> {
+    let yes = args.iter().any(|a| a == "--yes");
+    let mut ids = Vec::new();
+    for a in args.iter().filter(|a| *a != "--yes") {
+        match a.trim_start_matches('#').parse::<i64>() {
+            Ok(id) => ids.push(id),
+            Err(_) => {
+                return Ok(usage_err(&format!("monoctl memory forget: not an id: {a}")));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(usage_err("usage: monoctl memory forget ID... [--yes]"));
+    }
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let db = cli::db_path(&paths);
+    if !db.exists() {
+        eprintln!(
+            "monoctl: no memories: {}",
+            ids.iter()
+                .map(|i| format!("#{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    let mut store = Store::open(&db).map_err(|e| e.to_string())?;
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let consent = if yes {
+        Consent::Yes
+    } else if stdin_is_tty() {
+        Consent::Ask(&mut input)
+    } else {
+        Consent::Unavailable
+    };
+    let done = cli::forget(&mut store, &ids, consent, &mut std::io::stdout())
+        .map_err(|e| e.to_string())?;
+    Ok(match done {
+        Forgot::Done(n) => {
+            println!("Forgot {n}.");
+            ExitCode::SUCCESS
+        }
+        Forgot::Declined => {
+            println!("Nothing forgotten.");
+            ExitCode::FAILURE
+        }
+        Forgot::NeedsYes => {
+            eprintln!("monoctl: not a terminal; pass --yes to forget without asking");
+            ExitCode::from(2)
+        }
+        Forgot::Unknown(ids) => {
+            let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+            eprintln!("monoctl: no such memory: {}", list.join(" "));
+            ExitCode::FAILURE
+        }
+    })
+}
+
+fn stdin_is_tty() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+fn memory_export(args: &[String]) -> Result<ExitCode, String> {
+    let force = args.iter().any(|a| a == "--force");
+    let paths: Vec<&String> = args.iter().filter(|a| *a != "--force").collect();
+    if paths.len() > 1 || paths.iter().any(|a| a.starts_with("--")) {
+        return Ok(usage_err("usage: monoctl memory export [PATH] [--force]"));
+    }
+    let (_, store) = read_store()?;
+    let empty;
+    let store = if let Some(s) = &store {
+        s
+    } else {
+        empty = Store::open_in_memory().map_err(|e| e.to_string())?;
+        &empty
+    };
+    let json = cli::export(store).map_err(|e| e.to_string())?;
+    match paths.first() {
+        Some(p) => cli::write_export(Path::new(p), &json, force).map_err(|e| e.to_string())?,
+        None => println!(
+            "{}",
+            serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?
+        ),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Downloads the embedding model at its pinned revision and verifies every file. This is the
 /// only download path: monod never fetches it. Does nothing when the files are already there
 /// and verified.
 fn fetch_model() -> Result<(), String> {
-    use mono::memory::embed::{
-        HF_BASE, POTION, download_redirect_policy, fetch_model, model_dir, model_verified,
-    };
+    use mono::memory::embed::{HF_BASE, download_redirect_policy, fetch_model, model_dir};
     let paths = Paths::from_env().map_err(|e| e.to_string())?;
     let dir = model_dir(&paths, POTION.name);
-    let print = || {
-        for f in POTION.files {
-            println!("{:>10}  {}", f.size, f.name);
-        }
-    };
-    if model_verified(&dir, &POTION).map_err(|e| e.to_string())? {
-        println!("{} already present in {}", POTION.name, dir.display());
-        print();
-        println!("ok");
+    if cli::report_if_present(&dir, &POTION, &mut std::io::stdout()).map_err(|e| e.to_string())? {
         return Ok(());
     }
     mono::llm::install_crypto();
@@ -345,7 +490,7 @@ fn fetch_model() -> Result<(), String> {
     );
     rt.block_on(fetch_model(&http, &base, &dir, &POTION))
         .map_err(|e| e.to_string())?;
-    print();
+    cli::print_files(&POTION, &mut std::io::stdout()).map_err(|e| e.to_string())?;
     println!("ok");
     Ok(())
 }
@@ -409,11 +554,13 @@ async fn run_checks() -> Vec<(String, Check)> {
             Config::default()
         }
     };
-    let socket = match fetch_status() {
+    let status = fetch_status();
+    let socket = match &status {
         Ok(_) => Check::Ok(String::new()),
-        Err(e) => Check::Fail(e),
+        Err(e) => Check::Fail(e.clone()),
     };
     out.push(("socket".into(), socket));
+    out.extend(memory_checks(status.as_ref().ok()));
     // Plain-http endpoints only, but reqwest wants a provider; same one as monod.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -467,6 +614,44 @@ async fn run_checks() -> Vec<(String, Check)> {
     out.push(("hyprland".into(), check_hyprland().await));
     out.push(("monoline".into(), check_monoline().await));
     out.push(("local vision".into(), check_vision(&cfg).await));
+    out
+}
+
+/// The memory lines: the database as monoctl sees it (never created or migrated here), what
+/// monod says about its own memory, and whether the embedding model is on disk.
+fn memory_checks(status: Option<&StatusInfo>) -> Vec<(String, Check)> {
+    let mut out = Vec::new();
+    let Ok(paths) = Paths::from_env() else {
+        return out;
+    };
+    let db = match cli::inspect(&cli::db_path(&paths)) {
+        Ok(None) => Check::Info("none yet (monod hasn't run)"),
+        Ok(Some(i)) => {
+            let counts = format!("{} facts, {} pending", i.facts, i.pending);
+            if i.loose.is_empty() {
+                Check::Ok(counts)
+            } else {
+                Check::Warn(format!("{counts}; {}, want 0600/0700", i.loose.join(", ")))
+            }
+        }
+        Err(e) => Check::Fail(e.to_string()),
+    };
+    out.push(("memory".into(), db));
+    if let Some(s) = status {
+        let monod = match s.memory.as_str() {
+            "on" => Check::Ok("on".into()),
+            m if m.starts_with("disabled") => Check::Fail(m.into()),
+            m => Check::Warn(m.into()),
+        };
+        out.push(("monod memory".into(), monod));
+    }
+    let dir = mono::memory::embed::model_dir(&paths, POTION.name);
+    let embedder = if mono::memory::embed::model_present(&dir, &POTION) {
+        Check::Ok(String::new())
+    } else {
+        Check::Missing("run monoctl memory fetch-model".into())
+    };
+    out.push(("embedder".into(), embedder));
     out
 }
 

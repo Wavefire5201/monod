@@ -2,6 +2,7 @@
 //! episodes, the profile and the writer queue. [`Store`] is the sync core shared by monod
 //! and monoctl.
 
+pub mod cli;
 pub mod embed;
 pub mod facade;
 pub mod recall;
