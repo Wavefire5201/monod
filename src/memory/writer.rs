@@ -9,7 +9,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use super::recall::{RecallOpts, recall};
 use super::secrets::looks_secret;
 use super::store::{
     entities_in, entity_name, insert_fact_in, link_in, profile_in, relate_in, same_text_in,
-    set_profile_in, supersede_in, upsert_entity_in,
+    set_profile_in, supersede_in, text_hash, upsert_entity_in,
 };
 use super::{EntityKind, FACT_MAX, FactKind, Memory, MemoryError, NewFact, Store};
 use crate::conversation::{TRANSCRIPT_MAX, truncate_chars};
@@ -348,6 +348,9 @@ pub struct Outcome {
     /// The embedder returned the wrong number of vectors, so new facts have none yet.
     #[serde(default)]
     pub vectors_missing: bool,
+    /// Facts skipped because they were forgotten after the job was queued.
+    #[serde(default)]
+    pub skipped_forgotten: usize,
 }
 
 /// The system prompt of the writer call. Fixed bytes.
@@ -1085,6 +1088,117 @@ fn apply_entities(
     Ok(ids)
 }
 
+/// The indexes of `facts` whose text was forgotten at or after job `job_id` was queued: the
+/// transcript predates the forget, so writing them would bring them back.
+fn forgotten_since_queued(
+    c: &Connection,
+    job_id: Option<i64>,
+    facts: &[OutFact],
+) -> Result<Vec<usize>, MemoryError> {
+    let Some(id) = job_id else {
+        return Ok(Vec::new());
+    };
+    let queued: Option<i64> = c
+        .query_row(
+            "SELECT queued FROM pending_writes WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(queued) = queued else {
+        return Ok(Vec::new());
+    };
+    let mut st =
+        c.prepare_cached("SELECT count(*) FROM facts WHERE forgot_hash = ?1 AND forgotten >= ?2")?;
+    let mut out = Vec::new();
+    for (i, f) in facts.iter().enumerate() {
+        let n: i64 = st.query_row(params![text_hash(&f.text), queued], |r| r.get(0))?;
+        if n > 0 {
+            out.push(i);
+        }
+    }
+    Ok(out)
+}
+
+/// `v` without its facts forgotten since job `job_id` was queued
+/// ([`forgotten_since_queued`]), their vectors dropped from `vecs`; `None` when there are none.
+fn drop_forgotten(
+    c: &Connection,
+    job_id: Option<i64>,
+    v: &Valid,
+    vecs: &mut Option<(String, Vec<Vector>)>,
+    out: &mut Outcome,
+) -> Result<Option<Valid>, MemoryError> {
+    let gone = forgotten_since_queued(c, job_id, &v.facts)?;
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    out.skipped_forgotten = gone.len();
+    if let Some((_, vs)) = vecs.as_mut() {
+        let mut i = 0;
+        vs.retain(|_| {
+            i += 1;
+            !gone.contains(&(i - 1))
+        });
+    }
+    Ok(Some(without_facts(v, &gone)))
+}
+
+/// `v` without the facts at `gone`, their relations, the entities only they name, and the
+/// episode, which may restate them.
+fn without_facts(v: &Valid, gone: &[usize]) -> Valid {
+    let lower = |n: &String| n.to_lowercase();
+    let mut kept_names = HashSet::new();
+    let mut gone_names = HashSet::new();
+    let mut index = Vec::with_capacity(v.facts.len());
+    let mut facts = Vec::new();
+    for (i, f) in v.facts.iter().enumerate() {
+        if gone.contains(&i) {
+            gone_names.extend(f.entities.iter().map(lower));
+            index.push(None);
+        } else {
+            kept_names.extend(f.entities.iter().map(lower));
+            index.push(Some(facts.len()));
+            facts.push(f.clone());
+        }
+    }
+    let relations: Vec<OutRelation> = v
+        .relations
+        .iter()
+        .filter_map(|r| {
+            let Some(fact) = index.get(r.fact).copied().flatten() else {
+                gone_names.extend([lower(&r.subj), lower(&r.obj)]);
+                return None;
+            };
+            Some(OutRelation { fact, ..r.clone() })
+        })
+        .collect();
+    for r in &relations {
+        kept_names.extend([lower(&r.subj), lower(&r.obj)]);
+    }
+    let entities = v
+        .entities
+        .iter()
+        .filter(|e| {
+            let names: Vec<String> = std::iter::once(&e.name)
+                .chain(&e.aliases)
+                .map(lower)
+                .collect();
+            names.iter().any(|n| kept_names.contains(n))
+                || !names.iter().any(|n| gone_names.contains(n))
+        })
+        .cloned()
+        .collect();
+    Valid {
+        facts,
+        entities,
+        relations,
+        profile: v.profile.clone(),
+        episode: None,
+        dropped_secrets: v.dropped_secrets,
+    }
+}
+
 /// Test hooks that make [`apply_tx`] fail part-way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), expect(dead_code, reason = "constructed only by tests"))]
@@ -1112,7 +1226,7 @@ fn apply_tx(
     let vectors_missing = vecs
         .as_ref()
         .is_some_and(|(_, vs)| vs.len() != v.facts.len());
-    let vecs = vecs.filter(|_| !vectors_missing);
+    let mut vecs = vecs.filter(|_| !vectors_missing);
     let tx = store
         .conn()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1121,6 +1235,8 @@ fn apply_tx(
         vectors_missing,
         ..Outcome::default()
     };
+    let kept = drop_forgotten(&tx, job_id, v, &mut vecs, &mut out)?;
+    let v = kept.as_ref().unwrap_or(v);
     let rows = apply_facts(&tx, v, job, vecs.as_ref(), now, fault, &mut out)?;
     let ids = apply_entities(&tx, &v.entities)?;
     let resolve = |name: &str| -> Option<i64> {
@@ -2242,6 +2358,53 @@ mod tests {
             )
             .unwrap();
         s.conn().last_insert_rowid()
+    }
+
+    /// Final review: a job queued before a forget can't bring the fact back; one queued
+    /// after it (the user said it again) can.
+    #[test]
+    fn a_forgotten_fact_stays_forgotten_by_jobs_queued_before() {
+        let mut s = store();
+        let text = "The user's sister Mei lives in Lisbon.";
+        let x = add(&mut s, text, t(0));
+        let j = job(vec![line(Role::User, "my sister Mei lives in Lisbon")]);
+        let before = enqueue(&mut s, &j);
+        s.forget(&[x], t(10)).unwrap();
+        let mut o = good();
+        o.facts[0].supersedes = None;
+        o.facts.push(fact("The user likes tea."));
+        let v = validate(o, &input(&[])).unwrap();
+        let out = apply(&mut s, None, Some(before), &v, &j, t(20)).unwrap();
+        assert_eq!((out.added.len(), out.skipped_forgotten), (1, 1), "{out:?}");
+        let texts = |s: &mut Store| -> Vec<String> {
+            s.list(false).unwrap().into_iter().map(|f| f.text).collect()
+        };
+        assert_eq!(texts(&mut s), ["The user likes tea."]);
+        // Its relations, the entities only it named and the episode went with it.
+        assert_eq!(count(&mut s, "SELECT count(*) FROM relations"), 0);
+        assert_eq!(
+            count(&mut s, "SELECT count(*) FROM entities WHERE name <> 'user'"),
+            0
+        );
+        assert_eq!(
+            count(
+                &mut s,
+                "SELECT count(*) FROM episodes WHERE summary IS NOT NULL"
+            ),
+            0
+        );
+        // Queued after the forget: the user said it anew.
+        s.conn()
+            .execute(
+                "INSERT INTO pending_writes(kind, source_key, payload, queued)
+                 VALUES ('conversation', 'conv:c2', ?1, ?2)",
+                params![serde_json::to_string(&j).unwrap(), t(30).as_second()],
+            )
+            .unwrap();
+        let after = s.conn().last_insert_rowid();
+        let out = apply(&mut s, None, Some(after), &v, &j, t(40)).unwrap();
+        assert_eq!((out.added.len(), out.skipped_forgotten), (1, 0), "{out:?}");
+        assert!(texts(&mut s).contains(&text.to_owned()));
     }
 
     #[test]

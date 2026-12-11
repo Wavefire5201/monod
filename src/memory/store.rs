@@ -11,6 +11,7 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Type, ValueR
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, ToSql, TransactionBehavior, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::embed::{Vector, to_blob};
 use super::writer::{Job, JobSource};
@@ -181,6 +182,18 @@ pub fn normalize(text: &str) -> String {
         .to_lowercase()
         .trim_end_matches(['.', '!', '?', ' '])
         .to_owned()
+}
+
+/// The hex SHA-256 of [`normalize`]d `text`: what a forgotten fact keeps.
+#[must_use]
+pub fn text_hash(text: &str) -> String {
+    Sha256::digest(normalize(text))
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 impl FactKind {
@@ -558,11 +571,13 @@ impl Store {
                  WHERE conv = (SELECT source_conv FROM facts WHERE id = ?1)",
                 [id],
             )?;
+            let text: Option<String> =
+                tx.query_row("SELECT text FROM facts WHERE id = ?1", [id], |r| r.get(0))?;
             tx.execute(
                 "UPDATE facts SET text = NULL, norm = NULL, forgotten = ?2,
-                     valid_to = coalesce(valid_to, ?2)
+                     valid_to = coalesce(valid_to, ?2), forgot_hash = ?3
                  WHERE id = ?1",
-                params![id, now.as_second()],
+                params![id, now.as_second(), text.as_deref().map(text_hash)],
             )?;
             for sql in [
                 "DELETE FROM facts_vec WHERE fact_id = ?1",

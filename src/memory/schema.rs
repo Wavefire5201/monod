@@ -1,7 +1,9 @@
 //! Schema migrations, tracked by `PRAGMA user_version`.
 //!
 //! Times are INTEGER unix seconds. Forgotten facts stay as id tombstones (`text` and `norm`
-//! NULL) so ids are never reused and `superseded_by` links stay valid.
+//! NULL) so ids are never reused and `superseded_by` links stay valid. A tombstone keeps
+//! `forgot_hash`, the SHA-256 of its normalized text, so a write queued before the forget
+//! can't bring the fact back.
 
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -22,9 +24,11 @@ CREATE TABLE facts (
     valid_to      INTEGER,
     source_conv   TEXT,
     superseded_by INTEGER REFERENCES facts(id),
-    forgotten     INTEGER
+    forgotten     INTEGER,
+    forgot_hash   TEXT
 );
 CREATE INDEX facts_norm ON facts(norm);
+CREATE INDEX facts_forgot_hash ON facts(forgot_hash) WHERE forgot_hash IS NOT NULL;
 CREATE INDEX facts_superseded_by ON facts(superseded_by);
 
 CREATE VIRTUAL TABLE facts_fts USING fts5(
