@@ -51,7 +51,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_conns: 64,
+            max_conns: 32,
             head_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(10),
             idle: Duration::from_secs(60),
@@ -59,8 +59,11 @@ impl Default for Limits {
     }
 }
 
-/// Largest request head read, in bytes.
+/// Largest request or response head read, in bytes.
 const HEAD_MAX: usize = 16 * 1024;
+/// `SO_RCVBUF` and `SO_SNDBUF` of both sockets of a connection: bounds the kernel memory a
+/// connection can hold inside monod's `MemoryMax`.
+const SOCK_BUF: usize = 256 * 1024;
 
 const FORBIDDEN: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -69,6 +72,8 @@ const BAD_GATEWAY: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const BUSY: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const LENGTH_REQUIRED: &[u8] =
+    b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 
 /// A running proxy; dropping it stops the listener and every connection.
@@ -165,11 +170,22 @@ async fn accept_loop(listener: TcpListener, shared: Rc<Shared>) {
 struct Request {
     /// The target, as a URL for [`check_url`] (`https://host:port/` for `CONNECT`).
     url: Url,
-    /// The head to send upstream, or `None` for a `CONNECT` tunnel.
-    forward: Option<Vec<u8>>,
+    /// A plain-http request to send on, or `None` for a `CONNECT` tunnel.
+    forward: Option<Forward>,
 }
 
-/// Reads up to the end of the request head; returns the head and any bytes after it.
+/// One plain-http request, rewritten for the upstream.
+#[derive(Debug, PartialEq, Eq)]
+struct Forward {
+    /// Origin-form head with `Host` set from the URI and `Connection: close`.
+    head: Vec<u8>,
+    /// Request body bytes (`Content-Length`) that follow the head.
+    body: u64,
+    /// A `HEAD` request: the reply has no body whatever its headers say.
+    head_only: bool,
+}
+
+/// Reads up to the end of a head; returns the head and any bytes after it.
 async fn read_head(s: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
@@ -191,67 +207,156 @@ async fn read_head(s: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> 
     }
 }
 
-/// Hop-by-hop and proxy headers that never go upstream.
-const DROPPED: [&str; 4] = [
+/// Hop-by-hop and proxy headers that never pass, either way. `Host` is rewritten.
+const DROPPED: [&str; 5] = [
     "proxy-connection",
     "proxy-authorization",
     "connection",
     "keep-alive",
+    "host",
 ];
 
-/// Parses a request head: `CONNECT host:port` or an absolute `http://` URI.
-fn parse(head: &[u8]) -> Option<Request> {
-    let text = std::str::from_utf8(head).ok()?;
+/// The name of header line `h`.
+fn header_name(h: &str) -> &str {
+    h.split(':').next().unwrap_or_default().trim()
+}
+
+/// The single `Content-Length` among `lines`: `Ok(0)` when absent, `Err` when malformed or
+/// when several disagree.
+fn content_length<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Option<u64>, ()> {
+    let mut found = None;
+    for h in lines {
+        if header_name(h).eq_ignore_ascii_case("content-length") {
+            let v = h.split_once(':').map_or("", |(_, v)| v.trim());
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            let n: u64 = v.parse().map_err(|_| ())?;
+            if found.is_some_and(|f| f != n) {
+                return Err(());
+            }
+            found = Some(n);
+        }
+    }
+    Ok(found)
+}
+
+/// Parses a request head: `CONNECT host:port` or an absolute `http://` URI. `Err` holds the
+/// reply to send instead.
+fn parse(head: &[u8]) -> Result<Request, &'static [u8]> {
+    let text = std::str::from_utf8(head).map_err(|_| BAD)?;
     let mut lines = text.split("\r\n");
-    let first = lines.next()?;
+    let first = lines.next().ok_or(BAD)?;
     let mut parts = first.split(' ');
-    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(BAD);
+    };
     let token = !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase());
-    if parts.next().is_some() || !token || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        return None;
+    if !token || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(BAD);
     }
     if method == "CONNECT" {
-        let (_, port) = target.rsplit_once(':')?;
+        let (_, port) = target.rsplit_once(':').ok_or(BAD)?;
         let plain = !target.contains(['/', '@', '?', '#', '\\']);
         if !plain || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+            return Err(BAD);
         }
-        let url = Url::parse(&format!("https://{target}/")).ok()?;
-        return Some(Request { url, forward: None });
+        let url = Url::parse(&format!("https://{target}/")).map_err(|_| BAD)?;
+        return Ok(Request { url, forward: None });
     }
-    let url = Url::parse(target).ok()?;
+    let url = Url::parse(target).map_err(|_| BAD)?;
     let ok = url.scheme() == "http"
-        && url.has_host()
         && url.username().is_empty()
         && url.password().is_none()
         && target
             .get(..7)
             .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
-    if !ok {
-        return None;
+    let Some(host) = url.host_str().filter(|_| ok) else {
+        return Err(BAD);
+    };
+    let headers: Vec<&str> = lines.take_while(|l| !l.is_empty()).collect();
+    // A body only with a length, so a second request can never ride in as body bytes.
+    if headers
+        .iter()
+        .any(|h| header_name(h).eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return Err(LENGTH_REQUIRED);
     }
+    let body = content_length(headers.iter().copied()).map_err(|()| BAD)?;
     let path = match url.query() {
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_owned(),
     };
-    let mut out = format!("{method} {path} {version}\r\n");
-    for h in lines.take_while(|l| !l.is_empty()) {
-        let name = h.split(':').next().unwrap_or_default().trim();
-        if !DROPPED.iter().any(|d| name.eq_ignore_ascii_case(d)) {
+    let authority = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+    let mut out = format!("{method} {path} {version}\r\nHost: {authority}\r\n");
+    for h in headers {
+        if !DROPPED
+            .iter()
+            .any(|d| header_name(h).eq_ignore_ascii_case(d))
+        {
             out.push_str(h);
             out.push_str("\r\n");
         }
     }
-    // One request per connection: the next one may name another host.
     out.push_str("Connection: close\r\n\r\n");
-    Some(Request {
+    Ok(Request {
         url,
-        forward: Some(out.into_bytes()),
+        forward: Some(Forward {
+            head: out.into_bytes(),
+            body: body.unwrap_or(0),
+            head_only: method == "HEAD",
+        }),
     })
+}
+
+/// A response head with its hop-by-hop headers replaced by `Connection: close` and
+/// `Proxy-Connection: close`, and how many body bytes follow (`None`: until the upstream
+/// closes).
+fn rewrite_reply(head: &[u8], head_only: bool) -> Option<(Vec<u8>, Option<u64>)> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next()?;
+    let code: u16 = status_line.split(' ').nth(1)?.parse().ok()?;
+    let headers: Vec<&str> = lines.take_while(|l| !l.is_empty()).collect();
+    let chunked = headers
+        .iter()
+        .any(|h| header_name(h).eq_ignore_ascii_case("transfer-encoding"));
+    let body = if head_only || (100..200).contains(&code) || code == 204 || code == 304 {
+        Some(0)
+    } else if chunked {
+        None
+    } else {
+        content_length(headers.iter().copied()).ok()?
+    };
+    let mut out = format!("{status_line}\r\n");
+    for h in headers {
+        if !DROPPED
+            .iter()
+            .any(|d| header_name(h).eq_ignore_ascii_case(d))
+        {
+            out.push_str(h);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("Connection: close\r\nProxy-Connection: close\r\n\r\n");
+    Some((out.into_bytes(), body))
+}
+
+/// Caps both kernel buffers of `s` at [`SOCK_BUF`]; best effort.
+fn cap_buffers(s: &impl std::os::fd::AsFd) {
+    use rustix::net::sockopt;
+    let _ = sockopt::set_socket_recv_buffer_size(s, SOCK_BUF);
+    let _ = sockopt::set_socket_send_buffer_size(s, SOCK_BUF);
 }
 
 /// Serves one client connection.
 async fn serve(mut client: TcpStream, sh: Rc<Shared>) {
+    cap_buffers(&client);
     let lim = sh.limits;
     let (head, rest) = match tokio::time::timeout(lim.head_timeout, read_head(&mut client)).await {
         Ok(Ok(Some(h))) => h,
@@ -261,9 +366,12 @@ async fn serve(mut client: TcpStream, sh: Rc<Shared>) {
         }
         _ => return,
     };
-    let Some(req) = parse(&head) else {
-        let _ = client.write_all(BAD).await;
-        return;
+    let req = match parse(&head) {
+        Ok(r) => r,
+        Err(reply) => {
+            let _ = client.write_all(reply).await;
+            return;
+        }
     };
     let addrs = match check_url(&sh.net, &req.url).await {
         Ok(a) => a,
@@ -282,18 +390,89 @@ async fn serve(mut client: TcpStream, sh: Rc<Shared>) {
             return;
         }
     };
-    let Some(mut up) = connect_any(&sh.connect, &addrs, lim.connect_timeout).await else {
+    let Some(up) = connect_any(&sh.connect, &addrs, lim.connect_timeout).await else {
         let _ = client.write_all(BAD_GATEWAY).await;
         return;
     };
-    let sent = match &req.forward {
-        None => client.write_all(ESTABLISHED).await,
-        Some(h) => up.write_all(h).await,
-    };
-    if sent.is_err() || up.write_all(&rest).await.is_err() {
-        return;
+    cap_buffers(&up);
+    match req.forward {
+        None => {
+            let mut up = up;
+            if client.write_all(ESTABLISHED).await.is_err() || up.write_all(&rest).await.is_err() {
+                return;
+            }
+            pipe(client, up, lim.idle).await;
+        }
+        Some(f) => {
+            let _ = Box::pin(forward(client, up, f, rest, lim)).await;
+        }
     }
-    pipe(client, up, lim.idle).await;
+}
+
+/// One plain-http exchange: the request and its body up, the reply down with
+/// `Connection: close`, then both sockets close. Nothing more is read from the client, so a
+/// second request on the connection never reaches the upstream.
+async fn forward(
+    mut client: TcpStream,
+    mut up: TcpStream,
+    f: Forward,
+    rest: Vec<u8>,
+    lim: Limits,
+) -> io::Result<()> {
+    let first = usize::try_from(f.body)
+        .unwrap_or(usize::MAX)
+        .min(rest.len());
+    up.write_all(&f.head).await?;
+    up.write_all(&rest[..first]).await?;
+    copy_n(&mut client, &mut up, Some(f.body - first as u64), lim.idle).await?;
+    let reply = tokio::time::timeout(lim.idle, read_head(&mut up)).await;
+    let Ok(Ok(Some((head, extra)))) = reply else {
+        client.write_all(BAD_GATEWAY).await?;
+        return Ok(());
+    };
+    let Some((head, body)) = rewrite_reply(&head, f.head_only) else {
+        client.write_all(BAD_GATEWAY).await?;
+        return Ok(());
+    };
+    client.write_all(&head).await?;
+    let take = body.map_or(extra.len(), |n| {
+        usize::try_from(n).unwrap_or(usize::MAX).min(extra.len())
+    });
+    client.write_all(&extra[..take]).await?;
+    let left = body.map(|n| n - take as u64);
+    copy_n(&mut up, &mut client, left, lim.idle).await?;
+    client.shutdown().await
+}
+
+/// Copies `n` bytes (`None`: to EOF) from `from` to `to`, each read and write within `idle`.
+async fn copy_n(
+    from: &mut TcpStream,
+    to: &mut TcpStream,
+    mut n: Option<u64>,
+    idle: Duration,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "idle");
+    while n != Some(0) {
+        let want = n.map_or(buf.len(), |n| {
+            usize::try_from(n).unwrap_or(usize::MAX).min(buf.len())
+        });
+        let got = tokio::time::timeout(idle, from.read(&mut buf[..want]))
+            .await
+            .map_err(|_| timed_out())??;
+        if got == 0 {
+            return if n.is_none() {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        tokio::time::timeout(idle, to.write_all(&buf[..got]))
+            .await
+            .map_err(|_| timed_out())??;
+        n = n.map(|n| n - got as u64);
+    }
+    Ok(())
 }
 
 /// The first checked address that connects in time.
@@ -423,6 +602,12 @@ mod tests {
                     "CONNECT 0.0.0.0:8095 HTTP/1.1\r\n\r\n",
                     "CONNECT 169.254.169.254:80 HTTP/1.1\r\n\r\n",
                     "CONNECT mixed.test:443 HTTP/1.1\r\n\r\n",
+                    // IPv4-mapped and NAT64 forms of loopback and private addresses.
+                    "CONNECT [::ffff:127.0.0.1]:443 HTTP/1.1\r\n\r\n",
+                    "GET http://[::ffff:7f00:1]:8095/ HTTP/1.1\r\n\r\n",
+                    "GET http://[::ffff:192.168.1.1]/ HTTP/1.1\r\n\r\n",
+                    "CONNECT [64:ff9b::7f00:1]:443 HTTP/1.1\r\n\r\n",
+                    "GET http://[64:ff9b::a00:5]/ HTTP/1.1\r\n\r\n",
                 ];
                 for r in reqs {
                     let got = ask(p.port(), r.as_bytes()).await;
@@ -496,12 +681,16 @@ mod tests {
                 let p = Proxy::start(policy(), c, Limits::default()).await.unwrap();
                 let reply = ask(
                     p.port(),
-                    b"POST http://public.test/a/b?c=1 HTTP/1.1\r\nHost: public.test\r\n\
+                    b"POST http://public.test/a/b?c=1 HTTP/1.1\r\nHost: other.test\r\n\
                       Proxy-Connection: keep-alive\r\nProxy-Authorization: Basic eA==\r\n\
                       Connection: keep-alive\r\nContent-Length: 2\r\n\r\nhi",
                 )
                 .await;
-                assert_eq!(reply, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                assert_eq!(
+                    reply,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\
+                     Proxy-Connection: close\r\n\r\nok"
+                );
                 assert_eq!(
                     *got.borrow(),
                     "POST /a/b?c=1 HTTP/1.1\r\nHost: public.test\r\nContent-Length: 2\r\n\
@@ -510,6 +699,121 @@ mod tests {
                 assert_eq!(*seen.borrow(), [SocketAddr::new(PUBLIC, 80)]);
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_one_request_even_against_a_keep_alive_upstream() {
+        LocalSet::new()
+            .run_until(async {
+                let up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let up_addr = up.local_addr().unwrap();
+                let seen = Rc::new(RefCell::new(Vec::<u8>::new()));
+                let conns = Rc::new(Cell::new(0));
+                let (sn, cn) = (seen.clone(), conns.clone());
+                // Answers keep-alive and keeps reading, hoping for more requests.
+                tokio::task::spawn_local(async move {
+                    while let Ok((mut s, _)) = up.accept().await {
+                        cn.set(cn.get() + 1);
+                        let sn = sn.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut b = [0u8; 4096];
+                            let mut answered = false;
+                            while let Ok(n) = s.read(&mut b).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                sn.borrow_mut().extend_from_slice(&b[..n]);
+                                if !answered {
+                                    answered = true;
+                                    let _ = s
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\
+                                              Keep-Alive: timeout=60\r\nProxy-Connection: \
+                                              keep-alive\r\nContent-Length: 2\r\n\r\nok",
+                                        )
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                });
+                let (c, _) = redirect(up_addr);
+                let p = Proxy::start(policy(), c, Limits::default()).await.unwrap();
+                let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, p.port()))
+                    .await
+                    .unwrap();
+                // A second request pipelined right behind the first.
+                s.write_all(
+                    b"GET http://public.test/one HTTP/1.1\r\nHost: evil.other\r\n\r\n\
+                      GET http://public.test/two HTTP/1.1\r\nHost: public.test\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let mut got = Vec::new();
+                let read = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut got));
+                assert!(read.await.is_ok(), "the client socket stayed open");
+                let reply = String::from_utf8_lossy(&got).into_owned();
+                assert!(reply.ends_with("\r\n\r\nok"), "{reply:?}");
+                assert!(reply.contains("\r\nConnection: close\r\n"), "{reply:?}");
+                assert!(
+                    reply.contains("\r\nProxy-Connection: close\r\n"),
+                    "{reply:?}"
+                );
+                assert!(
+                    !reply.to_ascii_lowercase().contains("keep-alive"),
+                    "{reply:?}"
+                );
+                // A third one on the same, now closed, connection.
+                let _ = s
+                    .write_all(b"GET http://public.test/three HTTP/1.1\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let up_saw = String::from_utf8_lossy(&seen.borrow()).into_owned();
+                assert_eq!(
+                    up_saw,
+                    "GET /one HTTP/1.1\r\nHost: public.test\r\nConnection: close\r\n\r\n"
+                );
+                assert_eq!(conns.get(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_close_delimited_reply_ends_with_the_upstream() {
+        LocalSet::new()
+            .run_until(async {
+                let up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let up_addr = up.local_addr().unwrap();
+                tokio::task::spawn_local(async move {
+                    let (mut s, _) = up.accept().await.unwrap();
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b).await.unwrap();
+                    s.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nall of it")
+                        .await
+                        .unwrap();
+                });
+                let (c, _) = redirect(up_addr);
+                let p = Proxy::start(policy(), c, Limits::default()).await.unwrap();
+                let reply = ask(p.port(), b"GET http://public.test/ HTTP/1.1\r\n\r\n").await;
+                assert_eq!(
+                    reply,
+                    "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\
+                     Proxy-Connection: close\r\n\r\nall of it"
+                );
+            })
+            .await;
+    }
+
+    #[test]
+    fn limits_and_socket_buffers() {
+        assert_eq!(Limits::default().max_conns, 32);
+        let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let a = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        cap_buffers(&a);
+        // Linux reports twice the value it was given.
+        let rcv = rustix::net::sockopt::socket_recv_buffer_size(&a).unwrap();
+        let snd = rustix::net::sockopt::socket_send_buffer_size(&a).unwrap();
+        assert_eq!((rcv, snd), (2 * SOCK_BUF, 2 * SOCK_BUF));
     }
 
     #[tokio::test]
@@ -529,6 +833,19 @@ mod tests {
                     ("CONNECT public.test:443/x HTTP/1.1\r\n\r\n", "400"),
                     ("CONNECT public.test:443 SPDY/3\r\n\r\n", "400"),
                     ("CONNECT nowhere.test:443 HTTP/1.1\r\n\r\n", "502"),
+                    (
+                        "POST http://public.test/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        "411",
+                    ),
+                    (
+                        "POST http://public.test/ HTTP/1.1\r\nContent-Length: 1\r\n\
+                         Content-Length: 2\r\n\r\n",
+                        "400",
+                    ),
+                    (
+                        "POST http://public.test/ HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+                        "400",
+                    ),
                 ] {
                     let got = ask(p.port(), r.as_bytes()).await;
                     assert!(
