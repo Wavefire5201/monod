@@ -388,7 +388,7 @@ async fn run_checks() -> Vec<(String, Check)> {
     }
     out.push(("launcher".into(), tool_check(&["uwsm", "gtk-launch"])));
     for tool in [
-        "imv", "mpv", "yt-dlp", "grim", "wl-copy", "wl-paste", "xdg-open",
+        "imv", "mpv", "yt-dlp", "grim", "wl-copy", "wl-paste", "xdg-open", "xdg-mime",
     ] {
         out.push((tool.into(), tool_check(&[tool])));
     }

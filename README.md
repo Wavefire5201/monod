@@ -41,7 +41,7 @@ cargo build --release   # target/release/{monod,monoctl}
 - `playerctl`, `wpctl`, `notify-send` and `systemd-run`. `uwsm` launches apps when present,
   otherwise `gtk-launch`.
 - `imv` (pictures), `mpv` and `yt-dlp` (video), `wl-clipboard` (`wl-copy`, `wl-paste`) and
-  `xdg-utils` (`xdg-open`) for `display`, `clipboard`, `files.open` and `browser.open`.
+  `xdg-utils` (`xdg-open`, `xdg-mime`) for `display`, `clipboard`, `files.open` and `browser.open`.
 - `/usr/bin/brave` for the browser tool's headless agent profile (`[browser] engine`).
 - [agent-browser](https://github.com/vercel-labs/agent-browser) 0.45.0 on `PATH`
   (`[browser] agent_browser`). Either install `agent-browser-bin` from the AUR, or, without root, download the

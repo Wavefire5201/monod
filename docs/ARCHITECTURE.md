@@ -43,10 +43,10 @@ changes only the tail.
 
 ## Taint
 
-Bulk outside text (`browser.read`, `web_fetch`, `web_search`, `files.read`, `clipboard.get`,
-`screen.describe`) is wrapped in `<untrusted source="..." kind="content">` (`<`, `>` and `"`
+Bulk outside text (`browser.read`, the page `browser.click`, `type`, `scroll` and `back` end on,
+`web_fetch`, `web_search`, `files.read`, `clipboard.get`, `screen.describe`) is wrapped in `<untrusted source="..." kind="content">` (`<`, `>` and `"`
 escaped, so it can't close the wrapper) and taints the conversation. Short metadata (window
-titles, media titles, app names) is wrapped but doesn't taint. Taint is recomputed each turn from
+titles, media titles, the `apps.list` names, browser tab titles) is wrapped but doesn't taint. Taint is recomputed each turn from
 the history and lasts while the tainting result is in it, even truncated to 1,500 characters;
 `end` clears it. `end` also makes the agent browser forget its page, refs and last opened
 address, so a new conversation reads a page before it can act on one.

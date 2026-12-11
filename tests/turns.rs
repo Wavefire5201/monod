@@ -1017,6 +1017,7 @@ const ALL_STUBS: &[&str] = &[
     "wl-copy",
     "wl-paste",
     "xdg-open",
+    "xdg-mime",
     "agent-browser",
     "brave",
     "monoline",
@@ -1197,6 +1198,7 @@ async fn doctor_reports_the_desktop_lines() {
         "wl-copy",
         "wl-paste",
         "xdg-open",
+        "xdg-mime",
         "agent-browser",
         "browser engine",
     ] {

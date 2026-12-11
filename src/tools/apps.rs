@@ -488,8 +488,10 @@ impl Apps {
                     _ if more > 0 => format!("{}, and {more} more.", names.join(", ")),
                     _ => names.join(", "),
                 };
+                // Names come from desktop files: short metadata, wrapped but not tainting.
                 Ok(ToolOutput {
                     text,
+                    untrusted: (!names.is_empty()).then(|| "apps".into()),
                     ..ToolOutput::default()
                 })
             }
@@ -901,6 +903,15 @@ mod tests {
             .unwrap();
         assert_eq!(o.text, "Firefox, kitty, Nested Tool, Signal, Spotify");
         assert!(o.template.is_none());
+        // Names come from desktop files: wrapped as metadata, not bulk, so no taint.
+        assert_eq!(o.untrusted.as_deref(), Some("apps"));
+        assert!(!o.bulk);
+        let none = Apps::new(vec![], None)
+            .call(json!({"action":"list"}), &ctx(&f))
+            .await
+            .unwrap();
+        assert_eq!(none.text, "No apps found.");
+        assert!(none.untrusted.is_none());
     }
 
     async fn query(q: &str) -> String {
