@@ -145,6 +145,21 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `text` as its lowercase alphanumeric runs, every one, each with a space either side, so
+/// a name normalized the same way is found as whole words by `contains`.
+fn spaced(text: &str) -> String {
+    let mut out = String::from(" ");
+    for w in text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        out.push_str(w);
+        out.push(' ');
+    }
+    out
+}
+
 /// Whether `w` is long enough to search for: two characters or more, or one non-ASCII
 /// letter (a CJK character is a whole word).
 fn long_enough(w: &str) -> bool {
@@ -437,35 +452,39 @@ fn named_entities(store: &Store, query: &[String]) -> Result<Named, MemoryError>
     Ok((named, user))
 }
 
-/// Entity `e`'s names: an FTS5 query matching any of them as a phrase, and the names
-/// lowercased as a JSON list; `None` if no name has a word.
-fn names_query(store: &Store, e: i64) -> Result<Option<(String, String)>, MemoryError> {
+/// Entity `e`'s names: an FTS5 query matching any of them as a phrase, and each name
+/// [`spaced`]; `None` if no name has a word.
+fn names_query(store: &Store, e: i64) -> Result<Option<(String, Vec<String>)>, MemoryError> {
     let mut st = store.db().prepare_cached(
         "SELECT name FROM entities WHERE id = :e
          UNION ALL SELECT j.value FROM entities x, json_each(x.aliases) j
              WHERE x.id = :e AND j.type = 'text'",
     )?;
-    let (mut phrases, mut lower) = (Vec::new(), Vec::new());
+    let mut phrases = Vec::new();
     for name in st.query_map(rusqlite::named_params! {":e": e}, |r| r.get::<_, String>(0))? {
-        let name = name?;
-        let w = words(&name);
+        let w = words(&name?);
         if !w.is_empty() {
             phrases.push(w.join(" "));
-            lower.push(name.trim().to_lowercase());
         }
     }
     phrases.sort_unstable();
     phrases.dedup();
+    let spaced = phrases.iter().map(|p| format!(" {p} ")).collect();
     let phrases: Vec<&str> = phrases.iter().map(String::as_str).collect();
-    let lower = serde_json::to_string(&lower).map_err(|e| MemoryError::Invalid(e.to_string()))?;
-    Ok(fts_query(&phrases).map(|q| (q, lower)))
+    Ok(fts_query(&phrases).map(|q| (q, spaced)))
 }
+
+/// How many of the newest FTS matches for an entity's names the mention list looks at:
+/// enough for [`LEG`] after the name check and the eligibility filter, and a bound when a
+/// name is in thousands of facts.
+const MENTION_SCAN: usize = 10 * LEG;
 
 /// Entity expansion for one named entity, three lists each scored by rank:
 /// - its [`LEG`] newest linked facts;
-/// - the [`LEG`] newest facts that name it in their text but aren't linked to it (an import
-///   or a remember may store a fact without links), one tier lower, like a hop: a mention
-///   may be incidental;
+/// - up to [`LEG`] facts that name it in their text but aren't linked to it (an import or
+///   a remember may store a fact without links), newest stored first among the
+///   [`MENTION_SCAN`] newest name matches, one tier lower, like a hop: a mention may be
+///   incidental;
 /// - the [`LEG`] newest facts one relation away (over its [`MAX_EDGES`] newest relations,
 ///   skipping the user's own facts but keeping the relation's fact).
 ///
@@ -480,15 +499,6 @@ fn entity_leg(
     let mut direct = db.prepare_cached(&format!(
         "SELECT f.id FROM fact_entities fe JOIN facts f ON f.id = fe.fact_id
          WHERE fe.entity_id = :e AND {ELIGIBLE}
-         ORDER BY f.valid_from DESC, f.id DESC LIMIT {LEG}"
-    ))?;
-    let mut mentions = db.prepare_cached(&format!(
-        "SELECT f.id FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
-         WHERE facts_fts MATCH :names
-             AND EXISTS (SELECT 1 FROM json_each(:lower) n
-                         WHERE instr(lower(f.text), n.value) > 0)
-             AND f.id NOT IN (SELECT fact_id FROM fact_entities WHERE entity_id = :e)
-             AND {ELIGIBLE}
          ORDER BY f.valid_from DESC, f.id DESC LIMIT {LEG}"
     ))?;
     let mut edges = db.prepare_cached(&format!(
@@ -511,17 +521,31 @@ fn entity_leg(
         .zip(1u32..)
         .map(|(id, r)| Ok((id?, 1.0 / (RRF_K + f64::from(r)))))
         .collect::<rusqlite::Result<_>>()?;
-    // The stemmer can make a name match other words (Inês stems to "in"), so the text must
-    // also hold a name's letters.
-    if let Some((names, lower)) = names_query(store, entity)? {
-        let rows = mentions.query_map(
-            rusqlite::named_params! {
-                ":e": entity, ":past": past, ":names": names, ":lower": lower
-            },
-            |r| r.get::<_, i64>(0),
-        )?;
-        for (id, r) in rows.zip(1u32..) {
-            out.push((id?, 1.0 / (RRF_K + HOP_OFFSET + f64::from(r))));
+    if let Some((names, spaced_names)) = names_query(store, entity)? {
+        // FTS5 serves rowid order itself, so the scan stops after MENTION_SCAN matches.
+        let mut mentions = db.prepare_cached(&format!(
+            "SELECT f.id, f.text FROM
+                 (SELECT rowid FROM facts_fts WHERE facts_fts MATCH :names
+                  ORDER BY rowid DESC LIMIT {MENTION_SCAN}) m
+             JOIN facts f ON f.id = m.rowid
+             WHERE f.id NOT IN (SELECT fact_id FROM fact_entities WHERE entity_id = :e)
+                 AND {ELIGIBLE}"
+        ))?;
+        let mut rows = mentions
+            .query_map(
+                rusqlite::named_params! {":e": entity, ":past": past, ":names": names},
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+        // The stemmer can make a name match other words (Inês stems to "in"), so the text
+        // must hold one of the names as whole words.
+        let named = rows.into_iter().filter(|(_, text)| {
+            let text = spaced(text);
+            spaced_names.iter().any(|n| text.contains(n.as_str()))
+        });
+        for ((id, _), r) in named.take(LEG).zip(1u32..) {
+            out.push((id, 1.0 / (RRF_K + HOP_OFFSET + f64::from(r))));
         }
     }
     let (mut rel, mut near) = (Vec::new(), Vec::new());
@@ -931,6 +955,153 @@ fact = "sister"
                 cands[&id]
             );
         }
+    }
+
+    fn fact(s: &mut Store, text: &str) -> i64 {
+        s.insert_fact(
+            &NewFact {
+                text: text.into(),
+                kind: FactKind::Fact,
+                valid_from: Some(now()),
+                source_conv: None,
+            },
+            now(),
+        )
+        .unwrap()
+    }
+
+    /// The ids `entity_leg` found for `e` that aren't linked to it, in order.
+    fn mentioned(s: &Store, e: i64, past: bool) -> Vec<i64> {
+        let linked: Vec<i64> = s
+            .db()
+            .prepare("SELECT fact_id FROM fact_entities WHERE entity_id = ?1")
+            .unwrap()
+            .query_map([e], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        entity_leg(s, e, None, past)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !linked.contains(id))
+            .collect()
+    }
+
+    /// The name guard folds case beyond ASCII, reads names word by word whatever the
+    /// punctuation, and wants whole words.
+    #[test]
+    fn mentions_match_whole_names_in_any_case() {
+        use crate::memory::EntityKind;
+        let mut s = Store::open_in_memory().unwrap();
+        let entity = |s: &mut Store, name: &str| {
+            let e = s.upsert_entity(name, EntityKind::Person, &[]).unwrap();
+            let own = fact(s, &format!("The user met {name} in Lisbon."));
+            s.link(own, e).unwrap();
+            e
+        };
+        let etienne = entity(&mut s, "Étienne");
+        let chess = fact(&mut s, "Étienne teaches the user chess.");
+        let shout = fact(&mut s, "ÉTIENNE shouted at the user.");
+        assert_eq!(mentioned(&s, etienne, false), [shout, chess]);
+        let mary = entity(&mut s, "Mary-Jane");
+        let ladder = fact(&mut s, "Mary Jane lent the user a ladder.");
+        assert_eq!(mentioned(&s, mary, false), [ladder]);
+        let brien = entity(&mut s, "O'Brien");
+        let boiler = fact(&mut s, "O\u{2019}Brien fixed the user's boiler.");
+        assert_eq!(mentioned(&s, brien, false), [boiler]);
+        let mei = entity(&mut s, "Mei");
+        let tea = fact(&mut s, "Mei and the user drink tea.");
+        fact(&mut s, "The user visited the Meis gallery.");
+        fact(&mut s, "The user collects Meissen porcelain.");
+        assert_eq!(mentioned(&s, mei, false), [tea]);
+    }
+
+    /// Forgotten facts never come through a mention; ended ones only when asked about the
+    /// past.
+    #[test]
+    fn mentions_skip_forgotten_and_ended_facts() {
+        let seed = Seed::parse(
+            r#"
+[[fact]]
+key = "own"
+text = "Joon is the user's friend."
+kind = "fact"
+created = "2025-01-01"
+
+[[fact]]
+key = "tent"
+text = "Joon lent the user a tent."
+kind = "fact"
+created = "2025-02-01"
+
+[[fact]]
+key = "owed"
+text = "Joon owed the user ten euros."
+kind = "fact"
+created = "2025-03-01"
+forgotten = true
+
+[[fact]]
+key = "door"
+text = "Joon lived next door to the user."
+kind = "fact"
+created = "2025-04-01"
+valid_to = "2025-06-01"
+
+[[entity]]
+name = "Joon"
+kind = "person"
+facts = ["own"]
+"#,
+        )
+        .unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let k = load_seed(&mut s, &seed).unwrap();
+        let joon: i64 = s
+            .db()
+            .query_row("SELECT id FROM entities WHERE name = 'Joon'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(mentioned(&s, joon, false), [k["tent"]]);
+        assert_eq!(mentioned(&s, joon, true), [k["door"], k["tent"]]);
+    }
+
+    /// A name in thousands of facts: the mention list stays at [`LEG`] and its cost doesn't
+    /// grow with them.
+    #[test]
+    fn mentions_are_capped_and_cost_flat() {
+        use crate::memory::EntityKind;
+        let time = |n: usize| {
+            let mut s = Store::open_in_memory().unwrap();
+            let sam = s
+                .upsert_entity("Sam", EntityKind::Person, &["Sammy".into()])
+                .unwrap();
+            let own = fact(&mut s, "Sam is the user's cousin.");
+            s.link(own, sam).unwrap();
+            for i in 0..n {
+                fact(
+                    &mut s,
+                    &format!("Sammy washed car number {i} for the user."),
+                );
+            }
+            assert_eq!(mentioned(&s, sam, false).len(), LEG);
+            let mut t: Vec<_> = (0..7)
+                .map(|_| {
+                    let start = Instant::now();
+                    entity_leg(&s, sam, None, false).unwrap();
+                    start.elapsed()
+                })
+                .collect();
+            t.sort();
+            t[3]
+        };
+        let (small, big) = (time(300), time(3000));
+        assert!(
+            big < small * 3 + std::time::Duration::from_millis(2),
+            "{small:?} for 300, {big:?} for 3000"
+        );
     }
 
     /// Facts are stored as "The user …". Asked in the first person, a keyword shared with
