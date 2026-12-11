@@ -3,6 +3,12 @@ all-features = true
 
 [advisories]
 version = 2
+# Unmaintained notices, not vulnerabilities, for crates tokenizers 0.21 pulls in through
+# model2vec-rs; no release of either avoids them.
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "paste: build-time proc-macro of tokenizers" },
+  { id = "RUSTSEC-2025-0119", reason = "number_prefix: via indicatif, tokenizers' progressbar feature, forced by model2vec-rs fancy-regex" },
+]
 
 [licenses]
 version = 2
@@ -19,6 +25,12 @@ allow = [
   # Mozilla root-certificate data (webpki-root-certs, via reqwest TLS)
   "CDLA-Permissive-2.0",
 ]
+
+# model2vec-rs ships an MIT LICENSE file but no `license` field.
+[[licenses.clarify]]
+crate = "model2vec-rs"
+expression = "MIT"
+license-files = [{ path = "LICENSE", hash = 0x6fd19d50 }]
 
 [bans]
 multiple-versions = "warn"

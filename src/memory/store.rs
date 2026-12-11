@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, ToSql, Transaction
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::embed::{Vector, to_blob};
 use super::{MemoryError, schema};
 
 /// Longest fact, in characters. Leaves room for the date prefix inside the context block's
@@ -546,6 +547,61 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Stores `v` as fact `id`'s vector from `model`, replacing any earlier one. A forgotten
+    /// or unknown fact gets nothing; returns whether it was stored.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn put_vec(&mut self, id: i64, model: &str, v: &Vector) -> Result<bool, MemoryError> {
+        Ok(self.put_vecs(model, &[(id, *v)])? == 1)
+    }
+
+    /// [`Store::put_vec`] for many facts in one transaction; returns how many were stored.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn put_vecs(&mut self, model: &str, rows: &[(i64, Vector)]) -> Result<usize, MemoryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stored = 0;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO facts_vec(fact_id, model, vec)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS
+                     (SELECT 1 FROM facts WHERE id = ?1 AND forgotten IS NULL)
+                 ON CONFLICT(fact_id) DO UPDATE SET model = excluded.model, vec = excluded.vec",
+            )?;
+            for (id, v) in rows {
+                stored += st.execute(params![id, model, to_blob(v)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Up to `limit` valid facts, oldest first, with no vector from `model`. A vector from
+    /// another model counts as missing, so switching embedders re-embeds everything.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn missing_vecs(
+        &self,
+        model: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, String)>, MemoryError> {
+        let mut st = self.conn.prepare(
+            "SELECT f.id, f.text FROM facts f
+             LEFT JOIN facts_vec v ON v.fact_id = f.id AND v.model = ?1
+             WHERE f.valid_to IS NULL AND f.forgotten IS NULL AND f.text IS NOT NULL
+                 AND v.fact_id IS NULL
+             ORDER BY f.id LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = st.query_map(params![model, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The connection, for the later modules' transactions.
