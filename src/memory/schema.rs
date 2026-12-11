@@ -1,9 +1,9 @@
 //! Schema migrations, tracked by `PRAGMA user_version`.
 //!
 //! Times are INTEGER unix seconds. Forgotten facts stay as id tombstones (`text` and `norm`
-//! NULL) so ids are never reused and `superseded_by` links stay valid. A tombstone keeps
-//! `forgot_hash`, the SHA-256 of its normalized text, so a write queued before the forget
-//! can't bring the fact back.
+//! NULL) so ids are never reused and `superseded_by` links stay valid. While a write queued
+//! before the forget is unfinished, a tombstone keeps `forgot_hash`, the SHA-256 of its
+//! normalized text, so that write can't bring the fact back; then it is set NULL.
 
 use rusqlite::{Connection, TransactionBehavior};
 

@@ -196,6 +196,23 @@ pub fn text_hash(text: &str) -> String {
         })
 }
 
+/// Erases the text hash of every tombstone that no unfinished write queued before its
+/// forget can still re-add; returns how many. Run inside the transaction that ends a job or
+/// forgets.
+///
+/// # Errors
+/// SQLite fails.
+pub(crate) fn clear_spent_hashes_in(c: &Connection) -> Result<usize, MemoryError> {
+    Ok(c.execute(
+        "UPDATE facts SET forgot_hash = NULL
+         WHERE forgot_hash IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM pending_writes p
+             WHERE p.done IS NULL AND p.attempts < ?1 AND p.payload IS NOT NULL
+               AND p.payload <> '{}' AND p.queued <= facts.forgotten)",
+        [JOB_ATTEMPTS],
+    )?)
+}
+
 impl FactKind {
     /// The stored and serialized name.
     #[must_use]
@@ -598,6 +615,7 @@ impl Store {
         if !targets.is_empty() {
             tx.execute_batch("INSERT INTO facts_fts(facts_fts) VALUES ('optimize');")?;
         }
+        clear_spent_hashes_in(&tx)?;
         tx.commit()?;
         let mut text_may_remain = false;
         if !targets.is_empty() {
@@ -906,7 +924,7 @@ impl Store {
             match serde_json::from_str::<Job>(&payload) {
                 Ok(job) => return Ok(Some((id, job, queued))),
                 Err(_) => {
-                    self.conn.execute(
+                    self.update_and_clear(
                         "UPDATE pending_writes SET attempts = ?2, payload = '{}',
                              last_error = 'unreadable payload' WHERE id = ?1",
                         params![id, JOB_ATTEMPTS],
@@ -916,6 +934,27 @@ impl Store {
         }
     }
 
+    /// Runs `sql`, then [`clear_spent_hashes_in`], in one transaction: for updates that may
+    /// end a job.
+    fn update_and_clear(&mut self, sql: &str, p: impl rusqlite::Params) -> Result<(), MemoryError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(sql, p)?;
+        clear_spent_hashes_in(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Erases spent tombstone hashes ([`clear_spent_hashes_in`]); run by the memory tick.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn clear_spent_hashes(&mut self) -> Result<usize, MemoryError> {
+        let tx = self.conn.transaction()?;
+        let n = clear_spent_hashes_in(&tx)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// Counts a failed attempt of job `id` with a short reason (never transcript text). The
     /// next try waits 60 s × attempts; the last attempt clears the transcript (N10).
     ///
@@ -923,7 +962,7 @@ impl Store {
     /// SQLite fails.
     pub fn fail_job(&mut self, id: i64, err: &str, now: Timestamp) -> Result<(), MemoryError> {
         // The right-hand sides all see the old `attempts`.
-        self.conn.execute(
+        self.update_and_clear(
             "UPDATE pending_writes SET attempts = attempts + 1, last_error = ?2,
                  next_try = ?3 + 60 * (attempts + 1), starts = 0, transport_fails = 0,
                  failing_since = NULL,
@@ -964,7 +1003,7 @@ impl Store {
             return Ok(true);
         }
         let attempts = attempts + 1;
-        self.conn.execute(
+        self.update_and_clear(
             "UPDATE pending_writes SET attempts = ?2, starts = 1, next_try = ?3,
                  last_error = 'calls never finished',
                  payload = CASE WHEN ?2 >= ?4 THEN '{}' ELSE payload END
@@ -1015,7 +1054,7 @@ impl Store {
         let since = since.unwrap_or(now.as_second());
         let wait = (TRANSPORT_BACKOFF << (fails - 1).min(16)).min(TRANSPORT_BACKOFF_MAX);
         let dead = now.as_second() - since >= TRANSPORT_GIVE_UP;
-        self.conn.execute(
+        self.update_and_clear(
             "UPDATE pending_writes SET transport_fails = ?2, failing_since = ?3, next_try = ?4,
                  starts = 0, last_error = ?5,
                  payload = CASE WHEN ?6 THEN '{}' ELSE payload END

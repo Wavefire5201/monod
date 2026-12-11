@@ -20,8 +20,8 @@ use super::embed::{Embedder, Vector, from_blob, to_blob};
 use super::recall::{RecallOpts, recall};
 use super::secrets::looks_secret;
 use super::store::{
-    entities_in, entity_name, insert_fact_in, link_in, profile_in, relate_in, same_text_in,
-    set_profile_in, supersede_in, text_hash, upsert_entity_in,
+    clear_spent_hashes_in, entities_in, entity_name, insert_fact_in, link_in, profile_in,
+    relate_in, same_text_in, set_profile_in, supersede_in, text_hash, upsert_entity_in,
 };
 use super::{EntityKind, FACT_MAX, FactKind, Memory, MemoryError, NewFact, Store};
 use crate::conversation::{TRANSCRIPT_MAX, truncate_chars};
@@ -1299,6 +1299,7 @@ fn apply_tx(
                 "write job {id} isn't pending"
             )));
         }
+        clear_spent_hashes_in(&tx)?;
     }
     tx.commit()?;
     tracing::debug!(
@@ -2425,6 +2426,49 @@ mod tests {
         let out = apply(&mut s, None, Some(after), &v, &j, t(40)).unwrap();
         assert_eq!((out.added.len(), out.skipped_forgotten), (1, 0), "{out:?}");
         assert!(texts(&mut s).contains(&text.to_owned()));
+    }
+
+    /// Coordinator follow-up: the tombstone hash lives only while a write queued before the
+    /// forget is unfinished.
+    #[test]
+    fn forget_hash_lives_only_while_an_older_write_waits() {
+        let mut s = store();
+        let hashes = |s: &mut Store| {
+            count(
+                s,
+                "SELECT count(*) FROM facts WHERE forgot_hash IS NOT NULL",
+            )
+        };
+        let x = add(&mut s, "The user likes tea.", t(0));
+        s.forget(&[x], t(10)).unwrap();
+        assert_eq!(hashes(&mut s), 0, "no queued write: cleared at once");
+        // Finished by an apply.
+        let j = job(vec![line(Role::User, "my sister Mei lives in Lisbon")]);
+        let id = enqueue(&mut s, &j);
+        let y = add(&mut s, "The user's sister Mei lives in Lisbon.", t(20));
+        s.forget(&[y], t(30)).unwrap();
+        assert_eq!(hashes(&mut s), 1, "an older write is queued");
+        let mut o = good();
+        o.facts[0].supersedes = None;
+        let v = validate(o, &input(&[])).unwrap();
+        apply(&mut s, None, Some(id), &v, &j, t(40)).unwrap();
+        assert_eq!(hashes(&mut s), 0, "cleared when it finished");
+        // Given up after its last attempt.
+        s.conn()
+            .execute(
+                "INSERT INTO pending_writes(kind, source_key, payload, queued)
+                 VALUES ('conversation', 'conv:c2', ?1, ?2)",
+                params![serde_json::to_string(&j).unwrap(), t(50).as_second()],
+            )
+            .unwrap();
+        let dead = s.conn().last_insert_rowid();
+        let z = add(&mut s, "The user plays the cello.", t(55));
+        s.forget(&[z], t(60)).unwrap();
+        for n in 0..crate::memory::JOB_ATTEMPTS {
+            assert_eq!(hashes(&mut s), 1, "attempt {n}");
+            s.fail_job(dead, "bad", t(70)).unwrap();
+        }
+        assert_eq!(hashes(&mut s), 0, "cleared when it died");
     }
 
     #[test]

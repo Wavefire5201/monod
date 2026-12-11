@@ -184,10 +184,12 @@ vector and stay as id tombstones, their entity links and relations go, episodes 
 conversation lose their summary, and entities left with no facts are dropped. Then the FTS index
 is optimized, `secure_delete` is on, and the WAL is truncated so the text leaves every file; a
 reader holding the WAL can delay that to a later checkpoint. Backups and exports made earlier
-keep it. A tombstone keeps the SHA-256 of its normalized text (which confirms a guess of a short
-fact), so a write queued before the forget skips that fact, with its relations, the entities only
-it named and its episode summary; a write queued after it (the user said it again) may add it.
-Forget does not erase: transcripts still queued, until the writer handles them; episodes of other
+keep it. While a write queued before the forget is unfinished, the tombstone keeps the SHA-256
+of its normalized text (which confirms a guess of a short fact), so that write skips the fact,
+with its relations, the entities only it named and its episode summary; a write queued after it
+(the user said it again) may add it. The hash is erased in the transaction that finishes or gives
+up the last such write (and by the memory tick), or at once when there is none. Forget does not
+erase: transcripts still queued, until the writer handles them; episodes of other
 conversations; profile values; entities still linked to other facts.
 
 **Trust.** Recalled memories are treated as the user's own words (N3): they don't taint the

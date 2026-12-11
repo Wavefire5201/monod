@@ -639,6 +639,8 @@ impl Memory {
                 Some(e) => backfill_batch(&mut store, e.as_ref())?,
                 None => 0,
             };
+            // A job another process ended (monoctl) leaves hashes nothing else clears.
+            store.clear_spent_hashes()?;
             Ok((stored, store.count_valid()?))
         })
         .await;
