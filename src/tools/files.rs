@@ -28,7 +28,7 @@ use super::{
 };
 use crate::config;
 use crate::safety::{BAD_NAME, FileGuard, NOT_WRITABLE, OUTSIDE, Promotion};
-use crate::text::phrase;
+use crate::text::{phrase, single_line};
 
 /// Most characters `write` takes.
 const TEXT_MAX: usize = 20_000;
@@ -42,6 +42,8 @@ const TOP: usize = 10;
 const QUERY_MAX: usize = 200;
 /// Longest file name in a label or template.
 const NAME_MAX: usize = 60;
+/// Longest path in a `find` line.
+const LINE_MAX: usize = 300;
 /// Longest path in a confirm question.
 const PATH_MAX: usize = 120;
 /// Untrusted source of `find` listings: file names are metadata, so they don't taint.
@@ -380,6 +382,19 @@ fn walk(roots: &[PathBuf], query: &str, limits: Walk) -> (Vec<Hit>, usize) {
     (hits, seen)
 }
 
+/// `roots` without repeats or roots inside another, so no folder is walked twice.
+fn outer_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sorted = roots.to_vec();
+    sorted.sort_by_key(|r| r.components().count());
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for r in sorted {
+        if !kept.iter().any(|k| r.starts_with(k)) {
+            kept.push(r);
+        }
+    }
+    kept
+}
+
 /// A size as spoken.
 fn size(n: u64) -> String {
     match n {
@@ -668,13 +683,14 @@ impl Files {
         let (cfg, home, limits) = (ctx.config.files.clone(), self.home.clone(), self.walk);
         let hits = blocking(move || {
             let guard = FileGuard::new(&cfg, &home);
-            let (mut hits, _) = walk(&guard.allow, &query, limits);
+            let (mut hits, _) = walk(&outer_roots(&guard.allow), &query, limits);
             hits.sort_by(|a, b| {
                 b.score
                     .cmp(&a.score)
                     .then_with(|| a.path.as_os_str().len().cmp(&b.path.as_os_str().len()))
                     .then_with(|| a.path.cmp(&b.path))
             });
+            hits.dedup_by(|a, b| a.path == b.path);
             // Only what the guard passes as itself is listed: a folder swapped for a link
             // during the walk drops out here.
             let shown: Vec<Hit> = hits
@@ -697,7 +713,9 @@ impl Files {
                     .and_then(|m| jiff::Timestamp::try_from(m).ok())
                     .map(|t| format!(", {}", t.to_zoned(tz.clone()).date()))
                     .unwrap_or_default();
-                format!("{} ({}{date})", self.shown(&h.path), size(h.size))
+                // One line per file, whatever its name holds.
+                let path = single_line(&self.shown(&h.path), LINE_MAX);
+                format!("{path} ({}{date})", size(h.size))
             })
             .collect();
         Ok(ToolOutput {
@@ -1012,6 +1030,38 @@ mod tests {
             Err(ToolError::NotFound("any files like that".into()))
         );
         assert!(r.run.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn find_lists_each_file_once_on_one_line() {
+        let mut r = rig();
+        let sub = r.docs.join("sub");
+        put(&sub.join("report.txt"), "r");
+        put(&r.docs.join("evil\nname<x>.txt"), "e");
+        r.ctx.config = Rc::new(Config {
+            files: config::Files {
+                allow: vec![r.docs.clone(), sub.clone(), r.docs.join("."), sub],
+                write: vec![r.w.clone()],
+            },
+            ..Config::default()
+        });
+        let o = r
+            .go(json!({"action": "find", "query": "report"}))
+            .await
+            .unwrap();
+        assert_eq!(o.text.lines().count(), 1, "{}", o.text);
+        assert!(o.text.starts_with("~/Docs/sub/report.txt ("), "{}", o.text);
+        let o = r
+            .go(json!({"action": "find", "query": "evilname"}))
+            .await
+            .unwrap();
+        assert_eq!(o.text.lines().count(), 1, "{}", o.text);
+        assert!(
+            o.text.starts_with("~/Docs/evil name x .txt ("),
+            "{}",
+            o.text
+        );
+        assert!(!o.text.contains(['<', '>']));
     }
 
     #[tokio::test]
