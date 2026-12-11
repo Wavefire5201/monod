@@ -385,7 +385,9 @@ impl Memory {
         }
     }
 
-    /// The `k` facts most relevant to `query`, best first.
+    /// The `k` facts most relevant to `query`, best first, with no token cap: callers that
+    /// render them cap the rendering. Each search leg returns at most
+    /// [`LEG`](super::recall::LEG) facts, so a large `k` can still come back short.
     ///
     /// # Errors
     /// Memory is disabled or SQLite fails.
@@ -396,6 +398,7 @@ impl Memory {
         let query = query.to_owned();
         let opts = RecallOpts {
             k,
+            token_cap: usize::MAX,
             ..RecallOpts::new(Timestamp::now())
         };
         blocking(move || recall(&store, emb.as_deref(), &query, &opts)).await
@@ -473,13 +476,53 @@ impl Memory {
     /// # Errors
     /// Memory is disabled or SQLite fails.
     pub async fn forget(&self, ids: Vec<i64>) -> Result<usize, MemoryError> {
+        self.forget_checked(ids, None)
+            .await
+            .map(Option::unwrap_or_default)
+    }
+
+    /// [`Memory::forget`], but only if every fact in `ids` is still there, not forgotten, and
+    /// replaced by the same fact as in `heads` (`None`: not replaced) as when it was named.
+    /// The check and the erase run in one job under the writer lock. `None` when anything
+    /// changed; then nothing is erased.
+    ///
+    /// # Errors
+    /// Memory is disabled or SQLite fails.
+    pub async fn forget_unchanged(
+        &self,
+        ids: Vec<i64>,
+        heads: Vec<Option<i64>>,
+    ) -> Result<Option<usize>, MemoryError> {
+        self.forget_checked(ids, Some(heads)).await
+    }
+
+    async fn forget_checked(
+        &self,
+        ids: Vec<i64>,
+        heads: Option<Vec<Option<i64>>>,
+    ) -> Result<Option<usize>, MemoryError> {
         let inner = self.inner()?;
         let mut store = Arc::clone(&inner.writer).lock_owned().await;
-        let (n, count) = blocking(move || {
+        let done = blocking(move || {
+            if let Some(heads) = heads {
+                let facts = store.facts(&ids)?;
+                let same = facts.len() == ids.len()
+                    && heads.len() == ids.len()
+                    && facts.iter().zip(&ids).zip(&heads).all(|((f, id), head)| {
+                        f.id == *id && f.forgotten.is_none() && f.superseded_by == *head
+                    });
+                if !same {
+                    return Ok(None);
+                }
+            }
             let n = store.forget(&ids, Timestamp::now())?;
-            Ok((n, store.count_valid()?))
+            Ok(Some((n, store.count_valid()?)))
         })
         .await?;
+        let Some((n, count)) = done else {
+            tracing::info!("memory: forget refused, the facts changed");
+            return Ok(None);
+        };
         self.count.set(count);
         tracing::info!(n, "memory: forgot");
         if n > 0 && !Arc::ptr_eq(&inner.reader, &inner.writer) {
@@ -502,7 +545,7 @@ impl Memory {
                 Err(e) => tracing::warn!(error = %e, "memory: checkpoint after forget failed"),
             }
         }
-        Ok(n)
+        Ok(Some(n))
     }
 
     /// How many earlier versions of `ids` (facts they superseded, directly or not, that are
@@ -515,19 +558,8 @@ impl Memory {
         let store = Arc::clone(&inner.reader).lock_owned().await;
         let ids = ids.to_vec();
         blocking(move || {
-            let mut st = store.db().prepare_cached(
-                "WITH RECURSIVE chain(id) AS (
-                     SELECT superseded.id FROM facts superseded WHERE superseded.superseded_by = ?1
-                     UNION SELECT f.id FROM facts f JOIN chain c ON f.superseded_by = c.id)
-                 SELECT c.id FROM chain c JOIN facts f ON f.id = c.id WHERE f.forgotten IS NULL",
-            )?;
-            let mut earlier = std::collections::BTreeSet::new();
-            for &id in &ids {
-                for row in st.query_map([id], |r| r.get::<_, i64>(0))? {
-                    earlier.insert(row?);
-                }
-            }
-            Ok(earlier.iter().filter(|id| !ids.contains(id)).count())
+            let chain = store.chain_ids(&ids)?;
+            Ok(chain.iter().filter(|id| !ids.contains(id)).count())
         })
         .await
     }
@@ -911,7 +943,9 @@ mod tests {
             // Named ones aren't counted twice.
             assert_eq!(m.earlier_versions(&[lisbon, braga]).await.unwrap(), 1);
             assert_eq!(m.earlier_versions(&[mei]).await.unwrap(), 0);
-            assert_eq!(m.forget(vec![braga]).await.unwrap(), 2);
+            // The count is what forget erases besides the facts named.
+            let earlier = m.earlier_versions(&[braga]).await.unwrap();
+            assert_eq!(m.forget(vec![braga]).await.unwrap(), earlier + 1);
             assert_eq!(m.earlier_versions(&[lisbon]).await.unwrap(), 0);
             assert!(
                 Memory::disabled()
@@ -919,6 +953,30 @@ mod tests {
                     .await
                     .is_err()
             );
+        });
+    }
+
+    #[test]
+    fn forget_unchanged_checks_before_erasing() {
+        runtime().block_on(async {
+            let m = mem();
+            let hits = m.search("Mei", 8).await.unwrap();
+            let ids: Vec<i64> = hits.iter().map(|h| h.fact.id).collect();
+            let heads: Vec<Option<i64>> = hits.iter().map(|h| h.fact.superseded_by).collect();
+            assert_eq!(ids.len(), 2);
+            // A head that moved on refuses the whole forget.
+            let mut moved = heads.clone();
+            moved[0] = Some(999);
+            assert_eq!(m.forget_unchanged(ids.clone(), moved).await.unwrap(), None);
+            assert_eq!(m.search("Mei", 8).await.unwrap().len(), 2);
+            assert_eq!(
+                m.forget_unchanged(ids.clone(), heads.clone())
+                    .await
+                    .unwrap(),
+                Some(2)
+            );
+            // Already forgotten: changed.
+            assert_eq!(m.forget_unchanged(ids, heads).await.unwrap(), None);
         });
     }
 

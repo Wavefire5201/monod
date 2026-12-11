@@ -66,7 +66,7 @@ pub struct Hit {
 }
 
 /// Results per leg.
-const LEG: usize = 20;
+pub const LEG: usize = 20;
 
 /// The reciprocal-rank-fusion constant.
 const RRF_K: f64 = 60.0;

@@ -322,6 +322,23 @@ fn configure(conn: &Connection) -> Result<(), MemoryError> {
     Ok(())
 }
 
+/// [`Store::chain_ids`] over `conn`, so [`Store::forget`] can use it inside its transaction.
+fn chain_ids(conn: &Connection, ids: &[i64]) -> Result<BTreeSet<i64>, MemoryError> {
+    let mut chain = conn.prepare_cached(
+        "WITH RECURSIVE chain(id) AS (
+             SELECT id FROM facts WHERE id = ?1
+             UNION SELECT f.id FROM facts f JOIN chain c ON f.superseded_by = c.id)
+         SELECT c.id FROM chain c JOIN facts f ON f.id = c.id WHERE f.forgotten IS NULL",
+    )?;
+    let mut out = BTreeSet::new();
+    for &id in ids {
+        for row in chain.query_map([id], |r| r.get::<_, i64>(0))? {
+            out.insert(row?);
+        }
+    }
+    Ok(out)
+}
+
 impl Store {
     /// Opens (creating if needed) the database at `path`, then migrates it.
     ///
@@ -430,6 +447,15 @@ impl Store {
         Ok(())
     }
 
+    /// `ids` and every earlier version of them (the facts they superseded, directly or not),
+    /// leaving out forgotten rows and unknown ids: what [`Store::forget`] erases.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn chain_ids(&self, ids: &[i64]) -> Result<BTreeSet<i64>, MemoryError> {
+        chain_ids(&self.conn, ids)
+    }
+
     /// Erases `ids` and their earlier versions (§11, R4): each row stays as an id tombstone
     /// with no text, its vector, entity links and relations go, episodes from the same
     /// conversation lose their summary, and entities left with no facts are dropped. Then the
@@ -442,20 +468,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut targets = BTreeSet::new();
-        {
-            let mut chain = tx.prepare(
-                "WITH RECURSIVE chain(id) AS (
-                     SELECT id FROM facts WHERE id = ?1
-                     UNION SELECT f.id FROM facts f JOIN chain c ON f.superseded_by = c.id)
-                 SELECT c.id FROM chain c JOIN facts f ON f.id = c.id WHERE f.forgotten IS NULL",
-            )?;
-            for &id in ids {
-                for row in chain.query_map([id], |r| r.get::<_, i64>(0))? {
-                    targets.insert(row?);
-                }
-            }
-        }
+        let targets = chain_ids(&tx, ids)?;
         let mut entities = BTreeSet::new();
         for &id in &targets {
             {
@@ -1037,6 +1050,35 @@ mod tests {
 
     fn count(s: &mut Store, sql: &str) -> i64 {
         s.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn chain_ids_is_what_forget_erases() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s
+            .insert_fact(&new("The user lived in Porto."), t(0))
+            .unwrap();
+        let b = s
+            .insert_fact(&new("The user lived in Braga."), t(1))
+            .unwrap();
+        let c = s
+            .insert_fact(&new("The user lives in Lisbon."), t(2))
+            .unwrap();
+        let other = s
+            .insert_fact(&new("The user's sister is Mei."), t(3))
+            .unwrap();
+        s.supersede(a, b, t(1)).unwrap();
+        s.supersede(b, c, t(2)).unwrap();
+        assert_eq!(s.chain_ids(&[c]).unwrap(), BTreeSet::from([a, b, c]));
+        assert_eq!(
+            s.chain_ids(&[b, other]).unwrap(),
+            BTreeSet::from([a, b, other])
+        );
+        assert!(s.chain_ids(&[999]).unwrap().is_empty());
+        let chain = s.chain_ids(&[b]).unwrap();
+        assert_eq!(s.forget(&[b], t(5)).unwrap(), chain.len());
+        // Forgotten rows leave the chain.
+        assert_eq!(s.chain_ids(&[c]).unwrap(), BTreeSet::from([c]));
     }
 
     #[test]
