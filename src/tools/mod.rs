@@ -13,6 +13,7 @@ pub(crate) mod testing;
 mod timer;
 mod weather;
 mod web_fetch;
+mod web_search;
 mod windows;
 
 use std::future::Future;
@@ -419,6 +420,7 @@ impl Registry {
             Box::new(media::Media),
             Box::new(apps.clone()),
             Box::new(windows::Windows),
+            Box::new(web_search::WebSearch),
             Box::new(web_fetch::WebFetch),
             Box::new(clipboard::Clipboard),
             Box::new(notify::Notify),

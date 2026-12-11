@@ -137,6 +137,33 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Search the web.",
+      "name": "web_search",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "search"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "description": "Search words.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Read the text of a web page.",
       "name": "web_fetch",
       "parameters": {

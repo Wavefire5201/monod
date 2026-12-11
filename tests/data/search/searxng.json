@@ -1,0 +1,14 @@
+{
+  "query": "sourdough starter",
+  "number_of_results": 0,
+  "results": [
+    {"url": "https://example.org/starter?utm_medium=x&page=2", "title": "How to make a sourdough starter", "content": "Mix flour and water, then wait.", "engine": "example"},
+    {"url": "https://www.example.net/bread/starter.html", "title": "Starter guide", "content": "Feeding schedules.", "engine": "example"},
+    {"url": "javascript:alert(1)", "title": "Not a web page", "content": "dropped"},
+    {"url": "https://bakers.example.com/wiki/Sourdough", "title": "Sourdough - Bakers Wiki", "content": "Wild yeast and lactic acid bacteria."},
+    {"url": "https://forum.example.org/t/42", "title": "No snippet here"},
+    {"url": "https://videos.example.org/watch?v=abc", "title": "Starter video", "content": "A quick video."},
+    {"url": "https://sixth.example.org/", "title": "Sixth", "content": "Not shown."}
+  ],
+  "suggestions": ["sourdough bread"]
+}
