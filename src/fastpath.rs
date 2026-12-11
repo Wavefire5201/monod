@@ -49,13 +49,11 @@ const LABEL_WORDS: usize = 3;
 const MAX_SECONDS: u32 = 86_400;
 /// Longest spoken site, in characters.
 const SITE_MAX: usize = 100;
-/// Shortest and longest last label of a site (letters only).
-const TLD_LEN: std::ops::RangeInclusive<usize> = 2..=24;
-/// Last labels that name a file, not a site, though some are also real top-level domains.
-const FILE_EXTENSIONS: &[&str] = &[
-    "txt", "pdf", "png", "jpg", "jpeg", "gif", "svg", "webp", "zip", "tar", "gz", "doc", "docx",
-    "xls", "xlsx", "ppt", "pptx", "mp3", "mp4", "mkv", "wav", "flac", "mov", "json", "csv", "xml",
-    "log", "conf", "cfg", "toml", "yaml", "yml", "exe", "deb", "rpm", "iso", "sh", "py",
+/// Top-level domains "go to" and "open" take as a site; any other last label (a file
+/// extension, an odd domain) goes to the model, which can still call `browser.open`.
+const TLDS: &[&str] = &[
+    "com", "org", "net", "io", "dev", "app", "ai", "co", "gg", "tv", "me", "edu", "gov", "info",
+    "xyz", "uk", "us", "ca", "de", "fr", "jp", "au", "nl", "eu", "wiki", "news", "blog",
 ];
 /// Words before "dot" that make it part of a sentence, not an address.
 const NOT_HOSTS: &[&str] = &["the", "my", "a", "an", "this"];
@@ -99,15 +97,16 @@ pub fn parse_with(
     if let Some(c) = timer(Cur(words)) {
         return Some(c);
     }
-    if let Some(host) = site(text) {
-        return Some(tool(
-            "browser",
-            json!({"action": "open", "url": format!("https://{host}")}),
-        ));
+    // An app named like a site ("draw.io", "node.js") wins over the site.
+    let app = app_name(words).and_then(|name| apps.confident(&name));
+    if let Some(app) = app {
+        return Some(tool("apps", json!({"action": "launch", "name": app.name})));
     }
-    let name = app_name(words)?;
-    let app = apps.confident(&name)?;
-    Some(tool("apps", json!({"action": "launch", "name": app.name})))
+    let host = site(text)?;
+    Some(tool(
+        "browser",
+        json!({"action": "open", "url": format!("https://{host}")}),
+    ))
 }
 
 /// Whether `text` is an open/launch/start request, so the caller loads the app index.
@@ -115,12 +114,12 @@ pub fn parse_with(
 pub fn wants_apps(text: &str) -> bool {
     let norm = normalise(text);
     let all: Vec<&str> = norm.split_whitespace().collect();
-    app_name(trim_filler(&all)).is_some() && site(text).is_none()
+    app_name(trim_filler(&all)).is_some()
 }
 
 /// The host of "go to <site>" or "open <site>": a dotted name ("example.com", or spoken
-/// "example dot com") with a top-level label of letters that is not a file extension. Words
-/// like "bed", "settings" or "the door" have no dot, so they never match.
+/// "example dot com") whose last label is one of [`TLDS`]. Words like "bed", "settings" or
+/// "the door" have no dot, so they never match.
 fn site(text: &str) -> Option<String> {
     let flat: String = text
         .chars()
@@ -174,9 +173,7 @@ fn is_site(host: &str) -> bool {
                 && !l.ends_with('-')
                 && l.chars().all(|c| c.is_alphanumeric() || c == '-')
         })
-        && TLD_LEN.contains(&last.len())
-        && last.chars().all(|c| c.is_ascii_alphabetic())
-        && !FILE_EXTENSIONS.contains(last)
+        && TLDS.contains(last)
         && web_url(&format!("https://{host}")).is_ok()
 }
 

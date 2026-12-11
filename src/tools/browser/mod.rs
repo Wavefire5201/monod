@@ -220,8 +220,8 @@ impl Tool for Browser {
         }
     }
 
-    // The whole address but the scheme, and the whole query: they are where a tainted model
-    // would put stolen text.
+    // The address without its scheme, and the query, each cut at 60 characters with "and
+    // more": they are where a tainted model would put stolen text.
     fn confirm_question(&self, args: &Value) -> String {
         let page = str_arg(args, "url").and_then(spoken_url);
         match (action_of(args), page) {

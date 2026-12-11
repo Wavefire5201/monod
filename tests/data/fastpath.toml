@@ -1147,7 +1147,7 @@ expect = { tool = "browser", args = { action = "open", url = "https://example.co
 
 [[case]]
 text = "go to docs.rs"
-expect = { tool = "browser", args = { action = "open", url = "https://docs.rs" } }
+expect = "agent"
 
 [[case]]
 text = "open youtube.com"
@@ -1248,3 +1248,47 @@ expect = "agent"
 [[case]]
 text = "go to"
 expect = "agent"
+
+[[case]]
+text = "open readme.md"
+expect = "agent"
+
+[[case]]
+text = "open style.css"
+expect = "agent"
+
+[[case]]
+text = "open index.html"
+expect = "agent"
+
+[[case]]
+text = "open script.js"
+expect = "agent"
+
+[[case]]
+text = "settings.please"
+expect = "agent"
+
+[[case]]
+text = "go to example.museum"
+expect = "agent"
+
+[[case]]
+text = "open main.py"
+expect = "agent"
+
+[[case]]
+text = "go to example.co.uk"
+expect = { tool = "browser", args = { action = "open", url = "https://example.co.uk" } }
+
+[[case]]
+text = "open gov.uk"
+expect = { tool = "browser", args = { action = "open", url = "https://gov.uk" } }
+
+[[case]]
+text = "go to mit.edu"
+expect = { tool = "browser", args = { action = "open", url = "https://mit.edu" } }
+
+[[case]]
+text = "open twitch.tv"
+expect = { tool = "browser", args = { action = "open", url = "https://twitch.tv" } }
