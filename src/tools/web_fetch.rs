@@ -49,6 +49,24 @@ fn host(args: &Value) -> Option<String> {
     url.host_str().map(str::to_owned)
 }
 
+/// A web address as spoken in a confirm question: everything but the scheme as one phrase
+/// of at most [`QUOTE_MAX`] characters, with " and more" after a cut; `None` when `url` isn't
+/// a web address. The path and query are kept: they are where a tainted model would put
+/// stolen text.
+pub(super) fn spoken_url(url: &str) -> Option<String> {
+    let url = web_url(url).ok()?;
+    let shown = &url[url::Position::BeforeHost..];
+    let shown = if url.query().is_none() && url.fragment().is_none() {
+        shown.strip_suffix('/').unwrap_or(shown)
+    } else {
+        shown
+    };
+    Some(match phrase(shown, QUOTE_MAX) {
+        (p, false) => p,
+        (p, true) => format!("{p} and more"),
+    })
+}
+
 /// What a `Content-Type` says the body is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -224,23 +242,13 @@ impl Tool for WebFetch {
     // Names the whole address but the scheme: the path and query are where a tainted model
     // would put stolen text.
     fn confirm_question(&self, args: &Value) -> String {
-        let Some(url) = args
-            .get("url")
+        args.get("url")
             .and_then(Value::as_str)
-            .and_then(|u| web_url(u).ok())
-        else {
-            return "Read that page?".into();
-        };
-        let shown = &url[url::Position::BeforeHost..];
-        let shown = if url.query().is_none() && url.fragment().is_none() {
-            shown.strip_suffix('/').unwrap_or(shown)
-        } else {
-            shown
-        };
-        match phrase(shown, QUOTE_MAX) {
-            (p, false) => format!("Read the page at {p}?"),
-            (p, true) => format!("Read the page at {p} and more?"),
-        }
+            .and_then(spoken_url)
+            .map_or_else(
+                || "Read that page?".into(),
+                |p| format!("Read the page at {p}?"),
+            )
     }
 
     // A tainted model could put stolen text in the URL; only a URL already seen goes unasked.

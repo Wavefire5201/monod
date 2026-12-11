@@ -18,11 +18,12 @@ use url::Url;
 
 use super::detach::spawn_detached;
 use super::files::{self, Media};
+use super::web_fetch::spoken_url;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
 use crate::net;
 use crate::protocol::DisplayKind;
 use crate::safety::{BAD_NAME, FileGuard, Promotion, web_url};
-use crate::text::{phrase, single_line};
+use crate::text::single_line;
 
 /// Longest `query`.
 const QUERY_MAX: usize = 100;
@@ -43,8 +44,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const UNITS: &str = "mono-display-*";
 /// The viewers' Wayland app id, which the window rule matches.
 const APP_ID: &str = "mono-display";
-/// Longest host in a confirm question.
-const HOST_MAX: usize = 60;
 /// Bytes of a download the sniff looks at.
 const SNIFF_BYTES: u64 = 4096;
 /// What a throttled or refused Commons call is unavailable as (ruling #33).
@@ -548,12 +547,8 @@ impl Tool for Display {
     }
 
     fn confirm_question(&self, args: &Value) -> String {
-        let host = args
-            .get("url")
-            .and_then(Value::as_str)
-            .and_then(|u| web_url(u).ok())
-            .and_then(|u| u.host_str().map(|h| phrase(h, HOST_MAX).0));
-        match (action_of(args), host) {
+        let shown = args.get("url").and_then(Value::as_str).and_then(spoken_url);
+        match (action_of(args), shown) {
             (Some("play_video"), Some(h)) => format!("Play the video from {h}?"),
             (Some("play_video"), None) => "Play that video?".into(),
             (_, Some(h)) => format!("Show the picture from {h}?"),
@@ -1447,11 +1442,31 @@ mod tests {
         assert_eq!(d.label(&close), "Closing the display");
         assert_eq!(
             d.confirm_question(&img),
-            "Show the picture from pics.example.org?"
+            "Show the picture from pics.example.org/a.png d=1?"
         );
         assert_eq!(
             d.confirm_question(&vid),
-            "Play the video from videos.example.com?"
+            "Play the video from videos.example.com:8080/v?"
+        );
+        // The path and query are where a tainted model would put stolen text.
+        let ask = |a: &str, u: &str| d.confirm_question(&json!({"action": a, "url": u}));
+        assert_eq!(
+            ask("show_image", "https://evil.org/c?d=secret"),
+            "Show the picture from evil.org/c d=secret?"
+        );
+        assert_eq!(
+            ask("play_video", "https://evil.org/"),
+            "Play the video from evil.org?"
+        );
+        assert_eq!(
+            ask(
+                "play_video",
+                &format!("https://evil.org/?d={}", "a".repeat(100))
+            ),
+            format!(
+                "Play the video from evil.org/ d={}… and more?",
+                "a".repeat(48)
+            )
         );
         assert_eq!(
             d.confirm_question(&json!({"action": "show_image", "url": "::"})),
