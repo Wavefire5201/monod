@@ -750,9 +750,22 @@ mod tests {
                 .unwrap();
                 let chunk = vec![b'x'; 64 << 10];
                 for i in 0..48 {
-                    // Past 2.5 MB, give the client time to hit the cap and hang up.
+                    // Past 2.5 MB, send the rest only if the client is still there: a capped
+                    // client hangs up (read sees EOF or a reset), one that waits for more
+                    // would block this read until the 5 s fallback.
                     if i == 40 {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let mut buf = [0_u8; 1024];
+                        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                match tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                        });
+                        if gone.await.is_ok() {
+                            return false;
+                        }
                     }
                     if s.write_all(&chunk).await.is_err() {
                         return false;
@@ -783,7 +796,7 @@ mod tests {
     async fn timeout_is_timeout() {
         let (_f, base) = serve().await;
         let c = ctx(exempt(&base));
-        let e = get_capped(&c, &at(&base, "/gzip"), 1 << 20, Duration::from_millis(1))
+        let e = get_capped(&c, &at(&base, "/hang"), 1 << 20, Duration::from_millis(100))
             .await
             .unwrap_err();
         assert_eq!(e, ToolError::Timeout);
