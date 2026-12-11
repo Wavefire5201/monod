@@ -6,7 +6,9 @@ pub mod schema;
 pub mod secrets;
 pub mod store;
 
-pub use store::{FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, Store, normalize};
+pub use store::{
+    FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, PROFILE_VALUE_MAX, Store, normalize,
+};
 
 /// A memory failure. `Display` is short and never contains fact text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
