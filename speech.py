@@ -192,7 +192,7 @@ class Speaker:
             if self.closing:
                 return
             if not letters(text).startswith(self.done):
-                # The reply restarted: Hermes's text before a tool call was commentary (already spoken) and the
+                # The reply restarted: the brain's text before a tool call was commentary (already spoken) and the
                 # answer follows it. Carry on with the new text.
                 self.done, self.first = "", True
             self.text = text or " "

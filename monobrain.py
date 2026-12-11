@@ -1,6 +1,6 @@
 """mono (monod) as the brain: JSON lines over its unix socket, one connection and reader thread per brain.
 
-Same shape as HermesAgent (reset/ask/stop/answer/history, on_tool/on_approval), plus on_display and on_announce.
+Interface: reset/ask/stop/answer/history, callbacks on_tool/on_approval/on_display/on_announce.
 Socket: $MONO_SOCKET, else $XDG_RUNTIME_DIR/mono/mono.sock. Every message carries "v": 1 (src/protocol.rs in mono).
 The connection is made at construction and kept up by a background thread that retries every RETRY seconds while
 monod is down, so announces (timers) arrive even when no turn has run. Callbacks run on the reader thread.
@@ -23,6 +23,20 @@ def socket_path():
     if os.environ.get("MONO_SOCKET"):
         return os.environ["MONO_SOCKET"]
     return str(Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "mono" / "mono.sock")
+
+
+YES = {"yes", "yeah", "yep", "sure", "ok", "okay", "go", "do", "approve", "approved", "allow", "fine", "please", "affirmative"}
+NO = {"no", "nope", "don't", "dont", "stop", "cancel", "deny", "nah", "never", "wait"}
+
+
+def yes_or_no(text):
+    """'once', 'deny', or None when the answer isn't clearly either."""
+    words = [w.strip(".,!?").lower() for w in text.split()]
+    no = any(w in NO for w in words) or "not" in words
+    yes = any(w in YES for w in words) or "go ahead" in text.lower()
+    if no:
+        return "deny"
+    return "once" if yes else None
 
 
 class MonoBrain:
@@ -124,7 +138,7 @@ class MonoBrain:
                 self._send({"type": "cancel", "conv": turn["conv"]})
 
     def ask(self, text, on_delta, on_done, on_error, context=""):
-        """context (the fast lane's turns) is unused: monod has its own fast path and history."""
+        """context is unused: monod keeps its own history."""
         with self._lock:
             if not self._connect():
                 err = "mono isn't running."

@@ -1,9 +1,8 @@
-"""End to end against the configured brain (Hermes on davinci, --brain mono or --brain opencode): a typed question, a
-streamed reply, then a spoken follow-up clip played into the follow-up window and a second reply, then the
-window closing. Needs the hex service and network.
-Run: .venv/bin/python tests/chat_test.py [--brain hermes|opencode|mono] [--clip pos|neg_chat|...]
-Against Hermes the clip defaults to small talk, so the test never schedules or runs anything real.
-Mono may be played "pos": its reminder is a local timer (a mono-timer-* systemd user unit), which the test stops
+"""End to end against mono (monod over $MONO_SOCKET): a typed question, a streamed reply, then a spoken follow-up
+clip played into the follow-up window and a second reply, then the window closing. Needs the hex service and a monod.
+Point MONO_SOCKET at a throwaway monod, never the live one.
+Run: .venv/bin/python tests/chat_test.py [--clip pos|neg_chat|...]
+The clip "pos" asks for a reminder, a local timer (a mono-timer-* systemd user unit), which the test stops
 afterwards without asking the model."""
 
 import io
@@ -33,12 +32,7 @@ if "--clip" in argv:
     del argv[i:i + 2]
 buf = io.StringIO()
 eng = engine.Engine(engine.parse_args(["--speaker", "any", *argv]))
-hermes = not isinstance(eng.chat, engine.Chat)
-mono = eng.brain_label == "mono"
-# Only small talk against an agent with real tools: "pos" asks for a reminder, and Hermes will set one.
-clip_name = clip_name or ("neg_chat" if hermes else "pos_mono" if eng.tx.phrase.name == "mono" else "pos")
-if hermes and not mono and clip_name.startswith("pos"):
-    sys.exit(f"refusing to play {clip_name!r} to Hermes: it would act on it for real")
+clip_name = clip_name or ("pos_mono" if eng.tx.phrase.name == "mono" else "pos")
 print(f"brain: {eng.brain_label}, follow-up clip: {clip_name}")
 with wave.open(str(ROOT / f"tests/wavs/{clip_name}.wav")) as w:
     rate = w.getframerate()
@@ -51,7 +45,7 @@ played = False
 pos = 0
 t0 = time.time()
 with redirect_stdout(buf):
-    while time.time() - t0 < (150 if hermes else 60):
+    while time.time() - t0 < 60:
         block = silence
         if eng.mode == "followup" and not played:
             played = True
@@ -65,8 +59,8 @@ with redirect_stdout(buf):
             break
 
 if eng.chat:
-    eng.chat.stop(wait=True)  # never leave a Hermes run going after the test
-if mono and clip_name.startswith("pos"):  # the clip may have set a timer: stop it so it never announces
+    eng.chat.stop(wait=True)  # never leave a mono run going after the test
+if clip_name.startswith("pos"):  # the clip may have set a timer: stop it so it never announces
     listed = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "mono-timer-*"],
                             capture_output=True, text=True, timeout=10, check=False).stdout
     for unit in [line.split()[0] for line in listed.splitlines() if line.strip()]:

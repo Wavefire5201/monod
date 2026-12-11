@@ -211,6 +211,8 @@ What that loop caught, in order:
 
 ## Latency
 
+> Historical: these numbers were measured with the Hermes brain and the fast lane, both removed in M4 (hermes-wake now talks only to mono).
+
 Time from the end of speech to the first word on screen, measured with `tests/latency.py` (a one-breath
 "Hey Mono, …" small-talk clip (`lat_ask_mono`) played in real time; every engine event stamped from the last word):
 
