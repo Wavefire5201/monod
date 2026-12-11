@@ -222,7 +222,8 @@ impl Default for Endpoints {
 pub struct NetPolicy {
     /// Private and local addresses allowed (`[test] allow_private_fetch`).
     pub allow_private: bool,
-    /// `host:port` pairs exempt from the private-address check (a local `SearXNG`).
+    /// `host:port` pairs exempt from the private-address check (a local `SearXNG`): only the
+    /// configured host and port, and it applies to any GET there.
     pub allow_hosts: Vec<String>,
     /// Host to addresses; the system resolver unless a test replaces it.
     pub resolve: Resolver,

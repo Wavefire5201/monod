@@ -49,6 +49,8 @@ const MAX_BODY: usize = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// Said when `DuckDuckGo` answers with its challenge instead of results.
 const BLOCKED: &str = "DuckDuckGo blocked the search";
+/// Said when `SearXNG` answers 403, which is what it does when its JSON format is disabled.
+const SEARX_403: &str = "SearXNG refused the search; enable format=json in its settings";
 /// Said when there are no results. A fixed text: nothing the model sent is echoed into
 /// untrusted output, where `Taint::note` would count it as seen.
 const NONE: &str = "No results.";
@@ -81,6 +83,16 @@ fn tidy(s: &str, max: usize) -> String {
     cut + "\u{2026}"
 }
 
+/// `title` tidied, or the address's host when it is blank.
+fn titled(title: &str, url: &Url) -> String {
+    let t = tidy(title, TITLE_MAX);
+    if t.is_empty() {
+        url.host_str().unwrap_or_default().to_owned()
+    } else {
+        t
+    }
+}
+
 /// A result address as the model may see it: `http`/`https` only ([`web_url`]), not a
 /// `DuckDuckGo` page, without tracking parameters.
 fn clean(raw: &str) -> Option<Url> {
@@ -94,7 +106,10 @@ fn clean(raw: &str) -> Option<Url> {
     if host == "duckduckgo.com" || host.ends_with(".duckduckgo.com") {
         return None;
     }
-    let tracking = |k: &str| k.to_ascii_lowercase().starts_with("utm_") || TRACKING.contains(&k);
+    let tracking = |k: &str| {
+        let k = k.to_ascii_lowercase();
+        k.starts_with("utm_") || TRACKING.contains(&k.as_str())
+    };
     if url.query_pairs().any(|(k, _)| tracking(&k)) {
         let keep: Vec<(String, String)> = url
             .query_pairs()
@@ -145,9 +160,10 @@ fn parse_ddg(html: &str) -> Vec<Hit> {
         .filter(|r| !r.value().classes().any(|c| c == "result--ad"))
         .filter_map(|r| {
             let a = r.select(&link).next()?;
+            let url = ddg_target(a.value().attr("href")?)?;
             Some(Hit {
-                title: tidy(&text(a), TITLE_MAX),
-                url: ddg_target(a.value().attr("href")?)?,
+                title: titled(&text(a), &url),
+                url,
                 snippet: r
                     .select(&snip)
                     .next()
@@ -170,9 +186,10 @@ fn parse_searxng(json: &[u8]) -> Result<Vec<Hit>, ToolError> {
     Ok(results
         .iter()
         .filter_map(|r| {
+            let url = clean(&field(r, "url")?)?;
             Some(Hit {
-                title: tidy(&field(r, "title")?, TITLE_MAX),
-                url: clean(&field(r, "url")?)?,
+                title: titled(&field(r, "title").unwrap_or_default(), &url),
+                url,
                 snippet: tidy(&field(r, "content").unwrap_or_default(), SNIPPET_MAX),
             })
         })
@@ -233,7 +250,12 @@ async fn search(ctx: &ToolCtx, query: &str) -> Result<ToolOutput, ToolError> {
         )));
     }
     let (url, searx) = request_url(ctx, query)?;
-    let got = net::get_capped(ctx, &url, MAX_BODY, TIMEOUT).await?;
+    let got = match net::get_capped(ctx, &url, MAX_BODY, TIMEOUT).await {
+        Err(ToolError::Failed(m)) if searx && m.contains("403") => {
+            return Err(ToolError::Unavailable(SEARX_403.into()));
+        }
+        r => r?,
+    };
     let hits = if searx {
         parse_searxng(&got.body)?
     } else {
@@ -244,7 +266,9 @@ async fn search(ctx: &ToolCtx, query: &str) -> Result<ToolOutput, ToolError> {
         // Off the single-threaded runtime, like `web_fetch` (ruling #38).
         let (hits, blocked) = tokio::task::spawn_blocking(move || {
             let hits = parse_ddg(&html);
-            let blocked = hits.is_empty() && html.to_ascii_lowercase().contains("anomaly");
+            let lower = html.to_ascii_lowercase();
+            let blocked = hits.is_empty()
+                && (lower.contains("anomaly-modal") || lower.contains("bots use duckduckgo too"));
             (hits, blocked)
         })
         .await
@@ -480,6 +504,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_configured_port_is_exempt() {
+        let (log, base) = serve(200, "", SEARX).await;
+        let mut c = searx_ctx(&base);
+        let mut config = (*c.config).clone();
+        let other = Url::parse(&format!(
+            "http://127.0.0.1:{}/",
+            base.port().unwrap().wrapping_add(1)
+        ))
+        .unwrap();
+        config.search.searxng_url = Some(other);
+        c.config = Rc::new(config);
+        assert_eq!(
+            run(&c, "x").await,
+            Err(ToolError::Refused(
+                "I can't open local or private addresses.".into()
+            ))
+        );
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn searxng_403_says_how_to_fix_it() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+        let app = Router::new().route("/search", get(|| async { StatusCode::FORBIDDEN }));
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        assert_eq!(
+            run(&searx_ctx(&base), "x").await,
+            Err(ToolError::Unavailable(
+                "SearXNG refused the search; enable format=json in its settings".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn tracking_keys_match_in_any_case_and_empty_titles_use_the_host() {
+        let h = r#"<div class="result"><a class="result__a" href="https://t.example.org/p?FBCLID=1&amp;UTM_x=2&amp;a=b">  </a></div>"#;
+        let hits = parse_ddg(h);
+        assert_eq!(hits[0].url.as_str(), "https://t.example.org/p?a=b");
+        assert_eq!(hits[0].title, "t.example.org");
+        let j = br#"{"results":[{"url":"https://s.example.org/x","title":"","content":"c"}]}"#;
+        assert_eq!(parse_searxng(j).unwrap()[0].title, "s.example.org");
+    }
+
+    #[tokio::test]
     async fn searxng_garbage_is_a_failure() {
         let (_, base) = serve(200, "", "<html>nope</html>").await;
         assert!(matches!(
@@ -510,6 +579,14 @@ mod tests {
         let o = run(&ddg_ctx(&base), "x").await.unwrap();
         assert_eq!(o.text, "No results.");
         assert!(o.bulk);
+        // A page about "anomaly detection" is not the challenge.
+        let (_, base) = serve(
+            200,
+            "<html><body><p>anomaly detection in time series</p></body></html>",
+            "",
+        )
+        .await;
+        assert_eq!(run(&ddg_ctx(&base), "x").await.unwrap().text, "No results.");
         // A server error is a plain failure.
         let (_, base) = serve(500, "oops", "").await;
         assert!(matches!(
