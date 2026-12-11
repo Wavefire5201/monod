@@ -21,6 +21,7 @@ use mono::agent::{AgentCtx, request_body};
 use mono::config::{Clock, Config, LlmConfig, Paths};
 use mono::eval::{self, Case, Verdict};
 use mono::llm::{Client, Event, Router, ToolCall};
+use mono::memory::Memory;
 use mono::prompt::{context_block, user_message};
 use mono::tools::{AppIndex, Apps, FakeRunner, Features, Registry, ToolCtx};
 use serde_json::{Value, json};
@@ -195,12 +196,17 @@ fn fixture_now() -> jiff::Zoned {
 
 /// The fixed context block every user message starts with.
 fn fixture_block() -> String {
+    memory_block(&[])
+}
+
+/// The fixed context block with `memories` remembered.
+fn memory_block(memories: &[String]) -> String {
     context_block(
         &fixture_now(),
         Clock::H24,
         Some("Lisbon"),
         Some(WINDOW),
-        &[],
+        memories,
     )
 }
 
@@ -294,6 +300,7 @@ async fn utterances(opts: &Opts) -> Result<bool, String> {
     let apps_dir = data_dir().join("applications");
     let tools = Registry::v1_with(
         Apps::new(vec![apps_dir.clone()], None),
+        Rc::new(Memory::in_memory()),
         Features {
             screen: opts.screen,
         },
@@ -346,7 +353,9 @@ async fn utterances(opts: &Opts) -> Result<bool, String> {
                 total_ms: None,
             }
         } else {
-            let msgs = [json!({"role": "user", "content": user_message(&block, &case.text)})];
+            // Recalled memories go only in the last user message, as in a real turn.
+            let last = memory_block(&case.memories);
+            let msgs = [json!({"role": "user", "content": user_message(&last, &case.text)})];
             let r = one_round(&ctx, request_body(&ctx, &history, &msgs)).await;
             let (served, verdict) = match &r.provider {
                 Ok(p) => (p.clone(), eval::score(&case.expect, &r.calls)),

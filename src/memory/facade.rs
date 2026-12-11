@@ -505,6 +505,33 @@ impl Memory {
         Ok(n)
     }
 
+    /// How many earlier versions of `ids` (facts they superseded, directly or not, that are
+    /// not themselves in `ids`) [`Memory::forget`] would erase with them.
+    ///
+    /// # Errors
+    /// Memory is disabled or SQLite fails.
+    pub async fn earlier_versions(&self, ids: &[i64]) -> Result<usize, MemoryError> {
+        let inner = self.inner()?;
+        let store = Arc::clone(&inner.reader).lock_owned().await;
+        let ids = ids.to_vec();
+        blocking(move || {
+            let mut st = store.db().prepare_cached(
+                "WITH RECURSIVE chain(id) AS (
+                     SELECT superseded.id FROM facts superseded WHERE superseded.superseded_by = ?1
+                     UNION SELECT f.id FROM facts f JOIN chain c ON f.superseded_by = c.id)
+                 SELECT c.id FROM chain c JOIN facts f ON f.id = c.id WHERE f.forgotten IS NULL",
+            )?;
+            let mut earlier = std::collections::BTreeSet::new();
+            for &id in &ids {
+                for row in st.query_map([id], |r| r.get::<_, i64>(0))? {
+                    earlier.insert(row?);
+                }
+            }
+            Ok(earlier.iter().filter(|id| !ids.contains(id)).count())
+        })
+        .await
+    }
+
     /// The stored profile rows; empty when disabled or on error.
     pub async fn profile_rows(&self) -> Vec<(String, String)> {
         let Ok(inner) = self.inner() else {
@@ -853,6 +880,45 @@ mod tests {
             assert_eq!(m.facts_count().get(), 2);
             assert!(m.search("nurse", 8).await.unwrap().is_empty());
             assert_eq!(m.forget(vec![id]).await.unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn earlier_versions_counts_the_chain() {
+        runtime().block_on(async {
+            let mut s = Store::open_in_memory().unwrap();
+            let t = now().timestamp();
+            let mut ins = |text: &str| {
+                s.insert_fact(
+                    &NewFact {
+                        text: text.into(),
+                        kind: FactKind::Fact,
+                        valid_from: None,
+                        source_conv: None,
+                    },
+                    t,
+                )
+                .unwrap()
+            };
+            let porto = ins("The user lived in Porto.");
+            let braga = ins("The user lived in Braga.");
+            let lisbon = ins("The user lives in Lisbon.");
+            let mei = ins("The user's sister is Mei.");
+            s.supersede(porto, braga, t).unwrap();
+            s.supersede(braga, lisbon, t).unwrap();
+            let m = Memory::from_parts(s, hash_slot(Arc::default()));
+            assert_eq!(m.earlier_versions(&[lisbon]).await.unwrap(), 2);
+            // Named ones aren't counted twice.
+            assert_eq!(m.earlier_versions(&[lisbon, braga]).await.unwrap(), 1);
+            assert_eq!(m.earlier_versions(&[mei]).await.unwrap(), 0);
+            assert_eq!(m.forget(vec![braga]).await.unwrap(), 2);
+            assert_eq!(m.earlier_versions(&[lisbon]).await.unwrap(), 0);
+            assert!(
+                Memory::disabled()
+                    .earlier_versions(&[lisbon])
+                    .await
+                    .is_err()
+            );
         });
     }
 

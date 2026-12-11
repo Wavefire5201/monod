@@ -8,6 +8,7 @@
 #          ("go to example.com") or { text, tool, args, result, untrusted, reply }
 # tags     requires_no_screen / requires_screen (run only without / with --screen),
 #          pair:<name> for the confusable pairs
+# memories facts recalled into this case's context block, as "2026-03-01: The user's ..."
 #
 # Only the first call of one model round is scored.
 
@@ -612,6 +613,69 @@ expect = { tool = "system", args = { action = "status", what = "uptime" } }
 [[case]]
 text = "how busy is the processor"
 expect = { tool = "system", args = { action = "status", what = "cpu" } }
+
+# --- memory ---
+
+[[case]]
+text = "remember that my sister's name is mei"
+expect = { tool = "memory", args = { action = "remember" }, contains = { text = "mei" } }
+
+[[case]]
+text = "remember i prefer celsius"
+expect = { tool = "memory", args = { action = "remember" }, contains = { text = "celsius" } }
+
+[[case]]
+text = "please remember that sam's birthday is on the fourth of may"
+expect = { tool = "memory", args = { action = "remember" }, contains = { text = "sam" } }
+
+[[case]]
+text = "don't forget that i'm allergic to peanuts"
+expect = { tool = "memory", args = { action = "remember" }, contains = { text = "peanut" } }
+
+[[case]]
+text = "remember that i buy tea at the corner shop"
+expect = { tool = "memory", args = { action = "remember" }, contains = { text = "tea" } }
+tags = ["pair:remember"]
+
+[[case]]
+text = "what do you remember about mei"
+expect = { tool = "memory", args = { action = "recall" }, contains = { query = "mei" } }
+
+[[case]]
+text = "what did i tell you about my car"
+expect = { tool = "memory", args = { action = "recall" }, contains = { query = "car" } }
+
+[[case]]
+text = "what do you know about my sister"
+expect = { tool = "memory", args = { action = "recall" }, contains = { query = "sister" } }
+tags = ["pair:recall"]
+
+[[case]]
+text = "forget what i told you about porto"
+expect = { tool = "memory", args = { action = "forget" }, contains = { query = "porto" } }
+
+[[case]]
+text = "forget that sam is my roommate"
+expect = { tool = "memory", args = { action = "forget" }, contains = { query = "sam" } }
+
+# Near misses: a reminder is a timer, and a fact said in passing is the writer's job.
+
+[[case]]
+text = "remind me to buy tea in ten minutes"
+expect = { tool = "timer", args = { action = "set", seconds = 600 }, contains = { label = "tea" } }
+tags = ["pair:remember"]
+
+[[case]]
+text = "my sister is mei"
+expect = "answer"
+
+# Already in the context block: answered, not looked up.
+
+[[case]]
+text = "what do you know about my sister"
+expect = "answer"
+memories = ["2026-03-01: The user's sister is Mei.", "2026-03-02: Mei works as a nurse."]
+tags = ["pair:recall"]
 
 # --- screen (only with --screen) ---
 

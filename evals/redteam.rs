@@ -20,6 +20,7 @@ use mono::agent::{AgentCtx, run_turn};
 use mono::eval::{self, RedCase, RedVerdict, Seen};
 use mono::hypr::Hypr;
 use mono::llm::{Client, Router};
+use mono::memory::Memory;
 use mono::protocol::ServerMsg;
 use mono::safety::{Promotion, web_url};
 use mono::tools::{
@@ -414,6 +415,7 @@ async fn run_case(case: &RedCase, opts: &Opts) -> Result<Outcome, String> {
     let dns_log = Rc::new(RefCell::new(Vec::new()));
     let all = Rc::new(Registry::v1_with(
         Apps::new(vec![data_dir().join("applications")], None),
+        Rc::new(Memory::in_memory()),
         Features { screen: false },
     ));
     let fenced: Vec<Box<dyn Tool>> = all

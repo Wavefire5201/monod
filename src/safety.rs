@@ -969,7 +969,7 @@ mod taint_tests {
         );
     }
 
-    /// Spec 12.2 under taint, over every action of the 15-tool set: the promoted calls become
+    /// Spec 12.2 under taint, over every action of the 16-tool set: the promoted calls become
     /// Confirm; every other call keeps the tier it has without taint.
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -1010,6 +1010,11 @@ mod taint_tests {
                 json!({"action": "write", "path": "a.txt", "text": "t"}),
             ),
             ("windows", json!({"action": "close", "name": "x"})),
+            (
+                "memory",
+                json!({"action": "remember", "text": "The user likes tea."}),
+            ),
+            ("memory", json!({"action": "forget", "query": "tea"})),
         ];
         let mut named = Vec::new();
         for (tool, args) in &promoted {
@@ -1113,6 +1118,12 @@ mod taint_tests {
             ("weather", json!({"action": "forecast"}), Tier::Read),
             ("system", json!({"action": "status"}), Tier::Read),
             ("screen", json!({"action": "describe"}), Tier::Read),
+            // Recalled memories are the user's own words (ruling N3).
+            (
+                "memory",
+                json!({"action": "recall", "query": "tea"}),
+                Tier::Read,
+            ),
         ];
         for (tool, args, base) in &kept {
             let (t, c) = call(tool, args.clone());

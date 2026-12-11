@@ -83,7 +83,7 @@ async fn run() -> ExitCode {
     mono::tools::stop_leftover_browser(run.as_ref()).await;
     // A broken database must not take the assistant down with it (ruling N5); tick retries.
     let memory = Rc::new(Memory::open_or_disabled(&paths, &config));
-    let agent = match agent(&config, &paths, run).await {
+    let agent = match agent(&config, &paths, run, memory.clone()).await {
         Ok(a) => Rc::new(a.with_memory(memory.clone())),
         Err(e) => return fail(&e),
     };
@@ -117,6 +117,7 @@ async fn agent(
     config: &Config,
     paths: &Paths,
     run: Rc<dyn CommandRunner>,
+    memory: Rc<Memory>,
 ) -> Result<AgentCtx, mono::llm::LlmError> {
     let router = Router::new(Client::new()?, config.llm.clone());
     let screen = match config.screen.enabled {
@@ -125,7 +126,7 @@ async fn agent(
         ScreenMode::Auto => router.local_vision().await,
     };
     tracing::info!(screen, "optional tools");
-    let mut tools = Registry::v1_with(Apps::from_env(), Features { screen });
+    let mut tools = Registry::v1_with(Apps::from_env(), memory, Features { screen });
     if env_on("MONO_TEST_TOOLS") {
         tools.register(Box::new(EchoConfirm));
         tools.register(Box::new(EchoAct));

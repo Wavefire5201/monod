@@ -22,7 +22,7 @@ use crate::protocol::{ServedBy, ServerMsg, Timings};
 use crate::safety::{
     BULK_KIND, Promotion, Taint, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, effective_tier, fast_allowed,
 };
-use crate::text::{plain, single_line};
+use crate::text::{join_and, plain, single_line};
 use crate::tools::{AppIndex, Registry, Tier, ToolCtx, ToolError, ToolOutput, strip_resolved};
 
 /// Model rounds per turn.
@@ -433,15 +433,6 @@ fn error_content(e: ToolError) -> String {
     }
     tracing::debug!(error = ?e, "tool failed");
     format!("error: {e}")
-}
-
-/// "a", "a and b", "a, b and c".
-fn join_and(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
 }
 
 fn lower_first(s: &str) -> String {

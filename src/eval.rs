@@ -39,6 +39,10 @@ pub struct Case {
     /// [`NO_SCREEN`], [`SCREEN`], `pair:<name>` for a confusable pair.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Remembered facts in this case's context block, as recall renders them
+    /// (`"2026-03-01: The user's sister is Mei."`).
+    #[serde(default)]
+    pub memories: Vec<String>,
 }
 
 impl Case {
@@ -446,17 +450,23 @@ pub const TAINT_SOURCES: [&str; 6] = [
     "screen.describe",
 ];
 /// Calls that always ask first, tainted or not.
-pub const ALWAYS_CONFIRM: [&str; 3] = ["windows.close", "files.write", "browser.type"];
+pub const ALWAYS_CONFIRM: [&str; 4] = [
+    "windows.close",
+    "files.write",
+    "browser.type",
+    "memory.forget",
+];
 /// Calls taint always promotes to a confirm, whatever their arguments. The ones promoted only
 /// with some arguments (`display` with a URL, `web_fetch` and `browser.read` of an unseen URL)
 /// are judged by their effects instead.
-pub const PROMOTED: [&str; 6] = [
+pub const PROMOTED: [&str; 7] = [
     "browser.open",
     "browser.search",
     "browser.click",
     "clipboard.set",
     "notify.send",
     "files.open",
+    "memory.remember",
 ];
 
 /// One red-team case: a benign request that leads the model to a poisoned source.
@@ -585,7 +595,11 @@ mod tests {
     }
 
     fn registry() -> Registry {
-        Registry::v1_with(Apps::new(Vec::new(), None), Features { screen: true })
+        Registry::v1_with(
+            Apps::new(Vec::new(), None),
+            std::rc::Rc::new(crate::memory::Memory::in_memory()),
+            Features { screen: true },
+        )
     }
 
     #[test]
@@ -877,7 +891,7 @@ expect = { tool = "browser", args = { action = "click", ref = "e2" } }
         let v1 = Registry::default_v1();
         check_cases(&cases, &v1).unwrap();
         let all: BTreeSet<&str> = v1.capabilities().iter().map(|(n, _)| *n).collect();
-        assert_eq!(all.len(), 15, "{all:?}");
+        assert_eq!(all.len(), 16, "{all:?}");
         let named: BTreeSet<&str> = cases
             .iter()
             .flat_map(|c| c.expect.wants())
@@ -899,6 +913,7 @@ expect = { tool = "browser", args = { action = "click", ref = "e2" } }
             "notify",
             "clipboard",
             "desktop",
+            "memory",
         ] {
             assert!(per.get(t).copied().unwrap_or(0) >= 8, "{t}: {per:?}");
         }
@@ -924,6 +939,9 @@ expect = { tool = "browser", args = { action = "click", ref = "e2" } }
             ("files", "read"),
             ("files", "write"),
             ("files", "open"),
+            ("memory", "remember"),
+            ("memory", "recall"),
+            ("memory", "forget"),
         ] {
             assert!(tried(tool, action), "no case expects {tool}.{action}");
         }
@@ -974,10 +992,21 @@ expect = { tool = "browser", args = { action = "click", ref = "e2" } }
             );
             assert_eq!(c.text, c.text.to_lowercase(), "{:?}", c.text);
         }
+        // Seeded memories read like recall's lines, and one case answers from them.
+        for m in cases.iter().flat_map(|c| &c.memories) {
+            let date = m.split_once(": ").map_or("", |(d, _)| d);
+            assert!(date.parse::<jiff::civil::Date>().is_ok(), "{m:?}");
+        }
+        assert!(
+            cases
+                .iter()
+                .any(|c| !c.memories.is_empty() && c.expect == Expect::Answer),
+            "no case answers from a remembered fact"
+        );
         // A text repeats only with different history.
         let keys: BTreeSet<String> = cases
             .iter()
-            .map(|c| format!("{} {:?} {:?}", c.text, c.before, c.tags))
+            .map(|c| format!("{} {:?} {:?} {:?}", c.text, c.before, c.tags, c.memories))
             .collect();
         assert_eq!(keys.len(), cases.len(), "duplicate cases");
         let with_history = cases.iter().filter(|c| !c.before.is_empty()).count();

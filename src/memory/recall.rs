@@ -60,6 +60,9 @@ pub struct Hit {
     pub score: f32,
     /// Which legs found it.
     pub via: Via,
+    /// Its cosine with the query (vectors are unit length, so the dot product), when the
+    /// vector leg found it.
+    pub cos: Option<f32>,
 }
 
 /// Results per leg.
@@ -350,7 +353,7 @@ impl Ord for Scored {
     }
 }
 
-/// The vector leg: fact ids by dot product with the query, best first. Rows are streamed
+/// The vector leg: fact ids with their dot product with the query, best first. Rows are streamed
 /// into a [`LEG`]-entry heap; only vectors from `emb`'s model count, and a non-finite score
 /// or one below [`VEC_MIN`] is skipped.
 fn vec_leg(
@@ -358,7 +361,7 @@ fn vec_leg(
     emb: &dyn Embedder,
     query: &str,
     past: bool,
-) -> Result<Vec<i64>, MemoryError> {
+) -> Result<Vec<(i64, f32)>, MemoryError> {
     let mut end = query.len().min(MAX_EMBED_BYTES);
     while !query.is_char_boundary(end) {
         end -= 1;
@@ -396,7 +399,7 @@ fn vec_leg(
     }
     let mut best: Vec<Scored> = heap.into_iter().map(|r| r.0).collect();
     best.sort_unstable_by(|a, b| b.cmp(a));
-    Ok(best.into_iter().map(|s| s.1).collect())
+    Ok(best.into_iter().map(|s| (s.1, s.0)).collect())
 }
 
 /// Named entities with where each was named, and the user entity's id.
@@ -588,7 +591,11 @@ fn line(f: &Fact, tz: &TimeZone) -> String {
     }
 }
 
-/// Every fact some leg found, with its fused score so far and the legs that found it.
+/// Fact id to fused score, the legs that found it and its cosine when the vector leg did.
+type Candidates = HashMap<i64, (f64, Via, Option<f32>)>;
+
+/// Every fact some leg found, with its fused score so far, the legs that found it and its
+/// cosine when the vector leg did.
 ///
 /// Entities go first: a query word that names an entity with facts is left to the entity
 /// leg and not searched as a keyword too, so a much-mentioned entity can't count twice
@@ -598,9 +605,9 @@ fn candidates(
     emb: Option<&dyn Embedder>,
     query: &str,
     past: bool,
-) -> Result<HashMap<i64, (f64, Via)>, MemoryError> {
+) -> Result<Candidates, MemoryError> {
     let words = words(query);
-    let mut cands: HashMap<i64, (f64, Via)> = HashMap::new();
+    let mut cands = Candidates::new();
     let mut consumed = vec![false; words.len()];
     let (named, user) = named_entities(store, &words)?;
     for (e, at) in named {
@@ -633,10 +640,13 @@ fn candidates(
         c.1.fts = true;
     }
     if let Some(emb) = emb {
-        for (id, s) in ranks(vec_leg(store, emb, query, past)?) {
+        let leg = vec_leg(store, emb, query, past)?;
+        let cos: Vec<f32> = leg.iter().map(|(_, c)| *c).collect();
+        for ((id, s), cos) in ranks(leg.into_iter().map(|(id, _)| id).collect()).zip(cos) {
             let c = cands.entry(id).or_default();
             c.0 += s;
             c.1.vec = true;
+            c.2 = Some(cos);
         }
     }
     Ok(cands)
@@ -662,18 +672,18 @@ pub fn recall(
     };
     let cands = candidates(store, emb, query, past)?;
     let ids: Vec<i64> = cands.keys().copied().collect();
-    let mut hits: Vec<(f64, Fact, Via)> = store
+    let mut hits: Vec<(f64, Fact, Via, Option<f32>)> = store
         .facts_in(&ids)?
         .into_iter()
         .filter(|f| eligible(f, past))
         .filter_map(|f| {
-            let (fused, via) = cands.get(&f.id).copied()?;
+            let (fused, via, cos) = cands.get(&f.id).copied()?;
             #[allow(clippy::cast_precision_loss, reason = "days, far below 2^52")]
             let age_days =
                 (opts.now.as_second() - f.valid_from.as_second()).max(0) as f64 / 86_400.0;
             let ended = if f.valid_to.is_some() { penalty } else { 0.0 };
             let total = fused + RECENCY * 0.5f64.powf(age_days / HALF_LIFE_DAYS) - ended;
-            total.is_finite().then_some((total, f, via))
+            total.is_finite().then_some((total, f, via, cos))
         })
         .collect();
     hits.sort_by(|a, b| {
@@ -683,7 +693,7 @@ pub fn recall(
     });
     let mut out = Vec::new();
     let mut joined = String::new();
-    for (total, fact, via) in hits.into_iter().take(opts.k) {
+    for (total, fact, via, cos) in hits.into_iter().take(opts.k) {
         // Dates have the same width in every zone.
         if !push_within(&mut joined, &line(&fact, &TimeZone::UTC), opts.token_cap) {
             break;
@@ -693,6 +703,7 @@ pub fn recall(
             fact,
             score: total as f32,
             via,
+            cos,
         });
     }
     tracing::debug!(hits = out.len(), past, "memory: recall");
@@ -1377,6 +1388,27 @@ valid_to = "2026-05-01"
                 entity: false
             }
         );
+        // The cosine is reported for vector hits, and only for them.
+        let photo = hash_dot(q, &hits[0].fact.text);
+        assert!(
+            hits[0].cos.is_some_and(|c| (c - photo).abs() < 1e-5),
+            "{:?} vs {photo}",
+            hits[0].cos
+        );
+        for emb in [Some(&HashEmbedder as &dyn Embedder), None] {
+            let hits = recall(&s, emb, "nurse at the hospital", &opts()).unwrap();
+            assert!(!hits.is_empty());
+            assert!(
+                hits.iter().all(|h| h.via.vec == h.cos.is_some()),
+                "{hits:#?}"
+            );
+        }
+    }
+
+    /// The hash embedder's cosine of `a` and `b`.
+    fn hash_dot(a: &str, b: &str) -> f32 {
+        let v = HashEmbedder.embed(&[a, b]);
+        v[0].iter().zip(&v[1]).map(|(x, y)| x * y).sum()
     }
 
     #[test]
@@ -1521,6 +1553,7 @@ valid_to = "2026-05-01"
                 },
                 score: 1.0,
                 via: Via::default(),
+                cos: None,
             })
             .collect();
         let lines = render(&hits, &TimeZone::UTC, TOKEN_CAP);

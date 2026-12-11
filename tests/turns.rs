@@ -15,9 +15,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use daemon::{
-    CONFIRM_TIMEOUT, Client, Daemon, STARTUP_STOP, spawn, spawn_full, spawn_screen, spawn_with,
+    CONFIRM_TIMEOUT, Client, Daemon, STARTUP_STOP, spawn, spawn_full, spawn_in, spawn_screen,
+    spawn_with,
 };
 use fake_llm::{Fake, Hang, Script, sse_text};
+use mono::memory::{FactKind, NewFact, Store};
 use mono::protocol::{ClientMsg, ServedBy, ServerMsg};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -388,6 +390,106 @@ async fn confirm_yes() {
     assert_eq!(
         d.runner_log(),
         vec![vec!["echo".to_owned(), "hello".into()]]
+    );
+}
+
+/// Review Focus 5: a forget names its facts, anything but yes keeps them, and yes erases only
+/// the facts named, even when a matching one is written while the question waits.
+#[tokio::test]
+async fn forget_needs_yes() {
+    let forget = || {
+        Script::tool(
+            "memory",
+            &args(&json!({"action": "forget", "query": "Mei"})),
+        )
+    };
+    let fake = Fake::start_seq(vec![
+        forget(),
+        Script::text(&["Okay, I kept it."]),
+        forget(),
+        Script::text(&["Okay, I kept it."]),
+        forget(),
+        Script::text(&["Done."]),
+    ])
+    .await;
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("state/mono/memory.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let fact = |text: &str| NewFact {
+        text: text.into(),
+        kind: FactKind::Fact,
+        valid_from: None,
+        source_conv: None,
+    };
+    let now = jiff::Timestamp::now();
+    let (sister, nurse) = {
+        let mut s = Store::open(&db).unwrap();
+        (
+            s.insert_fact(&fact("The user's sister is Mei."), now)
+                .unwrap(),
+            s.insert_fact(&fact("Mei works as a nurse."), now).unwrap(),
+        )
+    };
+    let d = spawn_in(dir, &fake, 5.0, &json!([]), None, "false", "");
+    let valid = || {
+        let mut ids: Vec<i64> = Store::open_reader(&db)
+            .unwrap()
+            .list(false)
+            .unwrap()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let mut c = Client::connect(&d.sock()).await;
+    // Silence is no.
+    c.ask("c1", "forget everything about mei").await;
+    let (_, question) = until_confirm(&mut c).await;
+    // Best match first: either order names both, and nothing else.
+    let a = "\"The user's sister is Mei\"";
+    let b = "\"Mei works as a nurse\"";
+    assert!(
+        [format!("{a} and {b}"), format!("{b} and {a}")]
+            .iter()
+            .any(|both| question == format!("Forget 2 things: {both}?")),
+        "{question}"
+    );
+    assert_eq!(done_text(&c.turn().await), "Okay, I kept it.");
+    assert_eq!(valid(), [sister, nurse]);
+    // So is no.
+    c.ask("c1", "forget everything about mei").await;
+    let (id, _) = until_confirm(&mut c).await;
+    c.send(&ClientMsg::Answer {
+        conv: "c1".into(),
+        confirm_id: id,
+        yes: false,
+    })
+    .await;
+    assert_eq!(done_text(&c.turn().await), "Okay, I kept it.");
+    assert_eq!(valid(), [sister, nurse]);
+    // Yes erases the two named, not one written while the question waits.
+    c.ask("c1", "forget everything about mei").await;
+    let (id, _) = until_confirm(&mut c).await;
+    let late = Store::open(&db)
+        .unwrap()
+        .insert_fact(&fact("Mei plays the cello."), now)
+        .unwrap();
+    c.send(&ClientMsg::Answer {
+        conv: "c1".into(),
+        confirm_id: id,
+        yes: true,
+    })
+    .await;
+    assert_eq!(done_text(&c.turn().await), "Done.");
+    assert_eq!(valid(), [late]);
+    let forgotten = Store::open_reader(&db).unwrap().list(true).unwrap();
+    assert!(
+        forgotten
+            .iter()
+            .filter(|f| f.id == sister || f.id == nurse)
+            .all(|f| f.text.is_empty() && f.forgotten.is_some()),
+        "{forgotten:?}"
     );
 }
 

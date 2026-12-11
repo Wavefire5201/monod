@@ -16,9 +16,9 @@ use mono::config::{Clock, Paths};
 use mono::eval::recall::{Question, RecallSet, answer_matches, load};
 use mono::eval::{self, describe};
 use mono::llm::{Client, Router};
-use mono::memory::Store;
 use mono::memory::embed::{Embedder, POTION, Potion, model_dir, model_present};
 use mono::memory::recall::{RecallOpts, TOKEN_CAP, recall, render};
+use mono::memory::{Memory, Store};
 use mono::prompt::{context_block, user_message};
 use mono::tools::{Apps, FakeRunner, Features, Registry, ToolCtx};
 use serde_json::{Value, json};
@@ -98,7 +98,12 @@ pub async fn recall_live(opts: &Opts) -> Result<bool, String> {
     let config = fixture_config(llm.clone());
     let root = tempfile::TempDir::new().map_err(|e| e.to_string())?;
     let apps_dir = data_dir().join("applications");
-    let tools = Registry::v1_with(Apps::new(vec![apps_dir], None), Features { screen: false });
+    // The recalled facts reach the model in the context block; the tool's memory is empty.
+    let tools = Registry::v1_with(
+        Apps::new(vec![apps_dir], None),
+        Rc::new(Memory::in_memory()),
+        Features { screen: false },
+    );
     let tool_ctx = ToolCtx::new(
         Rc::new(FakeRunner::new()),
         Rc::new(config.clone()),
