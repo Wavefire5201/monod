@@ -14,6 +14,7 @@ use super::{
     PrepFuture, RESOLVED, Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema,
 };
 use crate::memory::recall::{Hit, K, LEG, TOKEN_CAP, render};
+use crate::memory::secrets::looks_secret;
 use crate::memory::{FACT_MAX, FactKind, Memory, MemoryError, Remembered};
 use crate::safety::Promotion;
 use crate::text::{join_and, quoted, single_line};
@@ -363,9 +364,12 @@ impl Tool for MemoryTool {
         Box::pin(async move {
             let (a, _) = parse(&args)?;
             match a.action {
-                // The question quotes the whole fact, so it must be one that can be stored.
+                // The question quotes the whole fact, so it must be one that can be stored,
+                // and a secret must never be read aloud.
                 Action::Remember => {
-                    fact_text(&a)?;
+                    if looks_secret(fact_text(&a)?) {
+                        return Err(ToolError::Refused(SECRET.into()));
+                    }
                     return Ok(args);
                 }
                 Action::Recall => return Ok(args),
@@ -492,6 +496,20 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, ToolError::Refused(SECRET.into()));
         assert_eq!(err.to_string(), SECRET);
+        assert_eq!(m.facts_count().get(), 0);
+    }
+
+    /// Final review: under taint `remember` asks first; the question must never read a secret
+    /// aloud, so `prepare` refuses it before any question is built.
+    #[tokio::test]
+    async fn remember_secret_refused_before_the_question() {
+        let (t, m) = tool();
+        let key = format!("The user's api key is sk-{}", "a".repeat(40));
+        let err = t
+            .prepare(json!({"action": "remember", "text": key}), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err, ToolError::Refused(SECRET.into()));
         assert_eq!(m.facts_count().get(), 0);
     }
 
