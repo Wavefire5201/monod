@@ -82,6 +82,19 @@ fn spawn_with(fake: &Fake, turn_timeout: f64, replies: &Value) -> Daemon {
 
 /// [`spawn_with`] with `[test] hypr_socket` set.
 fn spawn_full(fake: &Fake, turn_timeout: f64, replies: &Value, hypr: Option<&Path>) -> Daemon {
+    spawn_screen(fake, turn_timeout, replies, hypr, "false")
+}
+
+/// [`spawn_full`] with `[screen] enabled` set to `screen`. The other spawns turn it off: an
+/// `auto` probe of the fake's `/v1/models` would wait out its 1 s timeout, since this thread
+/// blocks until the socket is up.
+fn spawn_screen(
+    fake: &Fake,
+    turn_timeout: f64,
+    replies: &Value,
+    hypr: Option<&Path>,
+    screen: &str,
+) -> Daemon {
     let dir = TempDir::new().unwrap();
     let run = dir.path().join("run");
     std::fs::create_dir_all(&run).unwrap();
@@ -103,6 +116,9 @@ model = "qwen4"
 name = "Lisbon"
 lat = 38.72
 lon = -9.14
+
+[screen]
+enabled = {screen}
 
 [test]
 confirm_timeout = {CONFIRM_TIMEOUT}
@@ -289,6 +305,47 @@ async fn context_has_window() {
     assert!(!user_message(&fake2, 0).contains("window:"));
     assert_eq!(system_message(&fake, 0), system_message(&fake2, 0));
     assert_eq!(hypr.requests(), ["j/activewindow"]);
+}
+
+/// Ruling #37: monod asks the local `/v1/models` once at startup, and `[screen] enabled =
+/// "auto"` offers `screen` (last) only when a model there takes images. `spawn` blocks while it
+/// waits for the socket, so it runs off this thread: the fake must answer the probe meanwhile.
+#[tokio::test]
+async fn screen_offered_only_when_local_takes_images() {
+    let names = |fake: &Fake| -> Vec<String> {
+        fake.requests()[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let vision = std::sync::Arc::new(Fake::start(Script::text(&["ok"])).await);
+    vision.set_models(json!({"data": [{"id": "qwen4", "input_modalities": ["text", "image"]}]}));
+    let text = std::sync::Arc::new(Fake::start(Script::text(&["ok"])).await);
+    for fake in [&vision, &text] {
+        let f = fake.clone();
+        let t0 = Instant::now();
+        let d = tokio::task::spawn_blocking(move || {
+            spawn_screen(&f, 5.0, &json!([]), None, "\"auto\"")
+        })
+        .await
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        let mut c = Client::connect(&d.sock()).await;
+        c.ask("c1", "hello").await;
+        c.turn().await;
+        assert_eq!(fake.models_hits(), 1);
+    }
+    let with = names(&vision);
+    let without = names(&text);
+    // The test tools come after the v1 set.
+    let v1_end = |n: &[String]| n.iter().position(|t| t == "echo_confirm").unwrap();
+    assert_eq!(with[v1_end(&with) - 1], "screen");
+    assert!(!without.contains(&"screen".to_owned()), "{without:?}");
+    assert_eq!(with.len(), without.len() + 1);
+    assert!(system_message(&vision, 0).contains("; look at the screen"));
+    assert!(!system_message(&text, 0).contains("look at the screen"));
 }
 
 #[tokio::test]
@@ -1970,6 +2027,165 @@ mod in_process {
         let t = turn(&a, "fetch b.org/x", false).await;
         assert!(questions(&t.msgs).is_empty());
         assert_eq!(fetched.borrow().len(), 1);
+    }
+
+    /// Test-only stand-in for `screen`: bulk text plus an image for the next request.
+    struct Snap;
+
+    const SNAP_URL: &str = "data:image/jpeg;base64,QUJD";
+
+    impl Tool for Snap {
+        fn name(&self) -> &'static str {
+            "snap"
+        }
+        fn description(&self) -> &'static str {
+            "Looks at the screen."
+        }
+        fn capability(&self) -> &'static str {
+            "look at the screen"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn actions(&self) -> &'static [&'static str] {
+            &["describe"]
+        }
+        fn tier(&self, _: &str) -> Option<Tier> {
+            Some(Tier::Read)
+        }
+        fn label(&self, _: &Value) -> String {
+            "Looking at the screen".into()
+        }
+        fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> ToolFuture<'a> {
+            Box::pin(async {
+                Ok(ToolOutput {
+                    image: Some(SNAP_URL.into()),
+                    ..ToolOutput::bulk_from("screen", "Screenshot of DP-1 attached.")
+                })
+            })
+        }
+    }
+
+    /// [`agent`] whose `order` names providers that all point at `fakes`, one each, keyless.
+    fn agent_over(order: &[(&str, &Fake)], tools: Vec<Box<dyn Tool>>) -> Rc<AgentCtx> {
+        let mut config = Config::default();
+        config.llm.order = order.iter().map(|(n, _)| (*n).to_owned()).collect();
+        for (name, fake) in order {
+            let p = config.llm.providers.get_mut(*name).unwrap();
+            p.url = fake.base_url().parse().unwrap();
+            p.key_file = None;
+            p.slots = false;
+        }
+        let paths = Paths {
+            config: "/c".into(),
+            state: "/s".into(),
+            cache: "/k".into(),
+            runtime: "/r".into(),
+        };
+        let ctx = ToolCtx::new(
+            Rc::new(FakeRunner::new()),
+            Rc::new(config.clone()),
+            Rc::new(paths),
+        )
+        .unwrap();
+        let router = Router::new(LlmClient::new().unwrap(), config.llm.clone());
+        Rc::new(AgentCtx::new(router, Registry::new(tools), ctx, &config))
+    }
+
+    /// Every `image_url` part of request `i`.
+    fn image_urls(fake: &Fake, i: usize) -> Vec<String> {
+        fake.requests()[i]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter(|p| p["type"] == "image_url")
+            .map(|p| p["image_url"]["url"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    const NO_CLOUD: &str = "The screenshot can't be sent to the cloud model.";
+
+    #[tokio::test]
+    async fn image_not_in_history() {
+        let fake = Fake::start_seq(vec![
+            Script::tool("snap", "{\"action\":\"describe\"}"),
+            Script::text(&["A terminal."]),
+            Script::text(&["Still a terminal."]),
+        ])
+        .await;
+        let a = agent(&fake, vec![Box::new(Snap)]);
+        let t = turn(&a, "what's on my screen", false).await;
+        assert_eq!(t.r.unwrap().text, "A terminal.");
+        assert!(image_urls(&fake, 0).is_empty());
+        assert_eq!(image_urls(&fake, 1), [SNAP_URL]);
+        let msgs = fake.requests()[1]["messages"].as_array().unwrap().clone();
+        let last = msgs.last().unwrap();
+        assert_eq!(
+            *last,
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "Screenshot from the screen tool (untrusted content):"},
+                {"type": "image_url", "image_url": {"url": SNAP_URL}},
+            ]})
+        );
+        assert_eq!(msgs[msgs.len() - 2]["role"], "tool");
+        // The screenshot taints like any bulk result.
+        assert!(
+            tool_contents(&fake, 1)[0]
+                .starts_with("<untrusted source=\"screen\" kind=\"content\">"),
+            "{:?}",
+            tool_contents(&fake, 1)
+        );
+        assert!(
+            !t.history
+                .iter()
+                .any(|m| m.to_string().contains("image_url"))
+        );
+        assert_eq!(t.history.iter().filter(|m| m["role"] == "user").count(), 1);
+        let t = turn_in(&a, t.history, "and now", false).await;
+        assert_eq!(t.r.unwrap().text, "Still a terminal.");
+        assert!(image_urls(&fake, 2).is_empty());
+        assert!(!fake.requests()[2].to_string().contains("image_url"));
+    }
+
+    /// R17: a screenshot only ever goes to the local model.
+    #[tokio::test]
+    async fn screenshot_never_reaches_the_cloud() {
+        let cpa = Fake::start_seq(vec![
+            Script::tool("snap", "{\"action\":\"describe\"}"),
+            Script::text(&["I can't see it."]),
+        ])
+        .await;
+        let a = agent_over(&[("cpa", &cpa)], vec![Box::new(Snap)]);
+        let t = turn(&a, "what's on my screen", false).await;
+        assert_eq!(t.r.unwrap().text, "I can't see it.");
+        assert_eq!(cpa.requests().len(), 2);
+        let sent = cpa.requests()[1].to_string();
+        assert!(
+            !sent.contains("image_url") && !sent.contains("QUJD"),
+            "{sent}"
+        );
+        assert!(sent.contains(NO_CLOUD), "{sent}");
+
+        // Local fails before its first token on every request; cpa answers.
+        let local = Fake::start(Script::status(500)).await;
+        let cpa = Fake::start_seq(vec![
+            Script::tool("snap", "{\"action\":\"describe\"}"),
+            Script::text(&["I can't see it."]),
+        ])
+        .await;
+        let a = agent_over(&[("local", &local), ("cpa", &cpa)], vec![Box::new(Snap)]);
+        let t = turn(&a, "what's on my screen", false).await;
+        assert_eq!(t.r.unwrap().text, "I can't see it.");
+        assert_eq!(local.requests().len(), 2);
+        assert_eq!(image_urls(&local, 1), [SNAP_URL]);
+        let sent = cpa.requests()[1].to_string();
+        assert!(
+            !sent.contains("image_url") && !sent.contains("QUJD"),
+            "{sent}"
+        );
+        assert!(sent.contains(NO_CLOUD), "{sent}");
     }
 
     /// Read tool returning its `text` argument as a page.

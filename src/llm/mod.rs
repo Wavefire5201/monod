@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-pub use router::Router;
+pub use router::{LOCAL, Router};
 use sse::SseParser;
 
 use crate::config::Provider;

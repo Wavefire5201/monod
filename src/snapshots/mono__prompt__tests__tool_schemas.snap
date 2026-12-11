@@ -498,5 +498,31 @@ expression: pretty
       }
     },
     "type": "function"
+  },
+  {
+    "function": {
+      "description": "Look at the focused screen.",
+      "name": "screen",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "describe"
+            ],
+            "type": "string"
+          },
+          "question": {
+            "description": "What to look for, up to 200 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
   }
 ]

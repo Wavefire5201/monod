@@ -29,6 +29,9 @@ cdp_port = 9333                         # 127.0.0.1 only
 idle = "5m"                             # closes after this long unused
 headed = false                          # true shows its window
 
+[screen]
+enabled = "auto"                        # true / false; auto: only if the local model takes images
+
 [profile]
 home = "Lisbon"                         # also the weather location when [location] is unset
 units = "metric"                        # or "imperial"

@@ -145,6 +145,9 @@ struct Inner {
     models_key: Mutex<Option<String>>,
     /// Requests whose connection went away before the reply was complete.
     disconnects: AtomicUsize,
+    /// `/v1/models` body; `None` is the default two-model list.
+    models: Mutex<Option<Value>>,
+    models_hits: AtomicUsize,
 }
 
 impl Inner {
@@ -223,6 +226,16 @@ impl Fake {
         *self.st.models_key.lock().unwrap() = Some(key.to_owned());
     }
 
+    /// Serves `body` on `/v1/models`.
+    pub fn set_models(&self, body: Value) {
+        *self.st.models.lock().unwrap() = Some(body);
+    }
+
+    /// `/v1/models` requests so far.
+    pub fn models_hits(&self) -> usize {
+        self.st.models_hits.load(Ordering::SeqCst)
+    }
+
     /// Scheme and host only, for endpoint overrides.
     pub fn root_url(&self) -> String {
         format!("http://{}", self.addr)
@@ -269,6 +282,7 @@ async fn slots(State(st): State<Arc<Inner>>) -> Json<Value> {
 }
 
 async fn models(State(st): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    st.models_hits.fetch_add(1, Ordering::SeqCst);
     let want = st.models_key.lock().unwrap().clone();
     let got = headers
         .get(header::AUTHORIZATION)
@@ -277,7 +291,9 @@ async fn models(State(st): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     if want.is_some_and(|w| got != Some(w.as_str())) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(json!({"data": [{"id": "gpt-5.6-luna"}, {"id": "other"}]})).into_response()
+    let body = st.models.lock().unwrap().clone();
+    Json(body.unwrap_or_else(|| json!({"data": [{"id": "gpt-5.6-luna"}, {"id": "other"}]})))
+        .into_response()
 }
 
 async fn forecast(State(st): State<Arc<Inner>>) -> Response {

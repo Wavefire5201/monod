@@ -80,6 +80,8 @@ pub struct Config {
     pub memory: MemoryConfig,
     /// The agent browser.
     pub browser: Browser,
+    /// The `screen` tool.
+    pub screen: Screen,
     /// Test-only overrides; undocumented.
     pub test: TestOverrides,
 }
@@ -284,6 +286,39 @@ impl Default for Browser {
             cdp_port: 9333,
             idle: Duration::from_secs(300),
             headed: false,
+        }
+    }
+}
+
+/// `[screen]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Screen {
+    /// Whether the `screen` tool is offered.
+    pub enabled: ScreenMode,
+}
+
+/// `[screen] enabled`: `"auto"`, `true` or `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    /// Offered when the local model reports image input at startup.
+    #[default]
+    Auto,
+    /// Always offered.
+    On,
+    /// Never offered.
+    Off,
+}
+
+impl<'de> Deserialize<'de> for ScreenMode {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match toml::Value::deserialize(d)? {
+            toml::Value::Boolean(true) => Ok(Self::On),
+            toml::Value::Boolean(false) => Ok(Self::Off),
+            toml::Value::String(s) if s == "auto" => Ok(Self::Auto),
+            _ => Err(de::Error::custom(
+                "screen.enabled must be \"auto\", true or false",
+            )),
         }
     }
 }
@@ -834,6 +869,27 @@ mod tests {
     }
 
     #[test]
+    fn screen_enabled_parses() {
+        assert_eq!(Config::load(None).unwrap().screen.enabled, ScreenMode::Auto);
+        for (text, want) in [
+            ("\"auto\"", ScreenMode::Auto),
+            ("true", ScreenMode::On),
+            ("false", ScreenMode::Off),
+        ] {
+            let c = load_str(&format!("[screen]\nenabled = {text}\n")).unwrap();
+            assert_eq!(c.screen.enabled, want, "{text}");
+        }
+        for bad in ["\"yes\"", "1", "[screen]\nnope = 1"] {
+            let text = if bad.starts_with('[') {
+                bad.to_owned()
+            } else {
+                format!("[screen]\nenabled = {bad}\n")
+            };
+            assert!(load_str(&text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
     fn missing_file_gives_defaults() {
         let c = Config::load(Some(Path::new("/nonexistent/mono/config.toml"))).unwrap();
         assert_eq!(c.llm.order, ["local", "cpa"]);
@@ -966,6 +1022,7 @@ write = [\"~/w\"]
         assert_eq!(Files::default().write, [PathBuf::from("~/Documents/Mono")]);
         assert!(c.search.searxng_url.is_none());
         assert_eq!(c.browser, Browser::default());
+        assert_eq!(c.screen, Screen::default());
     }
 
     #[test]

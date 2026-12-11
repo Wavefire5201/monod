@@ -235,7 +235,7 @@ pub async fn run_turn(
         text: plain(&run.spoken).trim().to_owned(),
         served_by: match provider.as_str() {
             FAST => ServedBy::Fast,
-            "local" => ServedBy::Local,
+            crate::llm::LOCAL => ServedBy::Local,
             _ => ServedBy::Cpa,
         },
         timings,
@@ -358,6 +358,8 @@ struct CallResult {
     content: String,
     /// Set only for a successful read or act-tier call without bulk outside text.
     template: Option<String>,
+    /// A data URL the next request carries in an image message.
+    image: Option<String>,
 }
 
 impl CallResult {
@@ -365,8 +367,23 @@ impl CallResult {
         Self {
             content,
             template: None,
+            image: None,
         }
     }
+}
+
+/// Leads the image message that follows a round's tool messages.
+const IMAGE_LEAD: &str = "Screenshot from the screen tool (untrusted content):";
+
+/// The `user` message carrying this round's images, labelled untrusted. It is no user turn:
+/// [`commit`] drops it, and taint never reads it as the user's words.
+fn image_message(urls: &[&str]) -> Value {
+    let mut parts = vec![json!({"type": "text", "text": IMAGE_LEAD})];
+    parts.extend(
+        urls.iter()
+            .map(|u| json!({"type": "image_url", "image_url": {"url": u}})),
+    );
+    json!({"role": "user", "content": parts})
 }
 
 fn bad_args(reason: &str) -> String {
@@ -534,6 +551,10 @@ impl Run<'_> {
             let results = self.run_calls(&calls).await?;
             for (c, r) in calls.iter().zip(&results) {
                 msgs.push(json!({"role": "tool", "tool_call_id": c.id, "content": r.content}));
+            }
+            let images: Vec<&str> = results.iter().filter_map(|r| r.image.as_deref()).collect();
+            if !images.is_empty() {
+                msgs.push(image_message(&images));
             }
             if !wants_more(text) && results.iter().all(|r| r.template.is_some()) {
                 let t: Vec<&str> = results
@@ -982,7 +1003,11 @@ impl Run<'_> {
                 let template = out.template.filter(|t| {
                     matches!(tier, Tier::Act | Tier::Read) && !out.bulk && !t.trim().is_empty()
                 });
-                Ok(CallResult { content, template })
+                Ok(CallResult {
+                    content,
+                    template,
+                    image: out.image,
+                })
             }
             Err(e) => Ok(CallResult::reply(error_content(e))),
         }

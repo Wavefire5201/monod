@@ -80,10 +80,17 @@ fn cut_tool_result(c: &str) -> String {
     truncate_chars(c, TOOL_RESULT_MAX).to_owned()
 }
 
+/// Whether `m` is the agent's image message (a `user` message with array content): no user
+/// turn, and never stored.
+fn is_image_message(m: &Value) -> bool {
+    m["role"] == "user" && m["content"].is_array()
+}
+
 /// Appends a completed turn's messages (tool results truncated), then drops the oldest whole
-/// turns until at most [`MAX_TURNS`] user messages remain.
+/// turns until at most [`MAX_TURNS`] user messages remain. Image messages are dropped first,
+/// so history never holds an image and one never counts as a turn (ruling #13).
 pub fn commit(history: &mut VecDeque<Value>, turn: Vec<Value>) {
-    for mut m in turn {
+    for mut m in turn.into_iter().filter(|m| !is_image_message(m)) {
         if m["role"] == "tool"
             && let Some(c) = m.get("content").and_then(Value::as_str)
             && c.chars().nth(TOOL_RESULT_MAX).is_some()
@@ -133,6 +140,32 @@ mod tests {
         assert_eq!(h.back().unwrap()["content"], "a14");
         let tool = h[2]["content"].as_str().unwrap();
         assert_eq!(tool.chars().count(), TOOL_RESULT_MAX);
+    }
+
+    /// Ruling #13: the image message goes before the trim, so it never costs a real turn.
+    #[test]
+    fn commit_drops_image_keeps_twelve_turns() {
+        let image = json!({"role": "user", "content": [
+            {"type": "text", "text": "Screenshot from the screen tool (untrusted content):"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+        ]});
+        let mut h = VecDeque::new();
+        for i in 0..12 {
+            commit(&mut h, turn(i));
+        }
+        let mut t = turn(12);
+        t.insert(3, image);
+        commit(&mut h, t);
+        assert_eq!(h.len(), MAX_TURNS * 4);
+        assert!(
+            h.iter()
+                .all(|m| m["content"].is_string() || m["content"].is_null())
+        );
+        let users: Vec<_> = h.iter().filter(|m| m["role"] == "user").collect();
+        assert_eq!(users.len(), MAX_TURNS);
+        assert_eq!(users[0]["content"], "u1");
+        assert_eq!(h.back().unwrap()["content"], "a12");
+        assert!(!h.iter().any(|m| m.to_string().contains("image_url")));
     }
 
     #[test]

@@ -20,6 +20,7 @@ name = "monoctl"
 path = "src/bin/monoctl.rs"
 
 [dependencies]
+base64 = "0.23.1"
 futures-util = "0.3.34"
 html5ever = "0.40.1"
 jiff = "0.2"

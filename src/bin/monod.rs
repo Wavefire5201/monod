@@ -6,15 +6,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use mono::agent::AgentCtx;
-use mono::config::{Config, Paths};
+use mono::config::{Config, Paths, ScreenMode};
 use mono::handler::ConversationManager;
 use mono::hypr::Hypr;
 use mono::llm::{Client, Router};
 use mono::server::serve;
 use mono::state::State;
 use mono::tools::{
-    CmdOutput, CommandRunner, EchoAct, EchoConfirm, EchoPage, FakeRunner, RealRunner, Registry,
-    ToolCtx,
+    Apps, CmdOutput, CommandRunner, EchoAct, EchoConfirm, EchoPage, FakeRunner, Features,
+    RealRunner, Registry, ToolCtx,
 };
 
 const USAGE: &str = "usage: monod [--version | --help]\n\
@@ -49,7 +49,7 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    let agent = match agent(&config, &paths) {
+    let agent = match agent(&config, &paths).await {
         Ok(a) => Rc::new(a),
         Err(e) => return fail(&e),
     };
@@ -64,9 +64,17 @@ async fn main() -> ExitCode {
     }
 }
 
-fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::LlmError> {
+/// Builds the agent. Optional tools are decided here, once, so the schemas stay byte-identical
+/// for the daemon's life (ruling #37).
+async fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::LlmError> {
     let router = Router::new(Client::new()?, config.llm.clone());
-    let mut tools = Registry::default_v1();
+    let screen = match config.screen.enabled {
+        ScreenMode::On => true,
+        ScreenMode::Off => false,
+        ScreenMode::Auto => router.local_vision().await,
+    };
+    tracing::info!(screen, "optional tools");
+    let mut tools = Registry::v1_with(Apps::from_env(), Features { screen });
     if env_on("MONO_TEST_TOOLS") {
         tools.register(Box::new(EchoConfirm));
         tools.register(Box::new(EchoAct));

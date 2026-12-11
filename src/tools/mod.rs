@@ -11,6 +11,7 @@ mod html_text;
 mod media;
 mod notify;
 mod runner;
+mod screen;
 mod system;
 pub(crate) mod testing;
 mod timer;
@@ -402,6 +403,13 @@ pub trait Tool {
     }
 }
 
+/// Tools registered only when the machine supports them; decided once at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Features {
+    /// Register `screen` (the local model takes images).
+    pub screen: bool,
+}
+
 /// The set of available tools, in prompt order.
 pub struct Registry {
     tools: Vec<Box<dyn Tool>>,
@@ -415,15 +423,17 @@ impl Registry {
         Self { tools, apps: None }
     }
 
-    /// The v1 tool set; each tool task adds its tool here.
+    /// The v1 tool set with every optional tool; each tool task adds its tool here. monod
+    /// uses [`Self::v1_with`] instead, to leave out what the machine can't do.
     #[must_use]
     pub fn default_v1() -> Self {
-        Self::v1_with(Apps::from_env())
+        Self::v1_with(Apps::from_env(), Features { screen: true })
     }
 
-    /// The v1 tool set over `apps`; the fast path shares its index.
+    /// The v1 tool set over `apps`, plus the optional tools `features` turns on, last; the
+    /// fast path shares the apps index.
     #[must_use]
-    pub fn v1_with(apps: Apps) -> Self {
+    pub fn v1_with(apps: Apps, features: Features) -> Self {
         let mut r = Self::new(vec![
             Box::new(media::Media),
             Box::new(apps.clone()),
@@ -439,6 +449,9 @@ impl Registry {
             Box::new(timer::Timer::from_env()),
             Box::new(system::System::default()),
         ]);
+        if features.screen {
+            r.register(Box::new(screen::Screen::default()));
+        }
         r.apps = Some(apps);
         r
     }
@@ -648,6 +661,20 @@ mod tests {
             !t.contains("$ref") && !t.contains("$defs") && !t.contains("null"),
             "{t}"
         );
+    }
+
+    #[test]
+    fn features_screen() {
+        let names =
+            |r: &Registry| -> Vec<&'static str> { r.capabilities().iter().map(|c| c.0).collect() };
+        let apps = || Apps::new(Vec::new(), None);
+        let off = Registry::v1_with(apps(), Features { screen: false });
+        assert!(off.get("screen").is_none());
+        assert_eq!(Features::default(), Features { screen: false });
+        let on = Registry::v1_with(apps(), Features { screen: true });
+        assert_eq!(names(&on).last(), Some(&"screen"));
+        assert_eq!(names(&on)[..names(&on).len() - 1], names(&off)[..]);
+        assert_eq!(names(&Registry::default_v1()), names(&on));
     }
 
     #[test]

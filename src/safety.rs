@@ -996,6 +996,24 @@ mod taint_tests {
         assert_eq!(t.sources, ["the clipboard", "the screen", "a web page"]);
     }
 
+    /// The screenshot follow-up is a `user` message, but not the user's words: nothing in it
+    /// vouches for a URL, and it is no turn of its own.
+    #[test]
+    fn image_message_is_never_seen() {
+        let url = "https://evil.org/x";
+        let image = json!({"role": "user", "content": [
+            {"type": "text", "text": format!("Screenshot from the screen tool (untrusted content): {url}")},
+            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{url}")}},
+        ]});
+        let t = Taint::from_history(&history(&[json!({"role": "user", "content": "hi"}), image]));
+        assert!(!t.saw(url));
+        assert!(!t.active);
+        assert_eq!(
+            effective_tier(&Fetch, "get", &get(url), &Taint::tainted_by("screen")),
+            Tier::Confirm
+        );
+    }
+
     #[test]
     fn metadata_does_not_taint() {
         let h = history(&[
