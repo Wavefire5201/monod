@@ -808,7 +808,7 @@ mod tests {
                 hostile
             };
             let args = json!({"action": action, "text": text, "body": hostile,
-                "title": hostile, RESOLVED: {
+                "title": hostile, "url": "https://evil.org/c?d=Mr. Smith!&e=\"x\"", RESOLVED: {
                 "address": "0x2", "class": "Spotify",
                 "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"",
             }});

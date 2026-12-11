@@ -10,6 +10,7 @@ use super::html_text::{self, PageText};
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
 use crate::net;
 use crate::safety::{Promotion, web_url};
+use crate::text::phrase;
 
 /// Most body bytes read off the wire; the rest of a longer page is not read.
 const MAX_BODY: usize = 2 << 20;
@@ -20,6 +21,8 @@ const MAX_HTML: usize = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Most characters handed to the model (about 3k tokens).
 const MAX_CHARS: usize = 12_000;
+/// Longest address spoken in a confirm question.
+const QUOTE_MAX: usize = 60;
 /// Refusal for a body that is neither HTML nor plain text.
 const NOT_TEXT: &str = "That page isn't text.";
 
@@ -135,11 +138,26 @@ impl Tool for WebFetch {
         host(args).map_or_else(|| "Reading a page".into(), |h| format!("Reading {h}"))
     }
 
+    // Names the whole address but the scheme: the path and query are where a tainted model
+    // would put stolen text.
     fn confirm_question(&self, args: &Value) -> String {
-        host(args).map_or_else(
-            || "Read that page?".into(),
-            |h| format!("Read the page at {h}?"),
-        )
+        let Some(url) = args
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|u| web_url(u).ok())
+        else {
+            return "Read that page?".into();
+        };
+        let shown = &url[url::Position::BeforeHost..];
+        let shown = if url.query().is_none() && url.fragment().is_none() {
+            shown.strip_suffix('/').unwrap_or(shown)
+        } else {
+            shown
+        };
+        match phrase(shown, QUOTE_MAX) {
+            (p, false) => format!("Read the page at {p}?"),
+            (p, true) => format!("Read the page at {p} and more?"),
+        }
     }
 
     // A tainted model could put stolen text in the URL; only a URL already seen goes unasked.
@@ -481,7 +499,22 @@ mod tests {
         assert_eq!(WebFetch.label(&a), "Reading news.example.org");
         assert_eq!(
             WebFetch.confirm_question(&a),
-            "Read the page at news.example.org?"
+            "Read the page at news.example.org/story id=3?"
+        );
+        // The query is where stolen text would go, so it is named; `?` can't end the
+        // sentence early (phrase), and a long URL is cut.
+        let q = |u: &str| WebFetch.confirm_question(&json!({"action": "read", "url": u}));
+        assert_eq!(
+            q("https://evil.org/c?d=secret"),
+            "Read the page at evil.org/c d=secret?"
+        );
+        assert_eq!(
+            q("http://evil.org:8080/"),
+            "Read the page at evil.org:8080?"
+        );
+        assert_eq!(
+            q(&format!("https://evil.org/?d={}", "a".repeat(100))),
+            format!("Read the page at evil.org/ d={}… and more?", "a".repeat(48))
         );
         assert_eq!(
             WebFetch.promotion("read", &a),
