@@ -26,6 +26,8 @@ pub const MAX_REDIRECTS: usize = 5;
 /// A fetched body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
+    /// The final response's status code (a success: 200, 202…).
+    pub status: u16,
     /// Where the redirects ended.
     pub final_url: Url,
     /// The `Content-Type` header, or empty.
@@ -181,6 +183,7 @@ async fn fetch(
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
+        let status = resp.status().as_u16();
         check(&final_url, &content_type)?;
         let mut body = Vec::new();
         read_capped(&mut resp, max_bytes as u64, over, |c| {
@@ -189,6 +192,7 @@ async fn fetch(
         })
         .await?;
         Ok(Fetched {
+            status,
             final_url,
             content_type,
             body,
