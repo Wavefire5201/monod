@@ -21,7 +21,7 @@ const DROPPED: [&str; 10] = [
     "script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form", "iframe",
 ];
 /// Elements whose text is page text, one line each.
-const BLOCKS: [&str; 13] = [
+const BLOCKS: [&str; 17] = [
     "p",
     "h1",
     "h2",
@@ -33,7 +33,11 @@ const BLOCKS: [&str; 13] = [
     "pre",
     "blockquote",
     "td",
+    "th",
+    "dt",
     "dd",
+    "figcaption",
+    "caption",
     "br",
 ];
 /// Inline elements: no line break around them when a page has no block elements.
@@ -78,13 +82,13 @@ pub fn extract_within(html: &str, budget: Duration) -> PageText {
                 .collect()
         })
         .filter(|t: &String| !t.is_empty());
-    let root = first("article")
-        .or_else(|| first("main"))
-        .or_else(|| first("body"))
-        .unwrap_or(top);
-    let mut text = lines(root, false);
+    let (article, main) = content_roots(top);
+    let root = article.or(main).or_else(|| first("body")).unwrap_or(top);
+    // An article's or main's own header holds its headline; the body's is the site's.
+    let keep_header = root.value().name() != "body";
+    let mut text = lines(root, false, keep_header);
     if text.is_empty() {
-        text = lines(root, true);
+        text = lines(root, true, keep_header);
     }
     PageText { title, text }
 }
@@ -105,10 +109,41 @@ fn parse(html: &str, budget: Duration) -> Html {
     parser.finish()
 }
 
+/// The first `article` and the first `main` under `top` that are not inside a dropped element
+/// (a promo `article` in a `header`, a `main` in an `aside`), in one pass.
+fn content_roots(top: ElementRef<'_>) -> (Option<ElementRef<'_>>, Option<ElementRef<'_>>) {
+    let (mut article, mut main) = (None, None);
+    let mut next = top.first_child();
+    while let Some(node) = next {
+        let mut descend = node.has_children();
+        if let Some(e) = ElementRef::wrap(node) {
+            match e.value().name() {
+                n if DROPPED.contains(&n) => descend = false,
+                "article" => {
+                    article = Some(e);
+                    break;
+                }
+                "main" if main.is_none() => main = Some(e),
+                _ => {}
+            }
+        }
+        next = if descend { node.first_child() } else { None };
+        let mut up = node;
+        while next.is_none() {
+            next = up.next_sibling();
+            match up.parent() {
+                Some(p) if next.is_none() && p.id() != top.id() => up = p,
+                _ => break,
+            }
+        }
+    }
+    (article, main)
+}
+
 /// The text under `root`, a line per block. With `loose`, text outside blocks counts too and
 /// every non-inline element is a block. Walks by parent links, so deep nesting can't overflow
-/// the stack.
-fn lines(root: ElementRef<'_>, loose: bool) -> String {
+/// the stack. With `keep_header`, a `header` is read rather than dropped.
+fn lines(root: ElementRef<'_>, loose: bool, keep_header: bool) -> String {
     let mut out = Lines::default();
     let is_block = |name: &str| {
         if loose {
@@ -121,7 +156,9 @@ fn lines(root: ElementRef<'_>, loose: bool) -> String {
     while let Some(node) = next {
         let mut descend = false;
         match node.value() {
-            Node::Element(e) if !DROPPED.contains(&e.name()) => {
+            Node::Element(e)
+                if !DROPPED.contains(&e.name()) || (keep_header && e.name() == "header") =>
+            {
                 if is_block(e.name()) {
                     out.open(e.name() == "pre");
                 }
@@ -215,6 +252,7 @@ mod tests {
 
     const ARTICLE: &str = include_str!("../../tests/data/html/article.html");
     const NAV_HEAVY: &str = include_str!("../../tests/data/html/nav_heavy.html");
+    const IN_CHROME: &str = include_str!("../../tests/data/html/article_in_chrome.html");
 
     #[test]
     fn article_keeps_paragraphs_and_drops_chrome() {
@@ -245,6 +283,29 @@ mod tests {
         ] {
             assert!(!p.text.contains(gone), "{gone}: {:?}", p.text);
         }
+    }
+
+    #[test]
+    fn root_skips_articles_in_chrome_and_keeps_its_header() {
+        let p = extract(IN_CHROME);
+        assert_eq!(
+            p.text,
+            "Real headline\nBy A. Writer\nBody paragraph.\nA caption.\nPrices\nItem\nTea\n\
+             Term\nDefinition"
+        );
+        for gone in ["_ARTICLE", "NAV_MAIN", "_IN_ROOT", "color"] {
+            assert!(!p.text.contains(gone), "{gone}: {:?}", p.text);
+        }
+        // A main inside chrome is skipped too; with no other candidate the root is body,
+        // whose header is the site's and is dropped.
+        let p = extract(
+            "<body><header><p>SITE_HEADER</p></header><aside><main><p>ASIDE_MAIN</p></main>\
+             </aside><p>body text</p></body>",
+        );
+        assert_eq!(p.text, "body text");
+        // Under main, a header is the content's own.
+        let p = extract("<main><header><h1>Title</h1></header><p>text</p></main>");
+        assert_eq!(p.text, "Title\ntext");
     }
 
     #[test]
