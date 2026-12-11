@@ -24,6 +24,20 @@ pub async fn spawn_detached(
     unit: Option<&str>,
     argv: &[String],
 ) -> Result<(), ToolError> {
+    spawn_unit(ctx, unit, &[], argv).await
+}
+
+/// [`spawn_detached`] with extra `systemd-run` options (`-p MemoryMax=…`, `-E VAR=…`) after
+/// the unit name. `props` are fixed strings from code, never model text.
+///
+/// # Errors
+/// As [`spawn_detached`].
+pub async fn spawn_unit(
+    ctx: &ToolCtx,
+    unit: Option<&str>,
+    props: &[&str],
+    argv: &[String],
+) -> Result<(), ToolError> {
     if argv.is_empty() {
         return Err(ToolError::BadArgs("empty command".into()));
     }
@@ -41,6 +55,7 @@ pub async fn spawn_detached(
     if let Some(u) = unit {
         cmd.push(format!("--unit={u}"));
     }
+    cmd.extend(props.iter().map(|p| (*p).to_owned()));
     cmd.push("--".into());
     cmd.extend_from_slice(argv);
     let out = ctx.run.run(&cmd, TIMEOUT).await?;
@@ -77,6 +92,14 @@ mod tests {
         spawn_detached(&ctx, None, &argv(&["xdg-open", "https://a.org/${HOME}"]))
             .await
             .unwrap();
+        spawn_unit(
+            &ctx,
+            Some("mono-browser"),
+            &["-p", "MemoryMax=1500M", "-E", "A=b"],
+            &argv(&["/usr/bin/brave", "about:blank"]),
+        )
+        .await
+        .unwrap();
         let head = [
             "systemd-run",
             "--user",
@@ -96,6 +119,10 @@ mod tests {
                     &["imv", "-w", "mono: a", "/x.png"]
                 ),
                 with(&[], &["xdg-open", "https://a.org/${HOME}"]),
+                with(
+                    &["--unit=mono-browser", "-p", "MemoryMax=1500M", "-E", "A=b"],
+                    &["/usr/bin/brave", "about:blank"]
+                ),
             ]
         );
     }

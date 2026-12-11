@@ -1,0 +1,1 @@
+{"success":true,"data":{"lifecycle":{"launched":false,"reused":true},"origin":"https://example.com/","refs":{"e1":{"name":"Learn more","role":"link"}},"removedRefs":[],"snapshot":"- paragraph\n  - StaticText \"This domain is for use in documentation examples without needing permission.\"\n- paragraph\n  - link \"Learn more\" [ref=e1]"},"error":null}

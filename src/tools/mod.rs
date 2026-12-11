@@ -4,8 +4,8 @@ mod apps;
 mod browser;
 mod clipboard;
 mod desktop_entry;
-mod detach;
-mod display;
+pub(crate) mod detach;
+pub(crate) mod display;
 mod files;
 mod html_text;
 mod media;
@@ -225,6 +225,7 @@ impl Default for Endpoints {
 }
 
 /// Which addresses outbound fetches may reach, and how names resolve.
+#[derive(Clone)]
 pub struct NetPolicy {
     /// Private and local addresses allowed (`[test] allow_private_fetch`).
     pub allow_private: bool,

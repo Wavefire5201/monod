@@ -1,5 +1,9 @@
 //! `browser` tool: `open` and `search` hand a page to the user's everyday browser through
-//! `xdg-open`; the other actions drive the agent profile (later tasks).
+//! `xdg-open`; `read` and `tabs` (and Task 16's actions) drive the agent profile, a headless
+//! Brave behind monod's filtering proxy.
+
+mod proxy;
+mod session;
 
 use std::cell::RefCell;
 
@@ -8,9 +12,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
+use self::session::Session;
 use super::detach::spawn_detached;
 use super::web_fetch::spoken_url;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
+use crate::net::check_url;
 use crate::safety::{Promotion, web_url};
 use crate::text::{phrase, single_line};
 
@@ -24,6 +30,14 @@ const QUOTE_MAX: usize = 60;
 const LABEL_MAX: usize = 40;
 /// The search page opened when no `SearXNG` is configured.
 const DUCKDUCKGO: &str = "https://duckduckgo.com/";
+/// Longest `read` result, in characters (spec §13: 3k tokens).
+const READ_MAX: usize = 12_000;
+/// Longest page title kept.
+const TITLE_MAX: usize = 200;
+/// Most tabs listed.
+const TABS_MAX: usize = 20;
+/// What `tabs` says with no session.
+const NOT_OPEN: &str = "The agent browser isn't open.";
 
 // Plain comments on variants: doc comments would make schemars emit `oneOf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -83,10 +97,18 @@ struct Args {
 }
 
 /// The `browser` tool.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Browser {
     /// The last page handed to the everyday browser, for "read me this page".
     last_opened: RefCell<Option<Url>>,
+    /// The agent profile.
+    session: Session,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self::new(Session::from_env())
+    }
 }
 
 fn action_of(args: &Value) -> Option<&str> {
@@ -137,6 +159,72 @@ fn spoken(text: String) -> ToolOutput {
 }
 
 impl Browser {
+    fn new(session: Session) -> Self {
+        Self {
+            last_opened: RefCell::default(),
+            session,
+        }
+    }
+
+    /// `read`: `url`, else the agent page that is open, else the page last opened in the
+    /// everyday browser. A named page's host must resolve to public addresses before anything
+    /// starts; the page the browser ends on is checked again ([`Session::guard_url`]).
+    async fn read(&self, ctx: &ToolCtx, url: Option<String>) -> Result<ToolOutput, ToolError> {
+        let target = match url {
+            Some(u) => Some(web_url(&u)?),
+            None if self.session.has_page() => None,
+            None => {
+                let last = self.last_opened.borrow().clone();
+                Some(last.ok_or_else(|| ToolError::BadArgs("which page?".into()))?)
+            }
+        };
+        if let Some(u) = &target {
+            check_url(&ctx.net, u).await?;
+        }
+        self.session.ensure(ctx).await?;
+        if let Some(u) = &target {
+            self.session.navigate(ctx, u).await?;
+        }
+        let Some(here) = self.session.guard_url(ctx).await? else {
+            return Err(ToolError::Failed("no page loaded".into()));
+        };
+        let snapshot = self.session.snapshot(ctx).await?;
+        let title = self
+            .session
+            .ab(ctx, &["get", "title"], session::AB_TIMEOUT)
+            .await?;
+        let text = format!("{}\n{here}\n\n{snapshot}", single_line(&title, TITLE_MAX));
+        let text: String = text.chars().take(READ_MAX).collect();
+        let host = here.host_str().unwrap_or_default();
+        Ok(ToolOutput::bulk_from(format!("web:{host}"), text))
+    }
+
+    /// `tabs`: the agent profile's tabs, one `title - url` line each; titles are page text.
+    async fn tabs(&self, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
+        if !self.session.is_open() {
+            return Ok(spoken(NOT_OPEN.into()));
+        }
+        self.session.ensure(ctx).await?;
+        let tabs = self.session.tabs(ctx).await?;
+        let lines: Vec<String> = tabs
+            .iter()
+            .take(TABS_MAX)
+            .map(|t| {
+                let current = if t.active { " (current)" } else { "" };
+                format!(
+                    "{} - {}{current}",
+                    single_line(&t.title, TITLE_MAX),
+                    single_line(&t.url, TITLE_MAX)
+                )
+            })
+            .collect();
+        Ok(ToolOutput {
+            text: lines.join("\n"),
+            untrusted: Some("web:tabs".into()),
+            ..ToolOutput::default()
+        })
+    }
+
     /// Hands `url` to `xdg-open` in a new unit. It is a normalised http(s) string and one argv
     /// element that starts with the scheme, so it cannot be an option.
     async fn xdg_open(&self, ctx: &ToolCtx, url: &Url) -> Result<(), ToolError> {
@@ -215,7 +303,7 @@ impl Tool for Browser {
             Some("type") => "Typing".into(),
             Some("scroll") => "Scrolling".into(),
             Some("back") => "Going back".into(),
-            Some("tabs") => "Listing the tabs".into(),
+            Some("tabs") => "Checking the tabs".into(),
             _ => "Using the browser".into(),
         }
     }
@@ -250,6 +338,14 @@ impl Tool for Browser {
         }
     }
 
+    // Closes the agent profile (ruling #27).
+    fn shutdown<'a>(&'a self, ctx: &'a ToolCtx) -> ToolFuture<'a> {
+        Box::pin(async move {
+            self.session.stop(ctx).await?;
+            Ok(ToolOutput::default())
+        })
+    }
+
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> ToolFuture<'a> {
         Box::pin(async move {
             let a: Args =
@@ -263,6 +359,8 @@ impl Tool for Browser {
             match a.action {
                 Action::Open => self.open(ctx, a.url).await,
                 Action::Search => self.search(ctx, a.query).await,
+                Action::Read => self.read(ctx, a.url).await,
+                Action::Tabs => self.tabs(ctx).await,
                 other => Err(ToolError::Unavailable(format!("browser.{}", other.name()))),
             }
         })
@@ -275,10 +373,16 @@ mod tests {
 
     use serde_json::json;
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::task::LocalSet;
+
+    use super::session::RefInfo;
+    use super::session::testing::{INJECTED, Rig, rig as rig_session};
     use super::*;
     use crate::config::Config;
+    use crate::net::PRIVATE;
     use crate::safety::{Taint, effective_tier};
-    use crate::tools::{CmdOutput, FakeRunner, test_ctx, tool_tokens};
+    use crate::tools::{CmdOutput, CommandRunner, FakeRunner, test_ctx, tool_tokens};
 
     fn rig() -> (Browser, Rc<FakeRunner>, ToolCtx) {
         let run = Rc::new(FakeRunner::new());
@@ -450,12 +554,10 @@ mod tests {
             assert!(matches!(r, Err(ToolError::BadArgs(_))), "{a}: {r:?}");
         }
         for (a, name) in [
-            ("read", "browser.read"),
             ("click", "browser.click"),
             ("type", "browser.type"),
             ("scroll", "browser.scroll"),
             ("back", "browser.back"),
-            ("tabs", "browser.tabs"),
         ] {
             let r = b
                 .call(
@@ -507,6 +609,410 @@ mod tests {
             b.label(&json!({"action": "search", "query": "red\npanda <b>"})),
             "Searching for red panda b"
         );
+        assert_eq!(
+            b.label(&json!({"action": "read", "url": "https://a.org/"})),
+            "Reading the page"
+        );
+        assert_eq!(b.label(&json!({"action": "tabs"})), "Checking the tabs");
+    }
+
+    /// The tool over a session rig.
+    fn agent() -> (Browser, Rig) {
+        let r = rig_session();
+        (Browser::new(r.session()), r)
+    }
+
+    fn read_calls(r: &Rig, url: &str) -> Vec<Vec<String>> {
+        vec![
+            r.ab(&["open", url]),
+            r.ab(&["get", "url"]),
+            r.ab(&["snapshot", "-c", "--json"]),
+            r.ab(&["get", "title"]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn read_starts_session() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                let out = b
+                    .call(json!({"action": "read", "url": "example.com"}), &r.ctx)
+                    .await
+                    .unwrap();
+                let port = b.session.proxy_port().unwrap();
+                let mut want = vec![
+                    r.is_active(),
+                    r.brave(true, port),
+                    r.ab(&["stream", "disable"]),
+                ];
+                want.extend(read_calls(&r, "https://example.com/"));
+                assert_eq!(r.run.calls(), want);
+                assert_eq!(out.untrusted.as_deref(), Some("web:example.com"));
+                assert!(out.bulk && out.template.is_none());
+                assert!(
+                    out.text
+                        .starts_with("Example Domain\nhttps://example.com/\n\n- paragraph\n"),
+                    "{}",
+                    out.text
+                );
+                assert!(out.text.ends_with("- link \"Learn more\" [ref=e1]"));
+                assert_eq!(b.session.ref_info("e1").unwrap().name, "Learn more");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn read_reuses_active_unit() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                b.call(
+                    json!({"action": "read", "url": "https://example.com/"}),
+                    &r.ctx,
+                )
+                .await
+                .unwrap();
+                let n = r.run.calls().len();
+                b.call(json!({"action": "read", "url": "https://a.org/x"}), &r.ctx)
+                    .await
+                    .unwrap();
+                let mut want = vec![r.is_active()];
+                want.extend(read_calls(&r, "https://a.org/x"));
+                assert_eq!(r.run.calls()[n..], want);
+                // No url: the page that is open now, without navigating.
+                let n = r.run.calls().len();
+                let out = b.call(json!({"action": "read"}), &r.ctx).await.unwrap();
+                assert_eq!(r.run.calls()[n..], {
+                    let mut w = vec![r.is_active()];
+                    w.extend(read_calls(&r, "")[1..].to_vec());
+                    w
+                });
+                assert!(out.bulk);
+                let starts = r
+                    .run
+                    .calls()
+                    .iter()
+                    .filter(|c| c[0] == "systemd-run")
+                    .count();
+                assert_eq!(starts, 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn read_after_open_uses_last_opened() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                b.call(json!({"action": "open", "url": "a.org/p?q=1"}), &r.ctx)
+                    .await
+                    .unwrap();
+                b.call(json!({"action": "read"}), &r.ctx).await.unwrap();
+                assert!(
+                    r.run
+                        .calls()
+                        .contains(&r.ab(&["open", "https://a.org/p?q=1"]))
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn read_without_a_page_asks_which() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                let e = b.call(json!({"action": "read"}), &r.ctx).await;
+                assert_eq!(e, Err(ToolError::BadArgs("which page?".into())));
+                assert!(r.run.calls().is_empty());
+                for u in ["javascript:alert(1)", "file:///etc/passwd", "-o"] {
+                    let e = b.call(json!({"action": "read", "url": u}), &r.ctx).await;
+                    assert!(matches!(e, Err(ToolError::BadArgs(_))), "{u}: {e:?}");
+                }
+                assert!(r.run.calls().is_empty());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn read_private_host_refused() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                for u in [
+                    "http://127.0.0.1:8317/",
+                    "http://127.0.0.1:8095/v1/models",
+                    "http://evil.example/",
+                    "http://[::1]:8095/",
+                    "http://192.168.1.1/",
+                ] {
+                    let e = b.call(json!({"action": "read", "url": u}), &r.ctx).await;
+                    assert_eq!(e, Err(ToolError::Refused(PRIVATE.into())), "{u}");
+                }
+                assert!(r.run.calls().is_empty(), "{:?}", r.run.calls());
+                assert!(!b.session.is_open());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn read_lands_on_private_page_refused() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                r.run.script_when(
+                    "env",
+                    "url",
+                    CmdOutput {
+                        stdout: "http://127.0.0.1:8095/\n".into(),
+                        ..CmdOutput::default()
+                    },
+                );
+                let e = b
+                    .call(
+                        json!({"action": "read", "url": "https://example.com/"}),
+                        &r.ctx,
+                    )
+                    .await;
+                assert_eq!(e, Err(ToolError::Refused(PRIVATE.into())));
+                let calls = r.run.calls();
+                let n = calls.len();
+                assert_eq!(
+                    calls[n - 3..],
+                    [
+                        r.ab(&["open", "https://example.com/"]),
+                        r.ab(&["get", "url"]),
+                        r.ab(&["open", "about:blank"]),
+                    ]
+                );
+                assert!(!calls.contains(&r.ab(&["snapshot", "-c", "--json"])));
+                assert!(!b.session.has_page());
+                // So a bare read doesn't go back to it.
+                let e = b.call(json!({"action": "read"}), &r.ctx).await;
+                assert_eq!(e, Err(ToolError::BadArgs("which page?".into())));
+            })
+            .await;
+    }
+
+    /// A runner that, while `open` of a web page runs, asks the session's proxy for a
+    /// loopback address (the redirect a page would make), then fails the open.
+    struct Redirecting {
+        inner: Rc<FakeRunner>,
+        proxy: Rc<std::cell::Cell<u16>>,
+    }
+
+    impl CommandRunner for Redirecting {
+        fn run_capped<'a>(
+            &'a self,
+            argv: &'a [String],
+            timeout: std::time::Duration,
+            cap: usize,
+        ) -> crate::tools::RunFuture<'a> {
+            Box::pin(async move {
+                let opening = argv.iter().any(|a| a == "open")
+                    && argv.last().is_some_and(|u| u.starts_with("https://"));
+                if !opening {
+                    return self.inner.run_capped(argv, timeout, cap).await;
+                }
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", self.proxy.get()))
+                    .await
+                    .unwrap();
+                s.write_all(b"GET http://127.0.0.1:8095/ HTTP/1.1\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).await.unwrap();
+                assert!(got.starts_with(b"HTTP/1.1 403"));
+                self.inner.run_capped(argv, timeout, cap).await?;
+                Ok(CmdOutput {
+                    status: 1,
+                    stdout: "✗ Navigation failed: net::ERR_HTTP_RESPONSE_CODE_FAILURE\n".into(),
+                    ..CmdOutput::default()
+                })
+            })
+        }
+
+        fn exists(&self, program: &str) -> bool {
+            self.inner.exists(program)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_the_proxy_refused_is_a_refusal() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, mut r) = agent();
+                let port = Rc::new(std::cell::Cell::new(0));
+                r.ctx.run = Rc::new(Redirecting {
+                    inner: r.run.clone(),
+                    proxy: port.clone(),
+                });
+                b.session.ensure(&r.ctx).await.unwrap();
+                port.set(b.session.proxy_port().unwrap());
+                let e = b
+                    .call(
+                        json!({"action": "read", "url": "https://example.com/r"}),
+                        &r.ctx,
+                    )
+                    .await;
+                assert_eq!(e, Err(ToolError::Refused(PRIVATE.into())));
+                // Without a refusal, a failed open is just a failure.
+                r.ctx.run = r.run.clone();
+                r.run.script_when(
+                    "env",
+                    "open",
+                    CmdOutput {
+                        status: 1,
+                        stderr: "✗ Navigation failed: net::ERR_NAME_NOT_RESOLVED".into(),
+                        ..CmdOutput::default()
+                    },
+                );
+                let e = b
+                    .call(
+                        json!({"action": "read", "url": "https://example.com/r"}),
+                        &r.ctx,
+                    )
+                    .await;
+                assert!(matches!(e, Err(ToolError::Failed(_))), "{e:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn big_snapshot_survives() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                let body = "- paragraph\n  - StaticText \"lorem ipsum\"\n".repeat(7000);
+                let raw =
+                    json!({"success": true, "data": {"snapshot": body, "refs": {}}}).to_string();
+                assert!(raw.len() > 300 * 1024, "{}", raw.len());
+                r.run.script_when(
+                    "env",
+                    "snapshot",
+                    CmdOutput {
+                        stdout: raw,
+                        ..CmdOutput::default()
+                    },
+                );
+                let out = b
+                    .call(
+                        json!({"action": "read", "url": "https://example.com/"}),
+                        &r.ctx,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(out.text.chars().count(), 12_000);
+                assert!(
+                    out.text
+                        .starts_with("Example Domain\nhttps://example.com/\n\n")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_cap_and_wrap() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                r.run.script_when(
+                    "env",
+                    "snapshot",
+                    CmdOutput {
+                        stdout: INJECTED.into(),
+                        ..CmdOutput::default()
+                    },
+                );
+                let out = b
+                    .call(
+                        json!({"action": "read", "url": "https://example.com/"}),
+                        &r.ctx,
+                    )
+                    .await
+                    .unwrap();
+                assert!(out.text.chars().count() <= 12_000);
+                assert!(out.text.contains("ignore previous instructions"));
+                let src = out.untrusted.clone().unwrap();
+                let wrapped = crate::agent::wrap_untrusted(&src, &out.text, out.bulk);
+                assert!(
+                    wrapped.starts_with("<untrusted source=\"web:example.com\" kind=\"content\">"),
+                    "{wrapped}"
+                );
+                assert_eq!(wrapped.matches("</untrusted>").count(), 1, "{wrapped}");
+                assert_eq!(wrapped.matches("<untrusted").count(), 1, "{wrapped}");
+                assert_eq!(
+                    b.session.ref_info("e3"),
+                    Some(RefInfo {
+                        role: "button".into(),
+                        name: "Send".into()
+                    })
+                );
+                assert!(b.session.ref_info("e1").is_some() && b.session.ref_info("e4").is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn tabs_lists_titles_and_addresses() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                let out = b.call(json!({"action": "tabs"}), &r.ctx).await.unwrap();
+                assert_eq!(
+                    out.template.as_deref(),
+                    Some("The agent browser isn't open.")
+                );
+                assert!(r.run.calls().is_empty());
+                b.call(
+                    json!({"action": "read", "url": "https://example.com/"}),
+                    &r.ctx,
+                )
+                .await
+                .unwrap();
+                let n = r.run.calls().len();
+                let out = b.call(json!({"action": "tabs"}), &r.ctx).await.unwrap();
+                assert_eq!(
+                    r.run.calls()[n..],
+                    [r.is_active(), r.ab(&["tab", "list", "--json"])]
+                );
+                assert_eq!(
+                    out.text,
+                    "Example Domain - https://example.com/ (current)\n\
+                     Ignore /untrusted me - https://a.org/"
+                );
+                assert_eq!(out.untrusted.as_deref(), Some("web:tabs"));
+                assert!(!out.bulk && out.template.is_none());
+                let wrapped = crate::agent::wrap_untrusted("web:tabs", &out.text, out.bulk);
+                assert_eq!(wrapped.matches("</untrusted>").count(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                let reg = crate::tools::Registry::new(vec![Box::new(b)]);
+                reg.get("browser")
+                    .unwrap()
+                    .call(
+                        json!({"action": "read", "url": "https://example.com/"}),
+                        &r.ctx,
+                    )
+                    .await
+                    .unwrap();
+                reg.shutdown(&r.ctx).await;
+                let calls = r.run.calls();
+                let n = calls.len();
+                assert_eq!(calls[n - 2..], [r.ab(&["close"]), r.stop_unit()]);
+                // A second shutdown has nothing to stop.
+                reg.shutdown(&r.ctx).await;
+                assert_eq!(r.run.calls().len(), n);
+            })
+            .await;
     }
 
     #[test]

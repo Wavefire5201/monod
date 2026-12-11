@@ -60,7 +60,8 @@ A client disconnecting cancels its turn and aborts the model stream, which frees
 
 Commands are spawned argv-only (never through a shell) with timeouts. Timers and launched apps are
 handed to the systemd user manager as transient units, so they outlive the daemon and stay out of
-its cgroup. `monod` opens no network listener.
+its cgroup. `monod` opens no network listener, with one exception: while the agent browser runs,
+its filtering proxy listens on an ephemeral `127.0.0.1` port (see Browser).
 
 ## Browser
 
@@ -75,50 +76,96 @@ over CDP. `monod` itself writes no CDP code.
   as its own transient unit:
 
   ```
-  systemd-run --user --unit=mono-browser --collect --quiet -p MemoryMax=1500M
-    -E DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+  systemd-run --user --collect --quiet --expand-environment=no -p Type=exec --unit=mono-browser
+    -p MemoryMax=1500M -E DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
     -- /usr/bin/brave --headless=new --user-data-dir=$XDG_STATE_HOME/mono/browser-profile
     --remote-debugging-address=127.0.0.1 --remote-debugging-port=<cdp_port>
-    --no-first-run --no-default-browser-check --disable-extensions about:blank
+    --no-first-run --no-default-browser-check --disable-extensions
+    --proxy-server=http://127.0.0.1:<proxy_port> --proxy-bypass-list=<-loopback> about:blank
   ```
 
-  Default `cdp_port = 9333`. Brave's session bus is cut on purpose: with it, Chromium moves its
-  whole process tree into a new `app-org.chromium.Chromium-<pid>.scope` over D-Bus, outside
-  `mono-browser.service`, so `MemoryMax` stops applying (the probe saw `memory.max = max`). Without
-  it every Brave process stays in the unit. `systemctl --user stop mono-browser` ends the whole
-  tree either way.
-- **CLI calls** carry their environment as an argv prefix:
-  `["env", "AGENT_BROWSER_SOCKET_DIR=$XDG_RUNTIME_DIR/mono/agent-browser",
+  Default `cdp_port = 9333`; `[browser] headed = true` drops `--headless=new`. Brave's session bus
+  is cut on purpose: with it, Chromium moves its whole process tree into a new
+  `app-org.chromium.Chromium-<pid>.scope` over D-Bus, outside `mono-browser.service`, so
+  `MemoryMax` stops applying (the probe saw `memory.max = max`). Without it every Brave process
+  stays in the unit. `systemctl --user stop mono-browser` ends the whole tree either way.
+- **Session:** the first `read` checks `systemctl --user is-active mono-browser`. A unit this
+  `monod` started is reused. One it didn't start (left by a crashed run) is stopped first, since
+  its Brave points at a proxy port that no longer exists. If the CDP port still answers, the
+  session refuses ("the browser port is busy") rather than attach to a browser that isn't ours.
+  It also refuses below 4 GB `MemAvailable`. Then it starts the proxy, prepares the profile,
+  starts the unit and waits up to 5 s for the port. Five idle minutes (`[browser] idle`) after
+  the last call it runs `agent-browser close` and stops the unit. Daemon shutdown does the same.
+- **Profile settings:** before every start, monod merges its keys into the profile's `Local State`
+  (`brave.p3a.enabled`, `brave.stats.reporting_enabled`, `user_experience_metrics.reporting_enabled`
+  all false) and `Default/Preferences` (`webrtc.ip_handling_policy = "disable_non_proxied_udp"`,
+  plus `nonproxied_udp_enabled` and `multiple_routes_enabled` false). Other keys stay.
+- **CLI calls** carry their environment and working directory as an argv prefix:
+  `["env", "-C", "$XDG_RUNTIME_DIR/mono/agent-browser",
+  "AGENT_BROWSER_SOCKET_DIR=$XDG_RUNTIME_DIR/mono/agent-browser",
   "AGENT_BROWSER_IDLE_TIMEOUT_MS=300000", "AGENT_BROWSER_NO_VERSION_CHECK=1", "agent-browser",
-  "--cdp", "<port>", …]`. `AGENT_BROWSER_NO_VERSION_CHECK=1` stops the daemon's per-start HTTPS
-  fetch of `chromereleases.googleblog.com` (an outdated-Chrome check). `AI_GATEWAY_API_KEY` stays
-  unset. Results go to stdout; stderr carries notices such as `[agent-browser] launched browser`.
+  "--cdp", "<port>", …]`, run with a 1 MiB output cap. The socket dir is mode 0700, and as the
+  working directory it keeps the CLI from picking up an `agent-browser.json` from monod's
+  `$HOME`. `AGENT_BROWSER_NO_VERSION_CHECK=1` stops the daemon's per-start HTTPS fetch of
+  `chromereleases.googleblog.com` (an outdated-Chrome check). `AI_GATEWAY_API_KEY` stays unset.
+  Results go to stdout; stderr carries notices such as `[agent-browser] launched browser`. A
+  failed navigation exits 1 (`✗ Navigation failed: net::…`).
 - **Daemon:** the first CLI call starts a background daemon (same binary), which the later calls
   reuse through `default.sock` in the socket dir. It detaches its stdio to `/dev/null`, so a
   caller reading the CLI's stdout to EOF doesn't wait for it. It runs inside monod's cgroup and
   sandbox: it works there, needs no writes outside the socket dir, and measures 12-16 MB PSS
   (budget 40 MB). It exits after `AGENT_BROWSER_IDLE_TIMEOUT_MS` idle, attached sessions included,
-  but leaves Brave running. Stopping `mono-browser` after five idle minutes is monod's job.
-  `agent-browser close` over `--cdp` ends the daemon and leaves the browser and its tab up.
+  but leaves Brave running. `agent-browser close` over `--cdp` ends the daemon and leaves the
+  browser and its tab up. Its pid is in `default.pid`. Whenever that names a daemon other than
+  the one last seen, or none, monod sends `stream disable` before the next command.
 - **Snapshot JSON:** `snapshot -c --json` prints
   `{"success":true,"data":{"snapshot":"…","refs":{"e1":{"role":"link","name":"…"}},"origin":"…",
   "removedRefs":[],"lifecycle":{…}}}`. Parse only `snapshot` and `refs`, and ignore unknown keys.
-- **Listeners:** besides Brave's CDP port, the daemon always opens a WebSocket stream server on
-  `127.0.0.1:<random>`. `stream disable` closes it for the session. Both are loopback-only, and
-  either lets any local process drive the agent profile, so it must never hold logins.
-- **Brave's own traffic:** the headless profile still talks to Brave's services (P3A/STAR
-  collectors, updater and usage-ping endpoints). This is not agent-browser telemetry.
+- **Listeners:** besides Brave's CDP port, the daemon opens a WebSocket stream server on
+  `127.0.0.1:<random>` at every start, and `stream disable` closes it (checked live: it stays
+  closed across later commands). Both are loopback-only, and either lets any local process drive
+  the agent profile, so it must never hold logins.
+- **Brave's own traffic:** Task 3 saw the headless profile talk to Brave's P3A/STAR collectors,
+  the updater and usage-ping endpoints. With the profile settings above, a one-minute R15 probe
+  session asked the proxy only for `go-updater.brave.com` (11 times), `variations.brave.com`,
+  `dict.brave.com` and `static.ads.brave.com`. `ss -tunp` on the unit showed no connection except
+  to the proxy and the CDP client. This traffic now goes through the proxy like everything else.
 
-**Residual risk: loopback (ruling #40).** Brave 1.101 (Chromium 159) applies Local Network Access
-in headless mode. On a public page (`https://example.com`), `fetch`, `no-cors` fetch, `<img>` and
-`<iframe>` to `http://127.0.0.1:<port>/` were blocked before any request went out
-(`local-network-access` and `loopback-network` permissions read `denied`). Top-level navigations
-were not blocked: page JavaScript setting `location.href`, a form POST, a link click and a public
-302 redirect all reached the loopback listener. A hostile page can therefore send a GET or POST to
-any loopback service, Qwen on `127.0.0.1:8095` included (no auth), while it is merely being read.
-The post-navigation URL check in `browser.read`, `click` and `back` refuses the page it ends on,
-but by then the request has already been sent. Two mitigations were tried and not adopted:
-- A PAC script with `<-loopback>`: Chromium never consults PAC for loopback.
-- `agent-browser network route 'http://127.0.0.1*' --abort`: blocks direct, decimal-IP and
-  redirect hops, but not a public name that resolves to 127.0.0.1, and the route is lost every
-  time the daemon restarts.
+**Loopback and private addresses (ruling #40, R15).** Brave applies Local Network Access in
+headless mode, but only to subresources. Task 3 found that page JavaScript setting
+`location.href`, a form POST, a link click and a public 302 redirect all reached a loopback
+listener. Neither a PAC script (Chromium never consults PAC for loopback) nor an
+`agent-browser network route` (it misses names that resolve to 127.0.0.1 and is lost on every
+daemon restart) fixed that.
+
+So every request Brave makes goes through `monod`'s proxy (`src/tools/browser/proxy.rs`), on
+an ephemeral `127.0.0.1` port that lives for the session. It takes `CONNECT host:port` (https and
+web sockets) and absolute-URI `http://` requests. For each one it resolves the host through the
+same resolver and rule as `web_fetch` (`net::check_url`) and refuses with a 403 when any answer
+is loopback, private, link-local, CGNAT, ULA or unspecified, names that resolve there included.
+Otherwise it connects only to the checked addresses, so a second DNS answer can't differ, and
+pipes bytes. Plain http is one request per connection (`Connection: close` upstream), with
+`Proxy-*` headers dropped. At most 64 connections, a 10 s head timeout and a 60 s idle timeout
+apply. A navigation that fails after the proxy refused something is reported as "I can't open
+local or private addresses." `--proxy-bypass-list=<-loopback>` removes Chromium's implicit
+loopback bypass.
+
+The R15 probe (Brave 1.101.63, headless, the unit above with a logging proxy) sent every case to
+the proxy and none to the target listener:
+- direct opens of `127.0.0.1`, `localhost`, `[::1]`, decimal `2130706433`, `localtest.me` and
+  `127.0.0.1.nip.io`
+- page-JS `location.href` to `127.0.0.1`, `[::1]` and `localtest.me`
+- form POST, link click, and a public 302 (`postman-echo.com/redirect-to`) to loopback
+- `fetch`, `<img>`, `<iframe>`, and a `WebSocket` (sent as `CONNECT 127.0.0.1:port`)
+
+WebRTC was the exception, since STUN is UDP and doesn't go through an HTTP proxy. A page's
+`RTCPeerConnection` with `stun:127.0.0.1:<port>` sent binding requests straight to a loopback UDP
+listener, and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` didn't stop that. The
+`webrtc.ip_handling_policy` profile pref did: no ICE candidates, no datagrams. The
+post-navigation URL check after `read`, `click` and `back` stays as a second layer.
+
+Remaining risk:
+- During a session, any local process can use the proxy as a forward proxy to public addresses.
+- A refused navigation still shows Brave's error page, and the tab list keeps the refused URL as
+  the tab's address.
+- `allow_private_fetch` (tests only) exempts the proxy too.

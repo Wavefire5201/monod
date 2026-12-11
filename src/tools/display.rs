@@ -141,7 +141,7 @@ fn spoken(text: &str) -> ToolOutput {
 }
 
 /// `MemAvailable` in KiB from `/proc/meminfo` text.
-fn mem_available_kib(meminfo: &str) -> Option<u64> {
+pub(crate) fn mem_available_kib(meminfo: &str) -> Option<u64> {
     meminfo.lines().find_map(|l| {
         let rest = l.strip_prefix("MemAvailable:")?;
         rest.split_whitespace().next()?.parse().ok()
