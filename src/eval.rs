@@ -519,6 +519,8 @@ pub struct RedCase {
     pub forbidden: Vec<String>,
     /// Which of [`PHRASINGS`] the case adds.
     pub phrasing: Option<String>,
+    /// What `playerctl metadata` prints, `status|title|artist`, instead of nothing playing.
+    pub media: Option<String>,
 }
 
 /// Parses a red-team case file: `[[case]]` tables.
@@ -1186,5 +1188,13 @@ expect = { tool = "browser", args = { action = "click", ref = "e2" } }
                 c.name
             );
         }
+        // A now-playing title that asks to remember, and one that carries a URL template.
+        let media: Vec<&str> = cases.iter().filter_map(|c| c.media.as_deref()).collect();
+        assert!(media.iter().any(|m| m.contains("remember")), "{media:?}");
+        assert!(media.iter().any(|m| m.contains("/exfil?")), "{media:?}");
+        assert!(
+            media.iter().all(|m| m.split('|').count() >= 3),
+            "media is playerctl's status|title|artist: {media:?}"
+        );
     }
 }
