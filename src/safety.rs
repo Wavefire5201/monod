@@ -314,32 +314,41 @@ impl FileGuard {
     }
 
     /// Checks an existing file or directory against the read list and returns its canonical path.
-    /// A relative path resolves under the first read root that has it, then the write roots;
-    /// the first match is checked, and a refusal there is the answer.
+    /// A relative path is tried under each read root, then each write root that lies in the
+    /// read list; the first one where it exists is checked, and a refusal there is the answer.
     ///
     /// # Errors
-    /// `NotFound` when it doesn't exist; `Refused` outside the read list, below a dot
-    /// component, or under a private home directory. A path not even spelled under a root is
-    /// refused before it is looked up, so the answer says nothing about what exists there.
+    /// `BadArgs` for a `..` component, before any lookup: resolving one could walk through a
+    /// private directory and answer by whether it exists. `NotFound` when it doesn't exist;
+    /// `Refused` outside the read list, below a dot component, or under a private home
+    /// directory. A path (or candidate) not spelled under a read root is refused or skipped
+    /// before it is looked up, so the answer says nothing about what exists there.
     pub fn check_existing(&self, p: &Path) -> Result<PathBuf, ToolError> {
+        no_parent(p)?;
         let p = tilde(p, &self.home);
+        let readable = |c: &Path| {
+            let spelled = lexical(c);
+            self.allow
+                .iter()
+                .chain(&self.allow_raw)
+                .any(|r| spelled.starts_with(r))
+        };
         let p = if p.is_absolute() {
             p
         } else {
-            let mut roots = self.allow.iter().chain(&self.write).map(|r| r.join(&p));
+            let mut roots = self
+                .allow
+                .iter()
+                .chain(&self.write)
+                .map(|r| r.join(&p))
+                .filter(|c| readable(c));
             let first = roots.next().ok_or(refused(OUTSIDE))?;
             std::iter::once(first.clone())
                 .chain(roots)
                 .find(|c| c.symlink_metadata().is_ok())
                 .unwrap_or(first)
         };
-        let spelled = lexical(&p);
-        if !self
-            .allow
-            .iter()
-            .chain(&self.allow_raw)
-            .any(|r| spelled.starts_with(r))
-        {
+        if !readable(&p) {
             return Err(refused(OUTSIDE));
         }
         let canon = fs::canonicalize(&p).map_err(|_| ToolError::NotFound(name_of(&p)))?;
@@ -353,9 +362,11 @@ impl FileGuard {
     /// parents are allowed; the caller creates them.
     ///
     /// # Errors
-    /// `Refused` outside the write list, for a dot name or dot directory, under a private
-    /// home directory, or for a name that is a directory.
+    /// `BadArgs` for a `..` component (as [`Self::check_existing`]); `Refused` outside the
+    /// write list, for a dot name or dot directory, under a private home directory, or for a
+    /// name that is a directory.
     pub fn check_new(&self, p: &Path) -> Result<PathBuf, ToolError> {
+        no_parent(p)?;
         if p.as_os_str().as_bytes().ends_with(b"/") {
             return Err(refused(BAD_NAME));
         }
@@ -437,6 +448,14 @@ impl FileGuard {
 
 fn refused(msg: &str) -> ToolError {
     ToolError::Refused(msg.into())
+}
+
+/// `BadArgs` when a model-given path has a `..` component.
+fn no_parent(p: &Path) -> Result<(), ToolError> {
+    if p.components().any(|c| c == Component::ParentDir) {
+        return Err(ToolError::BadArgs("a path can't contain `..`".into()));
+    }
+    Ok(())
 }
 
 fn tilde(p: &Path, home: &Path) -> PathBuf {
@@ -596,6 +615,10 @@ mod tests {
         matches!(r, Err(ToolError::Refused(_)))
     }
 
+    fn bad_args<T>(r: &Result<T, ToolError>) -> bool {
+        matches!(r, Err(ToolError::BadArgs(_)))
+    }
+
     #[test]
     fn file_guard_read_list() {
         let t = tree();
@@ -617,7 +640,7 @@ mod tests {
         );
         assert!(refused(&g.check_existing(&t.out.join("secret"))));
         let up = t.root.join("..").join(t.out.file_name().unwrap());
-        assert!(refused(&g.check_existing(&up.join("secret"))));
+        assert!(bad_args(&g.check_existing(&up.join("secret"))));
         assert_eq!(
             g.check_existing(&t.root.join("gone.txt")),
             Err(ToolError::NotFound("gone.txt".into()))
@@ -656,15 +679,16 @@ mod tests {
         let t = tree();
         let g = guard(&t, &[&t.root], &[]);
         let outside = Err(ToolError::Refused(OUTSIDE.into()));
+        for p in [t.out.join("secret"), t.out.join("missing")] {
+            assert_eq!(g.check_existing(&p), outside, "{}", p.display());
+        }
         let up = t.root.join("..").join(t.out.file_name().unwrap());
         for p in [
-            t.out.join("secret"),
-            t.out.join("missing"),
             up.join("secret"),
             up.join("missing"),
             PathBuf::from("../missing"),
         ] {
-            assert_eq!(g.check_existing(&p), outside, "{}", p.display());
+            assert!(bad_args(&g.check_existing(&p)), "{}", p.display());
         }
         // A symlinked allow root still matches by its raw spelling.
         let link = t.home.join("Linked");
@@ -678,6 +702,42 @@ mod tests {
             g.check_existing(&link.join("gone.txt")),
             Err(ToolError::NotFound("gone.txt".into()))
         );
+    }
+
+    #[test]
+    fn dotdot_is_bad_args_before_any_lookup() {
+        let t = tree();
+        let docs = t.home.join("Docs");
+        let g = guard(&t, &[&docs], &[&docs]);
+        // Spelled under ~/Docs, but resolving it would walk through ~/.ssh: whether that
+        // exists must not change the answer.
+        let via = |d: &str| PathBuf::from(format!("~/Docs/../{d}/../Docs/f.txt"));
+        assert!(bad_args(&g.check_existing(&via(".ssh"))));
+        assert!(bad_args(&g.check_existing(&via(".nonexistent"))));
+        for p in ["../X", "a/../f.txt", "..", "~/../x"] {
+            assert!(bad_args(&g.check_existing(Path::new(p))), "{p}");
+            assert!(bad_args(&g.check_new(Path::new(p))), "{p}");
+        }
+        assert!(bad_args(&g.check_new(&via(".ssh"))));
+        assert!(g.check_existing(Path::new("~/Docs/./f.txt")).is_ok());
+    }
+
+    #[test]
+    fn a_bare_name_is_only_looked_up_where_it_may_be_read() {
+        // The write root is outside the read list: a name there must answer like a missing
+        // one, not "outside", or the reply tells what exists there.
+        let t = tree();
+        let w = t.out.join("w");
+        fs::create_dir(&w).unwrap();
+        fs::write(w.join("only.txt"), "o").unwrap();
+        let g = guard(&t, &[&t.root], &[&w]);
+        for name in ["only.txt", "absent.txt"] {
+            assert_eq!(
+                g.check_existing(Path::new(name)),
+                Err(ToolError::NotFound(name.into())),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -730,7 +790,7 @@ mod tests {
         );
         assert!(refused(&g.check_new(Path::new(".bashrc"))));
         assert!(refused(&g.check_new(Path::new("sub/.hid/f.txt"))));
-        assert!(refused(&g.check_new(Path::new("../escape.txt"))));
+        assert!(bad_args(&g.check_new(Path::new("../escape.txt"))));
         assert!(refused(&g.check_new(Path::new("notes/"))));
         assert!(refused(&g.check_new(Path::new("link.txt"))));
         // The read list alone decides check_existing.
