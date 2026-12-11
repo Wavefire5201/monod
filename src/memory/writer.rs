@@ -1664,6 +1664,7 @@ async fn write(
         .await
     {
         Ok(i) => i,
+        Err(MemoryError::Busy) => return transport(w, id, provider, "input: busy".into()).await,
         Err(e) => return fail(w, id, provider, format!("input: {}", e.kind())).await,
     };
     let Ok(user) = serde_json::to_string(&input) else {
@@ -1732,6 +1733,8 @@ async fn write(
             }
             Step::Done
         }
+        // Another process holds the database: nothing was wrong with the output.
+        Err(MemoryError::Busy) => transport(w, id, provider, "apply: busy".into()).await,
         Err(e) => fail(w, id, provider, format!("apply: {}", e.kind())).await,
     }
 }

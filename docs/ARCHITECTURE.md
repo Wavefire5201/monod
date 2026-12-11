@@ -172,7 +172,8 @@ Routing walks `llm.order` only: a local provider with a busy slot is waited for 
 minutes, a refused or failing one is skipped at once, and a turn arriving while the writer uses
 the local slot cancels the call (it is retried, not counted). Bad output and other 4xx replies
 count as attempts; the job is dead after 5 and its transcript cleared. Transport errors (refused,
-408, 429, 5xx, timeouts) don't count: they back off from 60 s, doubling up to 1 hour, and the job is dead after 24 hours of
+408, 429, 5xx, timeouts) and a database another process holds past the 2 s busy timeout don't
+count: they back off from 60 s, doubling up to 1 hour, and the job is dead after 24 hours of
 them. A job whose call was cut off three times by a crash counts one attempt, so a write that
 kills monod can't loop forever.
 

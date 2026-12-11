@@ -910,6 +910,48 @@ async fn client_errors_are_attempts() {
     assert!(j.has_payload && !j.dead);
 }
 
+/// Final review: a database held by another process during the apply is retried like a
+/// transport failure, not counted as bad output.
+#[tokio::test]
+async fn busy_database_is_not_an_attempt() {
+    let mut slow = save_memory();
+    slow.chunks[0].0 = Duration::from_millis(300);
+    let fake = Fake::start_seq(vec![Script::text(&["A nurse, nice."]), slow]).await;
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    assert!(until(Duration::from_secs(3), || fake.requests().len() == 2).await);
+    // Held past the writer's 2 s busy timeout, then let go so the retry can be recorded.
+    let db = d.state_dir().join("memory.db");
+    let (held, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let c = rusqlite::Connection::open(db).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        c.execute_batch("ROLLBACK").unwrap();
+    });
+    rx.recv().unwrap();
+    assert!(
+        until(Duration::from_secs(8), || jobs(&d)
+            .first()
+            .is_some_and(|j| j.attempts == 1 || j.transport_fails == 1))
+        .await
+    );
+    h.join().unwrap();
+    let j = &jobs(&d)[0];
+    assert_eq!(
+        (j.attempts, j.transport_fails, j.done),
+        (0, 1, None),
+        "{j:?}"
+    );
+    assert_eq!(j.last_error.as_deref(), Some("apply: busy"));
+    assert!(j.has_payload);
+    assert!(facts(&d).is_empty());
+}
+
 /// Fix round 1: a write that kills monod every time is counted after 3 unfinished calls.
 #[tokio::test]
 async fn crash_loop_counts_an_attempt() {

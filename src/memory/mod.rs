@@ -37,6 +37,9 @@ pub enum MemoryError {
     /// Memory is off: the database failed to open at startup.
     #[error("memory isn't available")]
     Disabled,
+    /// Another connection held the database past the busy timeout; worth retrying later.
+    #[error("memory database is busy")]
+    Busy,
 }
 
 impl MemoryError {
@@ -49,12 +52,17 @@ impl MemoryError {
             Self::Io(_) => "file",
             Self::Model(_) => "model",
             Self::Disabled => "off",
+            Self::Busy => "busy",
         }
     }
 }
 
 impl From<rusqlite::Error> for MemoryError {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Db(e.to_string())
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        match e.sqlite_error_code() {
+            Some(DatabaseBusy | DatabaseLocked) => Self::Busy,
+            _ => Self::Db(e.to_string()),
+        }
     }
 }

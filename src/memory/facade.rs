@@ -1163,8 +1163,8 @@ mod tests {
         runtime().block_on(async {
             let m = Memory::open_or_disabled(&paths, &Config::default());
             let state = m.state();
-            assert_eq!(state.get(), MemoryState::Disabled("database"));
-            assert_eq!(state.get().label(), "disabled: database");
+            assert_eq!(state.get(), MemoryState::Disabled("busy"));
+            assert_eq!(state.get().label(), "disabled: busy");
             assert!(!m.enabled());
             // Still locked: the tick's retry fails and memory stays off.
             m.tick().await;
