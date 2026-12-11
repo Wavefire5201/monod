@@ -412,10 +412,39 @@ fn named_entities(store: &Store, query: &[String]) -> Result<Named, MemoryError>
     Ok((named, user))
 }
 
-/// Entity expansion for one named entity: its [`LEG`] newest facts, then the [`LEG`] newest
-/// facts one relation away (over its [`MAX_EDGES`] newest relations, skipping the user's own
-/// facts but keeping the relation's fact), each list scored by rank. A fact of the entity
-/// itself never counts again as one hop away.
+/// Entity `e`'s names: an FTS5 query matching any of them as a phrase, and the names
+/// lowercased as a JSON list; `None` if no name has a word.
+fn names_query(store: &Store, e: i64) -> Result<Option<(String, String)>, MemoryError> {
+    let mut st = store.db().prepare_cached(
+        "SELECT name FROM entities WHERE id = :e
+         UNION ALL SELECT j.value FROM entities x, json_each(x.aliases) j
+             WHERE x.id = :e AND j.type = 'text'",
+    )?;
+    let (mut phrases, mut lower) = (Vec::new(), Vec::new());
+    for name in st.query_map(rusqlite::named_params! {":e": e}, |r| r.get::<_, String>(0))? {
+        let name = name?;
+        let w = words(&name);
+        if !w.is_empty() {
+            phrases.push(w.join(" "));
+            lower.push(name.trim().to_lowercase());
+        }
+    }
+    phrases.sort_unstable();
+    phrases.dedup();
+    let phrases: Vec<&str> = phrases.iter().map(String::as_str).collect();
+    let lower = serde_json::to_string(&lower).map_err(|e| MemoryError::Invalid(e.to_string()))?;
+    Ok(fts_query(&phrases).map(|q| (q, lower)))
+}
+
+/// Entity expansion for one named entity, three lists each scored by rank:
+/// - its [`LEG`] newest linked facts;
+/// - the [`LEG`] newest facts that name it in their text but aren't linked to it (an import
+///   or a remember may store a fact without links), one tier lower, like a hop: a mention
+///   may be incidental;
+/// - the [`LEG`] newest facts one relation away (over its [`MAX_EDGES`] newest relations,
+///   skipping the user's own facts but keeping the relation's fact).
+///
+/// A fact counts once: one already in an earlier list is skipped.
 fn entity_leg(
     store: &Store,
     entity: i64,
@@ -426,6 +455,15 @@ fn entity_leg(
     let mut direct = db.prepare_cached(&format!(
         "SELECT f.id FROM fact_entities fe JOIN facts f ON f.id = fe.fact_id
          WHERE fe.entity_id = :e AND {ELIGIBLE}
+         ORDER BY f.valid_from DESC, f.id DESC LIMIT {LEG}"
+    ))?;
+    let mut mentions = db.prepare_cached(&format!(
+        "SELECT f.id FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
+         WHERE facts_fts MATCH :names
+             AND EXISTS (SELECT 1 FROM json_each(:lower) n
+                         WHERE instr(lower(f.text), n.value) > 0)
+             AND f.id NOT IN (SELECT fact_id FROM fact_entities WHERE entity_id = :e)
+             AND {ELIGIBLE}
          ORDER BY f.valid_from DESC, f.id DESC LIMIT {LEG}"
     ))?;
     let mut edges = db.prepare_cached(&format!(
@@ -448,6 +486,19 @@ fn entity_leg(
         .zip(1u32..)
         .map(|(id, r)| Ok((id?, 1.0 / (RRF_K + f64::from(r)))))
         .collect::<rusqlite::Result<_>>()?;
+    // The stemmer can make a name match other words (Inês stems to "in"), so the text must
+    // also hold a name's letters.
+    if let Some((names, lower)) = names_query(store, entity)? {
+        let rows = mentions.query_map(
+            rusqlite::named_params! {
+                ":e": entity, ":past": past, ":names": names, ":lower": lower
+            },
+            |r| r.get::<_, i64>(0),
+        )?;
+        for (id, r) in rows.zip(1u32..) {
+            out.push((id?, 1.0 / (RRF_K + HOP_OFFSET + f64::from(r))));
+        }
+    }
     let (mut rel, mut near) = (Vec::new(), Vec::new());
     for row in edges.query_map(p, |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
@@ -466,8 +517,14 @@ fn entity_leg(
             rusqlite::named_params! {":e": entity, ":past": past, ":rel": rel, ":near": near},
             |r| r.get::<_, i64>(0),
         )?;
-        for (id, r) in rows.zip(1u32..) {
-            out.push((id?, 1.0 / (RRF_K + HOP_OFFSET + f64::from(r))));
+        let own: std::collections::HashSet<i64> = out.iter().map(|(id, _)| *id).collect();
+        let mut r = 0u32;
+        for id in rows {
+            let id = id?;
+            if !own.contains(&id) {
+                r += 1;
+                out.push((id, 1.0 / (RRF_K + HOP_OFFSET + f64::from(r))));
+            }
         }
     }
     Ok(out)
@@ -798,6 +855,54 @@ fact = "sister"
         let boats = hit(&hits, k["tom_job"]).expect("one hop");
         let nurse = hit(&hits, k["mei_job"]).unwrap();
         assert!(boats.via.entity && boats.score < nurse.score);
+    }
+
+    /// A fact that names an entity in its text but was never linked to it (an import, or a
+    /// remember without entities) is that entity's fact, counted once.
+    #[test]
+    fn unlinked_mentions_are_entity_facts() {
+        use crate::memory::EntityKind;
+        let (mut s, k) = seeded();
+        let add = |s: &mut Store, text: &str| {
+            s.insert_fact(
+                &NewFact {
+                    text: text.into(),
+                    kind: FactKind::Fact,
+                    valid_from: Some(now()),
+                    source_conv: None,
+                },
+                now(),
+            )
+            .unwrap()
+        };
+        let gift = add(&mut s, "Mei gave the user a cast-iron teapot.");
+        let hits = recall(&s, None, "what did Mei give me", &opts()).unwrap();
+        let h = hit(&hits, gift).expect("unlinked mention");
+        assert!(h.via.entity && !h.via.fts, "{h:?}");
+        // By an alias too: Meimei names Mei, whose name the fact uses.
+        let hits = recall(&s, None, "what did Meimei give me", &opts()).unwrap();
+        assert!(hit(&hits, gift).is_some(), "{hits:#?}");
+        // The stemmer turns "Inês" into "in"; facts that merely say "in" don't name her.
+        let teacher = s.upsert_entity("Inês", EntityKind::Person, &[]).unwrap();
+        let lesson = add(&mut s, "Inês teaches the user guitar in Lisbon.");
+        s.link(lesson, teacher).unwrap();
+        let swim = add(&mut s, "The user swims in the sea.");
+        let cands = candidates(&s, None, "who is Inês", false).unwrap();
+        assert!(
+            cands.contains_key(&lesson) && !cands.contains_key(&swim),
+            "{cands:?}"
+        );
+        // Each fact is scored once. Mei's newest linked fact (the marriage, which also names
+        // her) gets the first rank's 1/61; the facts that only name her form a list one tier
+        // lower, newest first: the gift 1/66, the photo fact 1/67.
+        let cands = candidates(&s, None, "Mei", false).unwrap();
+        for (id, rank) in [(k["married"], 61.0), (gift, 66.0), (k["photo"], 67.0)] {
+            assert!(
+                (cands[&id].0 - 1.0 / rank).abs() < 1e-12,
+                "{:?}",
+                cands[&id]
+            );
+        }
     }
 
     #[test]
