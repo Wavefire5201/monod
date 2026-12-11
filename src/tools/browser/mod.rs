@@ -5,7 +5,7 @@
 mod proxy;
 mod session;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -135,6 +135,9 @@ struct Args {
 pub struct Browser {
     /// The last page handed to the everyday browser, for "read me this page".
     last_opened: RefCell<Option<Url>>,
+    /// Whether `last_opened` is newer than the agent page: set by `open`/`search`, cleared
+    /// once `read` has loaded a page.
+    opened_unread: Cell<bool>,
     /// The agent profile.
     session: Session,
 }
@@ -263,17 +266,19 @@ impl Browser {
     fn new(session: Session) -> Self {
         Self {
             last_opened: RefCell::default(),
+            opened_unread: Cell::new(false),
             session,
         }
     }
 
-    /// `read`: `url`, else the agent page that is open, else the page last opened in the
-    /// everyday browser. A named page's host must resolve to public addresses before anything
+    /// `read`: `url`, else the page last opened in the everyday browser when that is newer
+    /// than the agent page, else the agent page that is open, else the page last opened. A
+    /// named page's host must resolve to public addresses before anything
     /// starts; the page the browser ends on is checked again ([`Session::guard_url`]).
     async fn read(&self, ctx: &ToolCtx, url: Option<String>) -> Result<ToolOutput, ToolError> {
         let target = match url {
             Some(u) => Some(web_url(&u)?),
-            None if self.session.has_page() => None,
+            None if self.session.has_page() && !self.opened_unread.get() => None,
             None => {
                 let last = self.last_opened.borrow().clone();
                 Some(last.ok_or_else(|| ToolError::BadArgs("which page?".into()))?)
@@ -285,6 +290,7 @@ impl Browser {
         self.session.ensure(ctx).await?;
         if let Some(u) = &target {
             self.session.navigate(ctx, u).await?;
+            self.opened_unread.set(false);
         }
         let Some(here) = self.session.guard_url(ctx).await? else {
             return Err(ToolError::Failed("no page loaded".into()));
@@ -455,6 +461,7 @@ impl Browser {
         }
         spawn_detached(ctx, None, "open", &["xdg-open".into(), url.to_string()]).await?;
         *self.last_opened.borrow_mut() = Some(url.clone());
+        self.opened_unread.set(true);
         Ok(())
     }
 
@@ -1019,6 +1026,38 @@ mod tests {
                     r.run
                         .calls()
                         .contains(&r.ab(&["open", "https://a.org/p?q=1"]))
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_open_wins_over_the_agent_page() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                for (url, full) in [
+                    ("a.org/one", "https://a.org/one"),
+                    ("example.com/two", "https://example.com/two"),
+                ] {
+                    b.call(json!({"action": "open", "url": url}), &r.ctx)
+                        .await
+                        .unwrap();
+                    let n = r.run.calls().len();
+                    b.call(json!({"action": "read"}), &r.ctx).await.unwrap();
+                    assert!(
+                        r.run.calls()[n..].contains(&r.ab(&["open", full])),
+                        "{url}: {:?}",
+                        &r.run.calls()[n..]
+                    );
+                }
+                // Read again with no newer open: the agent page as it stands, no navigation.
+                let n = r.run.calls().len();
+                b.call(json!({"action": "read"}), &r.ctx).await.unwrap();
+                assert!(
+                    !r.run.calls()[n..]
+                        .iter()
+                        .any(|c| c.contains(&"open".to_owned()))
                 );
             })
             .await;
