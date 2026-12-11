@@ -175,6 +175,9 @@ fn fts_query(terms: &[&str]) -> Option<String> {
     Some(quoted.join(" OR "))
 }
 
+/// Words that make a query about the user.
+const FIRST_PERSON: [&str; 5] = ["i", "me", "my", "mine", "myself"];
+
 /// Whether `query` asks about how things used to be.
 #[must_use]
 pub fn asks_past(query: &str) -> bool {
@@ -276,11 +279,17 @@ fn eligible(f: &Fact, past: bool) -> bool {
     !f.text.is_empty() && f.forgotten.is_none() && (past || f.valid_to.is_none())
 }
 
-/// The FTS leg: fact ids by BM25, best first.
-fn fts_leg(store: &Store, terms: &[&str], past: bool) -> Result<Vec<i64>, MemoryError> {
-    let Some(q) = fts_query(terms) else {
+/// The FTS leg: fact ids by BM25, best first. With `mine` (the query is in the first
+/// person), a fact that also says "user" ranks higher: facts about the user are stored as
+/// "The user …". BM25 weighs the word by its rarity, so the lift fades when most facts are
+/// the user's own, and matters when a keyword is shared with many facts about others.
+fn fts_leg(store: &Store, terms: &[&str], past: bool, mine: bool) -> Result<Vec<i64>, MemoryError> {
+    let Some(mut q) = fts_query(terms) else {
         return Ok(Vec::new());
     };
+    if mine {
+        q = format!("({q}) OR (({q}) AND \"user\")");
+    }
     let mut st = store.db().prepare_cached(&format!(
         "SELECT f.id FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
          WHERE facts_fts MATCH :q AND {ELIGIBLE}
@@ -577,7 +586,8 @@ fn candidates(
             .zip(1u32..)
             .map(|(id, rank)| (id, 1.0 / (RRF_K + f64::from(rank))))
     };
-    for (id, s) in ranks(fts_leg(store, &search_terms(&free), past)?) {
+    let mine = words.iter().any(|w| FIRST_PERSON.contains(&w.as_str()));
+    for (id, s) in ranks(fts_leg(store, &search_terms(&free), past, mine)?) {
         let c = cands.entry(id).or_default();
         c.0 += s;
         c.1.fts = true;
@@ -903,6 +913,46 @@ fact = "sister"
                 cands[&id]
             );
         }
+    }
+
+    /// Facts are stored as "The user …". Asked in the first person, a keyword shared with
+    /// many facts about other people ranks the user's own fact first; asked about someone
+    /// else, it doesn't.
+    #[test]
+    fn first_person_prefers_the_users_facts() {
+        let mut s = Store::open_in_memory().unwrap();
+        let add = |s: &mut Store, text: String| {
+            s.insert_fact(
+                &NewFact {
+                    text,
+                    kind: FactKind::Fact,
+                    valid_from: Some(now()),
+                    source_conv: None,
+                },
+                now(),
+            )
+            .unwrap()
+        };
+        let mine = add(
+            &mut s,
+            "The user works as a backend developer at Lumen Labs.".into(),
+        );
+        for i in 0..40 {
+            add(
+                &mut s,
+                format!("Person{i:02} works as a welder in Talcross."),
+            );
+        }
+        let hits = recall(&s, None, "where do I work", &opts()).unwrap();
+        assert_eq!(ids(&hits).first(), Some(&mine), "{hits:#?}");
+        let hits = recall(&s, None, "where does Person07 work", &opts()).unwrap();
+        assert_ne!(ids(&hits).first(), Some(&mine), "{hits:#?}");
+        // First person with no other term searches nothing.
+        assert!(
+            recall(&s, None, "what about me", &opts())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1370,14 +1420,18 @@ valid_to = "2026-05-01"
             "mei\" OR \"tom",
         ];
         for t in hostile {
-            let r = fts_leg(&s, &[t], false);
+            let r = fts_leg(&s, &[t], false, true);
             assert!(r.is_ok(), "{t:?}: {r:?}");
         }
         assert!(
-            fts_leg(&s, &["text:mei"], false).unwrap().is_empty(),
+            fts_leg(&s, &["text:mei"], false, true).unwrap().is_empty(),
             "a phrase, not a filter"
         );
-        assert!(fts_leg(&s, &["mei"], false).unwrap().contains(&k["sister"]));
+        assert!(
+            fts_leg(&s, &["mei"], false, false)
+                .unwrap()
+                .contains(&k["sister"])
+        );
     }
 
     #[test]
