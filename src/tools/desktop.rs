@@ -56,9 +56,10 @@ struct Args {
 #[derive(Debug, Default)]
 pub struct Desktop;
 
-/// Asks monoline `monoline ipc <target> <function>` and reads a `true`/`false` answer. The exit
-/// status means nothing, so anything else on stdout, a missing binary or no answer within a
-/// second is `Unavailable`. Shared with `screen`.
+/// Asks monoline `monoline ipc <target> <function>` and reads a `true`/`false` answer. Only a
+/// zero exit with that stdout counts (`qs ipc` exits 0 on "Target not found."); a non-zero exit,
+/// anything else on stdout, a missing binary or no answer within a second is `Unavailable`.
+/// Shared with `screen`.
 pub(super) async fn monoline_bool(
     ctx: &ToolCtx,
     target: &str,
@@ -92,7 +93,22 @@ async fn ipc(ctx: &ToolCtx, rest: &[&str]) -> Result<CmdOutput, ToolError> {
 
 /// Fails unless monoline answers a boolean question: `qs ipc` exits 0 on "Target not found.".
 async fn running(ctx: &ToolCtx) -> Result<(), ToolError> {
-    monoline_bool(ctx, "lock", "isLocked").await.map(drop)
+    match monoline_bool(ctx, "lock", "isLocked").await {
+        Ok(_) => Ok(()),
+        Err(ToolError::Unavailable(_)) => {
+            Err(ToolError::Refused("The desktop bar isn't running.".into()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs an action call after [`running`] passed; any failure, a timeout included, is `Failed`
+/// and is never retried.
+async fn act(ctx: &ToolCtx, rest: &[&str]) -> Result<(), ToolError> {
+    ipc(ctx, rest)
+        .await
+        .map(drop)
+        .map_err(|_| ToolError::Failed(format!("monoline ipc {} failed", rest[..2].join(" "))))
 }
 
 /// The launcher text: one clean line, 1 to 100 characters.
@@ -126,7 +142,7 @@ async fn launcher_search(ctx: &ToolCtx, text: Option<String>) -> Result<ToolOutp
     let text = launcher_text(text)?;
     running(ctx).await?;
     // After `--` the text is a plain argument even when it starts with `-`.
-    ipc(ctx, &["launcher", "search", "--", &text]).await?;
+    act(ctx, &["launcher", "search", "--", &text]).await?;
     Ok(done(format!("Searching the launcher for {text}.")))
 }
 
@@ -134,7 +150,7 @@ async fn dnd(ctx: &ToolCtx, on: Option<bool>) -> Result<ToolOutput, ToolError> {
     let on = on.ok_or_else(|| ToolError::BadArgs("`on` is needed".into()))?;
     running(ctx).await?;
     if monoline_bool(ctx, "notifications", "dnd").await? != on {
-        ipc(ctx, &["notifications", "toggleDnd"]).await?;
+        act(ctx, &["notifications", "toggleDnd"]).await?;
     }
     Ok(done(format!(
         "Do not disturb is {}.",
@@ -163,7 +179,7 @@ async fn brightness(
         Direction::Up => (step.to_string(), "up"),
         Direction::Down => (format!("-{step}"), "down"),
     };
-    ipc(ctx, &["brightness", "step", &arg]).await?;
+    act(ctx, &["brightness", "step", &arg]).await?;
     Ok(done(format!("Brightness {word}.")))
 }
 
@@ -385,7 +401,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn monoline_absent_is_unavailable() {
+    async fn monoline_absent_is_refused() {
         let ctx = test_ctx(Rc::new(FakeRunner::new()));
         for args in [
             json!({"action": "launcher_search", "text": "x"}),
@@ -393,24 +409,30 @@ mod tests {
             json!({"action": "brightness", "direction": "up"}),
         ] {
             let r = Desktop.call(args, &ctx).await;
-            assert_eq!(r, Err(ToolError::Unavailable("monoline".into())));
+            assert_eq!(
+                r,
+                Err(ToolError::Refused("The desktop bar isn't running.".into()))
+            );
         }
     }
 
     #[tokio::test]
-    async fn target_not_found_with_status_zero_is_unavailable() {
+    async fn target_not_found_with_status_zero_is_refused() {
         let f = Rc::new(FakeRunner::new());
         f.script("monoline", ok("Target not found.\n"));
         let ctx = test_ctx(f.clone());
         let r = Desktop
             .call(json!({"action": "launcher_search", "text": "x"}), &ctx)
             .await;
-        assert_eq!(r, Err(ToolError::Unavailable("monoline".into())));
+        assert_eq!(
+            r,
+            Err(ToolError::Refused("The desktop bar isn't running.".into()))
+        );
         assert_eq!(f.calls(), [ipc(&["lock", "isLocked"])]);
     }
 
     #[tokio::test]
-    async fn nonzero_exit_is_unavailable_even_with_an_answer() {
+    async fn nonzero_exit_is_refused_even_with_an_answer() {
         let f = Rc::new(FakeRunner::new());
         f.script(
             "monoline",
@@ -424,12 +446,15 @@ mod tests {
         let r = Desktop
             .call(json!({"action": "launcher_search", "text": "x"}), &ctx)
             .await;
-        assert_eq!(r, Err(ToolError::Unavailable("monoline".into())));
+        assert_eq!(
+            r,
+            Err(ToolError::Refused("The desktop bar isn't running.".into()))
+        );
         assert_eq!(f.calls(), [ipc(&["lock", "isLocked"])]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn hanging_monoline_is_unavailable_within_a_second() {
+    async fn hanging_monoline_is_refused_within_a_second() {
         let f = Rc::new(FakeRunner::new());
         f.script_hang("monoline", "isLocked");
         let ctx = test_ctx(f.clone());
@@ -437,9 +462,32 @@ mod tests {
         let r = Desktop
             .call(json!({"action": "dnd", "on": true}), &ctx)
             .await;
-        assert_eq!(r, Err(ToolError::Unavailable("monoline".into())));
+        assert_eq!(
+            r,
+            Err(ToolError::Refused("The desktop bar isn't running.".into()))
+        );
         assert_eq!(t0.elapsed(), Duration::from_secs(1));
         assert_eq!(f.calls(), [ipc(&["lock", "isLocked"])]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn action_timeout_after_the_check_is_failed_and_not_retried() {
+        for (args, hung) in [
+            (json!({"action": "launcher_search", "text": "x"}), "search"),
+            (json!({"action": "dnd", "on": true}), "toggleDnd"),
+            (json!({"action": "brightness", "direction": "up"}), "step"),
+        ] {
+            let (f, ctx) = rig(&[("dnd", "false"), ("available", "true")]);
+            f.script_hang("monoline", hung);
+            let r = Desktop.call(args.clone(), &ctx).await;
+            assert!(matches!(r, Err(ToolError::Failed(_))), "{args}: {r:?}");
+            let n = f
+                .calls()
+                .iter()
+                .filter(|c| c.contains(&hung.to_owned()))
+                .count();
+            assert_eq!(n, 1, "{args}");
+        }
     }
 
     #[tokio::test]
