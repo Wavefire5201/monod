@@ -2,6 +2,8 @@
 //! plus one hop of entity expansion, over the facts that are still valid (or, when the query
 //! asks about the past, every fact not forgotten), with a small recency boost.
 
+use std::collections::HashMap;
+
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
@@ -66,11 +68,16 @@ const LEG: usize = 20;
 /// The reciprocal-rank-fusion constant.
 const RRF_K: f64 = 60.0;
 
-/// Added to the facts of an entity the query names (a first place).
-const ENTITY_BONUS: f64 = 1.0 / 61.0;
+/// Entities the query names that are expanded; the best matches win.
+const MAX_ENTITIES: usize = 4;
 
-/// Added to facts one relation away from a named entity (a sixth place).
-const HOP_BONUS: f64 = 1.0 / 66.0;
+/// Relations followed per named entity, newest first.
+const MAX_EDGES: usize = 20;
+
+/// A named entity's facts form a list ranked newest first, scored like a leg: the r-th gets
+/// `1/(60 + r)`, so the newest gets 1/61. Facts one relation away form a second list that
+/// starts this many places lower (1/66).
+const HOP_OFFSET: f64 = 5.0;
 
 /// The recency boost for a fact that became true just now.
 const RECENCY: f64 = 0.003;
@@ -191,32 +198,74 @@ fn within_one_edit(a: &[char], b: &[char]) -> bool {
     }
 }
 
-/// Whether query word `q` names entity word `name`: exactly, or within one edit when the
-/// query word has at least [`FUZZY_MIN`] characters and isn't a stop word.
-fn word_matches(q: &str, name: &str) -> bool {
+/// Whether query word `q` names entity word `name`: `Some(true)` exactly, `Some(false)`
+/// within one edit when the query word has at least [`FUZZY_MIN`] characters and isn't a
+/// stop word.
+fn word_matches(q: &str, name: &str) -> Option<bool> {
     if q == name {
-        return true;
+        return Some(true);
     }
     if STOP.contains(&q) {
-        return false;
+        return None;
     }
     let (q, name): (Vec<char>, Vec<char>) = (q.chars().collect(), name.chars().collect());
-    q.len() >= FUZZY_MIN && within_one_edit(&q, &name)
+    (q.len() >= FUZZY_MIN && within_one_edit(&q, &name)).then_some(false)
 }
 
-/// Whether the query words contain `name`'s words in a row. A one-word name that is a stop
-/// word never matches.
-fn names(query: &[String], name: &str) -> bool {
+/// Where a name occurs in the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NameAt {
+    /// First query word.
+    start: usize,
+    /// Words in the name.
+    len: usize,
+    /// Every word matched exactly.
+    exact: bool,
+}
+
+impl NameAt {
+    /// Exact beats fuzzy, then longer, then earlier.
+    fn better_than(self, other: NameAt) -> bool {
+        (self.exact, self.len, std::cmp::Reverse(self.start))
+            > (other.exact, other.len, std::cmp::Reverse(other.start))
+    }
+}
+
+/// The best place where the query words contain `name`'s words in a row. A name made only
+/// of stop words never matches.
+fn find_name(query: &[String], name: &str) -> Option<NameAt> {
     let parts = words(name);
     if parts.is_empty()
         || parts.len() > query.len()
-        || (parts.len() == 1 && STOP.contains(&parts[0].as_str()))
+        || parts.iter().all(|p| STOP.contains(&p.as_str()))
     {
-        return false;
+        return None;
     }
-    query
-        .windows(parts.len())
-        .any(|w| w.iter().zip(&parts).all(|(q, n)| word_matches(q, n)))
+    let mut best: Option<NameAt> = None;
+    for (start, w) in query.windows(parts.len()).enumerate() {
+        let mut exact = true;
+        let all = w.iter().zip(&parts).all(|(q, n)| match word_matches(q, n) {
+            Some(e) => {
+                exact &= e;
+                true
+            }
+            None => false,
+        });
+        let at = NameAt {
+            start,
+            len: parts.len(),
+            exact,
+        };
+        if all && best.is_none_or(|b| at.better_than(b)) {
+            best = Some(at);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+fn names(query: &[String], name: &str) -> bool {
+    find_name(query, name).is_some()
 }
 
 /// SQL that keeps a fact `f` recallable; `:past` lets ended facts through.
@@ -310,63 +359,116 @@ fn vec_leg(
     Ok(best.into_iter().map(|s| s.1).collect())
 }
 
-/// Entity expansion: `(fact id, bonus)` for every fact of an entity the query names, and
-/// every fact one relation away from one (excluding the user's own facts).
-fn entity_leg(store: &Store, query: &[String], past: bool) -> Result<Vec<(i64, f64)>, MemoryError> {
-    let entities = store.entities()?;
-    let user = entities
-        .iter()
-        .find(|e| e.name.eq_ignore_ascii_case("user"))
-        .map(|e| e.id);
-    let named: Vec<i64> = entities
-        .iter()
-        .filter(|e| Some(e.id) != user)
-        .filter(|e| {
-            std::iter::once(&e.name)
-                .chain(&e.aliases)
-                .any(|n| names(query, n))
-        })
-        .map(|e| e.id)
-        .collect();
-    if named.is_empty() {
-        return Ok(Vec::new());
+/// Named entities with where each was named, and the user entity's id.
+type Named = (Vec<(i64, NameAt)>, Option<i64>);
+
+/// The entities the query names, best match first, at most [`MAX_ENTITIES`], each with where
+/// it was named; and the user entity's id. Names and aliases come from one query, with
+/// SQLite reading the alias lists. Skipped when every query word is a stop word.
+fn named_entities(store: &Store, query: &[String]) -> Result<Named, MemoryError> {
+    if query.iter().all(|w| STOP.contains(&w.as_str())) {
+        return Ok((Vec::new(), None));
     }
     let db = store.db();
-    let mut facts_of = db.prepare_cached(&format!(
-        "SELECT f.id FROM fact_entities fe JOIN facts f ON f.id = fe.fact_id
-         WHERE fe.entity_id = :e AND {ELIGIBLE}"
-    ))?;
-    let mut related = db.prepare_cached(
-        "SELECT CASE WHEN subj_id = :e THEN obj_id ELSE subj_id END, fact_id FROM relations
-         WHERE (subj_id = :e OR obj_id = :e) AND (:past OR valid_to IS NULL)",
+    let mut st = db.prepare_cached(
+        "SELECT id, name, lower(name) = 'user' FROM entities
+         UNION ALL SELECT e.id, j.value, 0 FROM entities e, json_each(e.aliases) j
+             WHERE j.type = 'text'",
     )?;
-    let mut out = Vec::new();
-    for e in named {
-        let direct = facts_of
-            .query_map(rusqlite::named_params! {":e": e, ":past": past}, |r| {
-                r.get(0)
-            })?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        out.extend(direct.iter().map(|&id| (id, ENTITY_BONUS)));
-        let mut hop = std::collections::BTreeSet::new();
-        let edges = related
-            .query_map(rusqlite::named_params! {":e": e, ":past": past}, |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (other, fact) in edges {
-            hop.extend(fact);
-            if Some(other) != user {
-                for id in facts_of
-                    .query_map(rusqlite::named_params! {":e": other, ":past": past}, |r| {
-                        r.get::<_, i64>(0)
-                    })?
-                {
-                    hop.insert(id?);
-                }
-            }
+    let mut rows = st.query([])?;
+    let mut user = None;
+    let mut best: HashMap<i64, NameAt> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        if r.get::<_, bool>(2)? {
+            user = Some(id);
+            continue;
         }
-        out.extend(hop.into_iter().map(|id| (id, HOP_BONUS)));
+        let Some(at) = find_name(
+            query,
+            r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?,
+        ) else {
+            continue;
+        };
+        let slot = best.entry(id).or_insert(at);
+        if at.better_than(*slot) {
+            *slot = at;
+        }
+    }
+    let mut named: Vec<(i64, NameAt)> = best
+        .into_iter()
+        .filter(|(id, _)| Some(*id) != user)
+        .collect();
+    named.sort_by(|a, b| {
+        if a.1.better_than(b.1) {
+            std::cmp::Ordering::Less
+        } else if b.1.better_than(a.1) {
+            std::cmp::Ordering::Greater
+        } else {
+            a.0.cmp(&b.0)
+        }
+    });
+    named.truncate(MAX_ENTITIES);
+    Ok((named, user))
+}
+
+/// Entity expansion for one named entity: its [`LEG`] newest facts, then the [`LEG`] newest
+/// facts one relation away (over its [`MAX_EDGES`] newest relations, skipping the user's own
+/// facts but keeping the relation's fact), each list scored by rank. A fact of the entity
+/// itself never counts again as one hop away.
+fn entity_leg(
+    store: &Store,
+    entity: i64,
+    user: Option<i64>,
+    past: bool,
+) -> Result<Vec<(i64, f64)>, MemoryError> {
+    let db = store.db();
+    let mut direct = db.prepare_cached(&format!(
+        "SELECT f.id FROM fact_entities fe JOIN facts f ON f.id = fe.fact_id
+         WHERE fe.entity_id = :e AND {ELIGIBLE}
+         ORDER BY f.valid_from DESC, f.id DESC LIMIT {LEG}"
+    ))?;
+    let mut edges = db.prepare_cached(&format!(
+        "SELECT CASE WHEN subj_id = :e THEN obj_id ELSE subj_id END, fact_id FROM relations
+         WHERE (subj_id = :e OR obj_id = :e) AND (:past OR valid_to IS NULL)
+         ORDER BY valid_from DESC, id DESC LIMIT {MAX_EDGES}"
+    ))?;
+    let mut hop = db.prepare_cached(&format!(
+        "SELECT f.id FROM facts f
+         WHERE (f.id IN (SELECT value FROM json_each(:rel))
+                OR f.id IN (SELECT fact_id FROM fact_entities
+                            WHERE entity_id IN (SELECT value FROM json_each(:near))))
+             AND f.id NOT IN (SELECT fact_id FROM fact_entities WHERE entity_id = :e)
+             AND {ELIGIBLE}
+         ORDER BY f.valid_from DESC, f.id DESC LIMIT {LEG}"
+    ))?;
+    let p = rusqlite::named_params! {":e": entity, ":past": past};
+    let mut out: Vec<(i64, f64)> = direct
+        .query_map(p, |r| r.get::<_, i64>(0))?
+        .zip(1u32..)
+        .map(|(id, r)| Ok((id?, 1.0 / (RRF_K + f64::from(r)))))
+        .collect::<rusqlite::Result<_>>()?;
+    let (mut rel, mut near) = (Vec::new(), Vec::new());
+    for row in edges.query_map(p, |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+    })? {
+        let (other, fact) = row?;
+        rel.extend(fact);
+        if Some(other) != user {
+            near.push(other);
+        }
+    }
+    if !rel.is_empty() || !near.is_empty() {
+        let json =
+            |v: &[i64]| serde_json::to_string(v).map_err(|e| MemoryError::Invalid(e.to_string()));
+        let (rel, near) = (json(&rel)?, json(&near)?);
+        let rows = hop.query_map(
+            rusqlite::named_params! {":e": entity, ":past": past, ":rel": rel, ":near": near},
+            |r| r.get::<_, i64>(0),
+        )?;
+        for (id, r) in rows.zip(1u32..) {
+            out.push((id?, 1.0 / (RRF_K + HOP_OFFSET + f64::from(r))));
+        }
     }
     Ok(out)
 }
@@ -378,6 +480,59 @@ fn line(f: &Fact, tz: &TimeZone) -> String {
         None => format!("{}: {}", date(f.valid_from), f.text),
         Some(to) => format!("{} to {}: {}", date(f.valid_from), date(to), f.text),
     }
+}
+
+/// Every fact some leg found, with its fused score so far and the legs that found it.
+///
+/// Entities go first: a query word that names an entity with facts is left to the entity
+/// leg and not searched as a keyword too, so a much-mentioned entity can't count twice
+/// and crowd out a strong keyword hit.
+fn candidates(
+    store: &Store,
+    emb: Option<&dyn Embedder>,
+    query: &str,
+    past: bool,
+) -> Result<HashMap<i64, (f64, Via)>, MemoryError> {
+    let words = words(query);
+    let mut cands: HashMap<i64, (f64, Via)> = HashMap::new();
+    let mut consumed = vec![false; words.len()];
+    let (named, user) = named_entities(store, &words)?;
+    for (e, at) in named {
+        let found = entity_leg(store, e, user, past)?;
+        if found.is_empty() {
+            continue;
+        }
+        consumed[at.start..at.start + at.len].fill(true);
+        for (id, s) in found {
+            let c = cands.entry(id).or_default();
+            c.0 += s;
+            c.1.entity = true;
+        }
+    }
+    let free: Vec<String> = words
+        .iter()
+        .zip(&consumed)
+        .filter(|(_, c)| !**c)
+        .map(|(w, _)| w.clone())
+        .collect();
+    let ranks = |ids: Vec<i64>| {
+        ids.into_iter()
+            .zip(1u32..)
+            .map(|(id, rank)| (id, 1.0 / (RRF_K + f64::from(rank))))
+    };
+    for (id, s) in ranks(fts_leg(store, &search_terms(&free), past)?) {
+        let c = cands.entry(id).or_default();
+        c.0 += s;
+        c.1.fts = true;
+    }
+    if let Some(emb) = emb {
+        for (id, s) in ranks(vec_leg(store, emb, query, past)?) {
+            let c = cands.entry(id).or_default();
+            c.0 += s;
+            c.1.vec = true;
+        }
+    }
+    Ok(cands)
 }
 
 /// The facts most relevant to `query`, best first: at most `opts.k`, and no more than fit
@@ -392,34 +547,10 @@ pub fn recall(
     opts: &RecallOpts,
 ) -> Result<Vec<Hit>, MemoryError> {
     let past = asks_past(query);
-    let words = words(query);
-    let terms = search_terms(&words);
-    let mut cands: std::collections::HashMap<i64, (f64, Via)> = std::collections::HashMap::new();
-    let ranks = |ids: Vec<i64>| {
-        ids.into_iter()
-            .zip(1u32..)
-            .map(|(id, rank)| (id, 1.0 / (RRF_K + f64::from(rank))))
-    };
-    for (id, s) in ranks(fts_leg(store, &terms, past)?) {
-        let c = cands.entry(id).or_default();
-        c.0 += s;
-        c.1.fts = true;
-    }
-    if let Some(emb) = emb {
-        for (id, s) in ranks(vec_leg(store, emb, query, past)?) {
-            let c = cands.entry(id).or_default();
-            c.0 += s;
-            c.1.vec = true;
-        }
-    }
-    for (id, s) in entity_leg(store, &words, past)? {
-        let c = cands.entry(id).or_default();
-        c.0 += s;
-        c.1.entity = true;
-    }
+    let cands = candidates(store, emb, query, past)?;
     let ids: Vec<i64> = cands.keys().copied().collect();
     let mut hits: Vec<(f64, Fact, Via)> = store
-        .facts(&ids)?
+        .facts_in(&ids)?
         .into_iter()
         .filter(|f| eligible(f, past))
         .filter_map(|f| {
@@ -494,7 +625,6 @@ pub fn render(hits: &[Hit], tz: &TimeZone, token_cap: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::time::Instant;
 
     use super::*;
@@ -695,6 +825,109 @@ fact = "sister"
         assert!(!names(&words("there"), "Thera"), "no fuzzy stop words");
         assert!(names(&words("Mei's"), "Mei"));
         assert!(!names(&words("Mai"), "Mei"));
+    }
+
+    /// A hub: Lisbon with 60 residents, each with one more fact, plus a strong keyword fact
+    /// about no entity. Returns the store, the keyword fact and each resident's chess fact.
+    fn hub() -> (Store, i64, Vec<i64>) {
+        use crate::memory::EntityKind;
+        let mut s = Store::open_in_memory().unwrap();
+        let base: Timestamp = "2026-05-01T00:00:00Z".parse().unwrap();
+        let at = |h: i64| base + jiff::SignedDuration::from_hours(h);
+        let fact = |text: String, from: Timestamp| NewFact {
+            text,
+            kind: FactKind::Fact,
+            valid_from: Some(from),
+            source_conv: None,
+        };
+        let cello = s
+            .insert_fact(
+                &fact("Sam plays the cello every Sunday.".into(), at(0)),
+                at(0),
+            )
+            .unwrap();
+        let lisbon = s.upsert_entity("Lisbon", EntityKind::Place, &[]).unwrap();
+        let mut chess = Vec::new();
+        for i in 0..60 {
+            let p = s
+                .upsert_entity(&format!("Resident{i:02}"), EntityKind::Person, &[])
+                .unwrap();
+            let lives = s
+                .insert_fact(
+                    &fact(format!("Resident{i:02} lives in Lisbon."), at(i)),
+                    at(i),
+                )
+                .unwrap();
+            s.link(lives, p).unwrap();
+            s.link(lives, lisbon).unwrap();
+            s.relate(p, "lives_in", lisbon, lives, at(i)).unwrap();
+            let c = s
+                .insert_fact(&fact(format!("Resident{i:02} likes chess."), at(-i)), at(i))
+                .unwrap();
+            s.link(c, p).unwrap();
+            chess.push(c);
+        }
+        (s, cello, chess)
+    }
+
+    #[test]
+    fn hub_entity_expansion_is_bounded() {
+        let (s, cello, chess) = hub();
+        let q = "who in Lisbon plays the cello";
+        let cands = candidates(&s, None, q, false).unwrap();
+        let from_entities = cands.values().filter(|c| c.1.entity).count();
+        assert!(from_entities <= 2 * LEG, "{from_entities}");
+        // Hop facts come from the 20 newest edges only, though older residents have the
+        // newer chess facts.
+        let hopped: Vec<usize> = chess
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| cands.get(id).is_some_and(|c| c.1.entity))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            !hopped.is_empty() && hopped.iter().all(|&i| i >= 40),
+            "{hopped:?}"
+        );
+        let hits = recall(&s, None, q, &opts()).unwrap();
+        assert!(ids(&hits).contains(&cello), "{hits:#?}");
+    }
+
+    #[test]
+    fn at_most_four_entities_expand() {
+        use crate::memory::EntityKind;
+        let mut s = Store::open_in_memory().unwrap();
+        let names = ["Arvel", "Brisa", "Codrin", "Dalvi", "Esmon", "Fenna"];
+        for n in names {
+            let id = s
+                .insert_fact(
+                    &NewFact {
+                        text: format!("{n} keeps bees."),
+                        kind: FactKind::Fact,
+                        valid_from: None,
+                        source_conv: None,
+                    },
+                    now(),
+                )
+                .unwrap();
+            let e = s.upsert_entity(n, EntityKind::Person, &[]).unwrap();
+            s.link(id, e).unwrap();
+        }
+        let cands = candidates(&s, None, &names.join(" "), false).unwrap();
+        assert_eq!(cands.values().filter(|c| c.1.entity).count(), 4);
+    }
+
+    #[test]
+    fn entity_leg_skipped_without_candidate_words() {
+        let (mut s, _) = seeded();
+        s.conn()
+            .execute_batch("DROP TABLE relations; DROP TABLE fact_entities; DROP TABLE entities;")
+            .unwrap();
+        recall(&s, None, "what is it about?", &opts()).unwrap();
+        assert!(
+            recall(&s, None, "Mei", &opts()).is_err(),
+            "sanity: the leg needs the table"
+        );
     }
 
     #[test]
@@ -899,7 +1132,7 @@ valid_to = "2026-05-01"
     #[test]
     fn k_and_token_cap() {
         let (s, _) = seeded();
-        let q = "Mei Tom Lisbon user tea";
+        let q = "Mei Tom Lisbon user tea keen";
         let hits = recall(&s, None, q, &opts()).unwrap();
         assert_eq!(hits.len(), K);
         let few = recall(&s, None, q, &RecallOpts { k: 3, ..opts() }).unwrap();

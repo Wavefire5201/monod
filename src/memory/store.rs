@@ -586,6 +586,23 @@ impl Store {
         Ok(out)
     }
 
+    /// The facts with these ids, in no particular order, in one query; unknown ids are
+    /// skipped.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub(crate) fn facts_in(&self, ids: &[i64]) -> Result<Vec<Fact>, MemoryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {FACT_COLS} FROM facts WHERE id IN (SELECT value FROM json_each(?1))"
+        ))?;
+        let ids = serde_json::to_string(ids).map_err(|e| MemoryError::Invalid(e.to_string()))?;
+        let rows = st.query_map([ids], fact_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Valid facts, or with `include_old` every row including tombstones; newest first.
     ///
     /// # Errors
@@ -1521,6 +1538,22 @@ mod tests {
             ),
             t(7).as_second()
         );
+    }
+
+    #[test]
+    fn facts_in_fetches_in_one_query() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
+        let b = s.insert_fact(&new("Works in Porto"), t(1)).unwrap();
+        let mut got: Vec<i64> = s
+            .facts_in(&[b, 999, a])
+            .unwrap()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, [a, b]);
+        assert!(s.facts_in(&[]).unwrap().is_empty());
     }
 
     #[test]
