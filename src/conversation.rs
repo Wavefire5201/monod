@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::safety::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN};
 use crate::server::ClientId;
 
 /// User turns kept in history.
@@ -67,6 +68,18 @@ pub fn truncate_chars(s: &str, max: usize) -> &str {
     s.char_indices().nth(max).map_or(s, |(i, _)| &s[..i])
 }
 
+/// A tool result cut to [`TOOL_RESULT_MAX`] characters. An `<untrusted>` wrapper is kept
+/// whole, so a cut page still taints the conversation: the inner text is cut instead.
+fn cut_tool_result(c: &str) -> String {
+    if c.starts_with(UNTRUSTED_OPEN)
+        && let Some(inner) = c.strip_suffix(UNTRUSTED_CLOSE)
+    {
+        let keep = TOOL_RESULT_MAX - UNTRUSTED_CLOSE.chars().count();
+        return format!("{}{UNTRUSTED_CLOSE}", truncate_chars(inner, keep));
+    }
+    truncate_chars(c, TOOL_RESULT_MAX).to_owned()
+}
+
 /// Appends a completed turn's messages (tool results truncated), then drops the oldest whole
 /// turns until at most [`MAX_TURNS`] user messages remain.
 pub fn commit(history: &mut VecDeque<Value>, turn: Vec<Value>) {
@@ -75,7 +88,7 @@ pub fn commit(history: &mut VecDeque<Value>, turn: Vec<Value>) {
             && let Some(c) = m.get("content").and_then(Value::as_str)
             && c.chars().nth(TOOL_RESULT_MAX).is_some()
         {
-            m["content"] = Value::String(truncate_chars(c, TOOL_RESULT_MAX).to_owned());
+            m["content"] = Value::String(cut_tool_result(c));
         }
         history.push_back(m);
     }
