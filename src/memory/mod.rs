@@ -1,0 +1,31 @@
+//! Long-term memory (§11): one private SQLite file holding facts, entities, relations,
+//! episodes, the profile and the writer queue. [`Store`] is the sync core shared by monod
+//! and monoctl.
+
+pub mod schema;
+pub mod store;
+
+pub use store::{FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, Store, normalize};
+
+/// A memory failure. `Display` is short and never contains fact text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MemoryError {
+    /// SQLite failed.
+    #[error("memory database: {0}")]
+    Db(String),
+    /// Input or stored data broke a rule.
+    #[error("invalid memory input: {0}")]
+    Invalid(String),
+    /// A file or directory operation failed.
+    #[error("memory file: {0}")]
+    Io(String),
+    /// The embedding model failed.
+    #[error("embedding model: {0}")]
+    Model(String),
+}
+
+impl From<rusqlite::Error> for MemoryError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Db(e.to_string())
+    }
+}

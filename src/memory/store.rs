@@ -1,0 +1,898 @@
+//! The sync SQLite store: facts, profile and the connection the later modules build on.
+
+use std::collections::BTreeSet;
+use std::fs::Permissions;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Type, ValueRef};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, ToSql, TransactionBehavior, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{MemoryError, schema};
+
+/// Longest fact, in characters. Leaves room for the date prefix inside the context block's
+/// 200-character line cap (`"2024-01-05 to 2026-02-01: "` is 26).
+pub const FACT_MAX: usize = 170;
+
+/// Profile keys, in the order they are rendered. The user's own name is never stored.
+pub const PROFILE_KEYS: [&str; 4] = ["location", "units", "voice", "people"];
+
+/// What sort of statement a fact is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FactKind {
+    /// A like or dislike ("Prefers Celsius").
+    Preference,
+    /// A plain statement ("The user's sister is Mei").
+    Fact,
+    /// Something that happened or will happen.
+    Event,
+    /// How the user wants Mono to behave.
+    Instruction,
+}
+
+/// A stored fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fact {
+    /// Row id; never reused.
+    pub id: i64,
+    /// The statement. Empty for a forgotten fact (its text is erased).
+    pub text: String,
+    /// What sort of statement it is.
+    pub kind: FactKind,
+    /// When it was written.
+    pub created: Timestamp,
+    /// When it became true.
+    pub valid_from: Timestamp,
+    /// When it stopped being true, if it has.
+    pub valid_to: Option<Timestamp>,
+    /// The fact that replaced it.
+    pub superseded_by: Option<i64>,
+    /// When it was forgotten; such a row is a tombstone with no text.
+    pub forgotten: Option<Timestamp>,
+    /// The conversation it came from.
+    pub source_conv: Option<String>,
+}
+
+/// A fact to insert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewFact {
+    /// The statement, at most [`FACT_MAX`] characters.
+    pub text: String,
+    /// What sort of statement it is.
+    pub kind: FactKind,
+    /// When it became true; defaults to the insert time.
+    pub valid_from: Option<Timestamp>,
+    /// The conversation it came from.
+    pub source_conv: Option<String>,
+}
+
+/// The memory database.
+pub struct Store {
+    conn: Connection,
+}
+
+/// Lowercases, collapses whitespace and drops trailing `.`, `!` and `?`, for dedup.
+#[must_use]
+pub fn normalize(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined
+        .to_lowercase()
+        .trim_end_matches(['.', '!', '?', ' '])
+        .to_owned()
+}
+
+impl FactKind {
+    /// The stored and serialized name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Fact => "fact",
+            Self::Event => "event",
+            Self::Instruction => "instruction",
+        }
+    }
+}
+
+impl ToSql for FactKind {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        self.as_str().to_sql(a)
+    }
+}
+
+impl FromSql for FactKind {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "preference" => Ok(Self::Preference),
+            "fact" => Ok(Self::Fact),
+            "event" => Ok(Self::Event),
+            "instruction" => Ok(Self::Instruction),
+            _ => Err(FromSqlError::InvalidType),
+        }
+    }
+}
+
+/// Columns read by [`fact_row`].
+const FACT_COLS: &str =
+    "id, text, kind, created, valid_from, valid_to, superseded_by, forgotten, source_conv";
+
+fn ts(r: &Row<'_>, idx: usize) -> rusqlite::Result<Timestamp> {
+    Timestamp::from_second(r.get(idx)?)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, Type::Integer, Box::new(e)))
+}
+
+fn ts_opt(r: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Timestamp>> {
+    match r.get_ref(idx)? {
+        ValueRef::Null => Ok(None),
+        _ => ts(r, idx).map(Some),
+    }
+}
+
+fn fact_row(r: &Row<'_>) -> rusqlite::Result<Fact> {
+    Ok(Fact {
+        id: r.get(0)?,
+        text: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        kind: r.get(2)?,
+        created: ts(r, 3)?,
+        valid_from: ts(r, 4)?,
+        valid_to: ts_opt(r, 5)?,
+        superseded_by: r.get(6)?,
+        forgotten: ts_opt(r, 7)?,
+        source_conv: r.get(8)?,
+    })
+}
+
+fn io(what: &str, path: &Path, e: &std::io::Error) -> MemoryError {
+    MemoryError::Io(format!("{what} {}: {e}", path.display()))
+}
+
+/// Creates `dir` 0700, or tightens an existing one to 0700.
+fn private_dir(dir: &Path) -> Result<(), MemoryError> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| io("creating", dir, &e))?;
+    let meta = std::fs::metadata(dir).map_err(|e| io("reading", dir, &e))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+            .map_err(|e| io("making private", dir, &e))?;
+    }
+    Ok(())
+}
+
+/// Tightens an existing file to 0600.
+fn private_existing(path: &Path) -> Result<(), MemoryError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+            std::fs::set_permissions(path, Permissions::from_mode(0o600))
+                .map_err(|e| io("making private", path, &e))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io("reading", path, &e)),
+    }
+}
+
+/// `path` with `suffix` appended (`memory.db` → `memory.db-wal`).
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Settings every read-write connection gets.
+fn configure(conn: &Connection) -> Result<(), MemoryError> {
+    conn.busy_timeout(Duration::from_millis(2000))?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA synchronous = NORMAL;",
+    )?;
+    Ok(())
+}
+
+impl Store {
+    /// Opens (creating if needed) the database at `path`, then migrates it.
+    ///
+    /// The parent directory ends up 0700 and the file 0600 before SQLite touches it; SQLite
+    /// gives `-wal` and `-shm` the main file's mode.
+    ///
+    /// # Errors
+    /// The directory or file can't be made private, or SQLite fails.
+    pub fn open(path: &Path) -> Result<Store, MemoryError> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| MemoryError::Invalid("database path has no directory".into()))?;
+        private_dir(dir)?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| io("creating", path, &e))?;
+        for p in [
+            path.to_path_buf(),
+            sibling(path, "-wal"),
+            sibling(path, "-shm"),
+        ] {
+            private_existing(&p)?;
+        }
+        let mut conn = Connection::open(path)?;
+        configure(&conn)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(MemoryError::Db(format!("journal mode is {mode}, not wal")));
+        }
+        schema::migrate(&mut conn)?;
+        Ok(Store { conn })
+    }
+
+    /// A migrated in-memory database, for tests and evals.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn open_in_memory() -> Result<Store, MemoryError> {
+        let mut conn = Connection::open_in_memory()?;
+        configure(&conn)?;
+        schema::migrate(&mut conn)?;
+        Ok(Store { conn })
+    }
+
+    /// A read-only connection to a database a writer already opened, for recall. In WAL
+    /// mode it never waits on a writer; its busy timeout is 100 ms.
+    ///
+    /// # Errors
+    /// The file is missing or not at the current schema, or SQLite fails.
+    pub fn open_reader(path: &Path) -> Result<Store, MemoryError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(100))?;
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != schema::VERSION {
+            return Err(MemoryError::Invalid(format!(
+                "schema version {version}, expected {}",
+                schema::VERSION
+            )));
+        }
+        Ok(Store { conn })
+    }
+
+    /// Inserts a fact and returns its id.
+    ///
+    /// # Errors
+    /// The text is empty, longer than [`FACT_MAX`] or has control characters, or SQLite
+    /// fails.
+    pub fn insert_fact(&mut self, f: &NewFact, now: Timestamp) -> Result<i64, MemoryError> {
+        let text = f.text.trim();
+        if text.is_empty() {
+            return Err(MemoryError::Invalid("empty fact".into()));
+        }
+        if text.chars().count() > FACT_MAX {
+            return Err(MemoryError::Invalid(format!(
+                "fact longer than {FACT_MAX} characters"
+            )));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(MemoryError::Invalid("fact has control characters".into()));
+        }
+        self.conn.execute(
+            "INSERT INTO facts(text, norm, kind, created, valid_from, source_conv)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                text,
+                normalize(text),
+                f.kind,
+                now.as_second(),
+                f.valid_from.unwrap_or(now).as_second(),
+                f.source_conv,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// A valid fact whose normalized text equals `normalize(text)`.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn same_text(&self, text: &str) -> Result<Option<i64>, MemoryError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM facts WHERE norm = ?1 AND valid_to IS NULL AND forgotten IS NULL
+                 ORDER BY id LIMIT 1",
+                [normalize(text)],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Ends `old` in favour of `new`, and ends `old`'s relations.
+    ///
+    /// # Errors
+    /// Either isn't a valid fact, they are the same, or SQLite fails.
+    pub fn supersede(&mut self, old: i64, new: i64, now: Timestamp) -> Result<(), MemoryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let valid = |id: i64| -> Result<bool, MemoryError> {
+            Ok(tx
+                .query_row(
+                    "SELECT 1 FROM facts WHERE id = ?1 AND valid_to IS NULL AND forgotten IS NULL",
+                    [id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+        };
+        if old == new || !valid(old)? || !valid(new)? {
+            return Err(MemoryError::Invalid(format!(
+                "can't supersede fact {old} with {new}"
+            )));
+        }
+        tx.execute(
+            "UPDATE facts SET valid_to = ?2, superseded_by = ?3 WHERE id = ?1",
+            params![old, now.as_second(), new],
+        )?;
+        tx.execute(
+            "UPDATE relations SET valid_to = ?2 WHERE fact_id = ?1 AND valid_to IS NULL",
+            params![old, now.as_second()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Erases `ids` and their earlier versions (§11, R4): each row stays as an id tombstone
+    /// with no text, its vector, entity links and relations go, episodes from the same
+    /// conversation lose their summary, and entities left with no facts are dropped. Then the
+    /// FTS index is optimized and the WAL truncated so the text leaves every file. Returns
+    /// how many rows were erased; unknown or already forgotten ids count zero.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn forget(&mut self, ids: &[i64], now: Timestamp) -> Result<usize, MemoryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut targets = BTreeSet::new();
+        {
+            let mut chain = tx.prepare(
+                "WITH RECURSIVE chain(id) AS (
+                     SELECT id FROM facts WHERE id = ?1
+                     UNION SELECT f.id FROM facts f JOIN chain c ON f.superseded_by = c.id)
+                 SELECT c.id FROM chain c JOIN facts f ON f.id = c.id WHERE f.forgotten IS NULL",
+            )?;
+            for &id in ids {
+                for row in chain.query_map([id], |r| r.get::<_, i64>(0))? {
+                    targets.insert(row?);
+                }
+            }
+        }
+        let mut entities = BTreeSet::new();
+        for &id in &targets {
+            {
+                let mut st =
+                    tx.prepare("SELECT entity_id FROM fact_entities WHERE fact_id = ?1")?;
+                for row in st.query_map([id], |r| r.get::<_, i64>(0))? {
+                    entities.insert(row?);
+                }
+            }
+            tx.execute(
+                "UPDATE episodes SET summary = NULL
+                 WHERE conv = (SELECT source_conv FROM facts WHERE id = ?1)",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE facts SET text = NULL, norm = NULL, forgotten = ?2,
+                     valid_to = coalesce(valid_to, ?2)
+                 WHERE id = ?1",
+                params![id, now.as_second()],
+            )?;
+            for sql in [
+                "DELETE FROM facts_vec WHERE fact_id = ?1",
+                "DELETE FROM relations WHERE fact_id = ?1",
+                "DELETE FROM fact_entities WHERE fact_id = ?1",
+            ] {
+                tx.execute(sql, [id])?;
+            }
+        }
+        for &e in &entities {
+            tx.execute(
+                "DELETE FROM entities WHERE id = ?1 AND lower(name) <> 'user'
+                 AND NOT EXISTS (SELECT 1 FROM fact_entities WHERE entity_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM relations WHERE subj_id = ?1 OR obj_id = ?1)",
+                [e],
+            )?;
+        }
+        if !targets.is_empty() {
+            tx.execute_batch("INSERT INTO facts_fts(facts_fts) VALUES ('optimize');")?;
+        }
+        tx.commit()?;
+        if !targets.is_empty() {
+            // A reader may keep the WAL from being truncated; the next checkpoint clears it.
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(targets.len())
+    }
+
+    /// The facts with these ids, in the given order; unknown ids are skipped.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn facts(&self, ids: &[i64]) -> Result<Vec<Fact>, MemoryError> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {FACT_COLS} FROM facts WHERE id = ?1"))?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(f) = st.query_row([id], fact_row).optional()? {
+                out.push(f);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Valid facts, or with `include_old` every row including tombstones; newest first.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn list(&self, include_old: bool) -> Result<Vec<Fact>, MemoryError> {
+        let filter = if include_old {
+            ""
+        } else {
+            "WHERE valid_to IS NULL AND forgotten IS NULL"
+        };
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {FACT_COLS} FROM facts {filter} ORDER BY created DESC, id DESC"
+        ))?;
+        let rows = st.query_map([], fact_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many facts are valid.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn count_valid(&self) -> Result<u64, MemoryError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM facts WHERE valid_to IS NULL AND forgotten IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        u64::try_from(n).map_err(|e| MemoryError::Db(e.to_string()))
+    }
+
+    /// Profile rows in [`PROFILE_KEYS`] order.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn profile(&self) -> Result<Vec<(String, String)>, MemoryError> {
+        let mut st = self.conn.prepare("SELECT key, value FROM profile")?;
+        let mut rows: Vec<(String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.retain(|(k, _)| PROFILE_KEYS.contains(&k.as_str()));
+        rows.sort_by_key(|(k, _)| PROFILE_KEYS.iter().position(|p| p == k));
+        Ok(rows)
+    }
+
+    /// Sets a profile key; `None` deletes it.
+    ///
+    /// # Errors
+    /// The key isn't in [`PROFILE_KEYS`], the value is blank, or SQLite fails.
+    pub fn set_profile(
+        &mut self,
+        key: &str,
+        value: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), MemoryError> {
+        if !PROFILE_KEYS.contains(&key) {
+            return Err(MemoryError::Invalid("unknown profile key".into()));
+        }
+        match value.map(str::trim) {
+            None => {
+                self.conn
+                    .execute("DELETE FROM profile WHERE key = ?1", [key])?;
+            }
+            Some("") => return Err(MemoryError::Invalid("blank profile value".into())),
+            Some(v) => {
+                self.conn.execute(
+                    "INSERT INTO profile(key, value, updated) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                         updated = excluded.updated",
+                    params![key, v, now.as_second()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The connection, for the later modules' transactions.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by recall and the writer"))]
+    pub(crate) fn conn(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: i64) -> Timestamp {
+        Timestamp::from_second(1_765_000_000 + s).unwrap()
+    }
+
+    fn new(text: &str) -> NewFact {
+        NewFact {
+            text: text.into(),
+            kind: FactKind::Fact,
+            valid_from: None,
+            source_conv: None,
+        }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn fts_ids(s: &mut Store, q: &str) -> Vec<i64> {
+        let mut st = s
+            .conn()
+            .prepare("SELECT rowid FROM facts_fts WHERE facts_fts MATCH ?1")
+            .unwrap();
+        st.query_map([q], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn checkpoint(s: &mut Store) {
+        s.conn()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+
+    fn file_has(p: &Path, needle: &str) -> bool {
+        std::fs::read(p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+    }
+
+    fn count(s: &mut Store, sql: &str) -> i64 {
+        s.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn creates_private_wal_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("mono");
+        let path = parent.join("memory.db");
+        let mut s = Store::open(&path).unwrap();
+        s.insert_fact(&new("Prefers Celsius"), t(0)).unwrap();
+        for name in ["memory.db", "memory.db-wal", "memory.db-shm"] {
+            assert_eq!(mode(&parent.join(name)), 0o600, "{name}");
+        }
+        assert_eq!(mode(&parent), 0o700);
+        let jm: String = s
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jm, "wal");
+        for (pragma, want) in [
+            ("foreign_keys", 1),
+            ("secure_delete", 1),
+            ("synchronous", 1),
+        ] {
+            let v: i64 = s
+                .conn()
+                .query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, want, "{pragma}");
+        }
+    }
+
+    #[test]
+    fn tightens_existing_state_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("mono");
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&parent)
+            .unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("memory.db");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Store::open(&path).unwrap();
+        assert_eq!(mode(&parent), 0o700);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn fts5_available() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .insert_fact(&new("The user's sister is Mei"), t(0))
+            .unwrap();
+        s.insert_fact(&new("Lives in Lisbon"), t(1)).unwrap();
+        assert_eq!(fts_ids(&mut s, "sisters"), vec![id]);
+    }
+
+    #[test]
+    fn reopen_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let mut s = Store::open(&path).unwrap();
+        s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
+        s.insert_fact(
+            &NewFact {
+                text: "Prefers tea in the morning".into(),
+                kind: FactKind::Preference,
+                valid_from: Some(t(-100)),
+                source_conv: Some("c1".into()),
+            },
+            t(1),
+        )
+        .unwrap();
+        s.set_profile("units", Some("metric"), t(2)).unwrap();
+        let (facts, profile) = (s.list(false).unwrap(), s.profile().unwrap());
+        assert_eq!(facts.len(), 2);
+        drop(s);
+
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.list(false).unwrap(), facts);
+        assert_eq!(s.profile().unwrap(), profile);
+        assert_eq!(facts[0].valid_from, t(-100));
+        assert_eq!(facts[0].source_conv.as_deref(), Some("c1"));
+        super::super::schema::migrate(s.conn()).unwrap();
+        let v = count(&mut s, "PRAGMA user_version");
+        assert_eq!(v, 1);
+        assert_eq!(count(&mut s, "SELECT count(*) FROM entities"), 1);
+        let user: String = s
+            .conn()
+            .query_row("SELECT name || '/' || kind FROM entities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user, "user/person");
+    }
+
+    #[test]
+    fn reader_sees_writes_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        assert!(Store::open_reader(&path).is_err());
+        let mut w = Store::open(&path).unwrap();
+        w.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
+        let mut r = Store::open_reader(&path).unwrap();
+        assert_eq!(r.list(false).unwrap().len(), 1);
+        w.insert_fact(&new("Works in Porto"), t(1)).unwrap();
+        assert_eq!(r.count_valid().unwrap(), 2);
+        assert!(matches!(
+            r.insert_fact(&new("Likes jazz"), t(2)),
+            Err(MemoryError::Db(_))
+        ));
+    }
+
+    #[test]
+    fn supersede_keeps_history() {
+        let mut s = Store::open_in_memory().unwrap();
+        let old = s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
+        let new_id = s.insert_fact(&new("Lives in Porto"), t(5)).unwrap();
+        s.conn()
+            .execute_batch(&format!(
+                "INSERT INTO entities(name, kind) VALUES ('Lisbon', 'place');
+                 INSERT INTO relations(subj_id, pred, obj_id, valid_from, fact_id)
+                 VALUES (1, 'lives_in', 2, 0, {old});"
+            ))
+            .unwrap();
+        s.supersede(old, new_id, t(10)).unwrap();
+        let f = &s.facts(&[old]).unwrap()[0];
+        assert_eq!(f.valid_to, Some(t(10)));
+        assert_eq!(f.superseded_by, Some(new_id));
+        assert_eq!(f.text, "Lives in Lisbon");
+        let ids = |v: Vec<Fact>| v.into_iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(s.list(false).unwrap()), vec![new_id]);
+        assert_eq!(ids(s.list(true).unwrap()), vec![new_id, old]);
+        assert_eq!(
+            count(
+                &mut s,
+                "SELECT count(*) FROM relations WHERE valid_to IS NULL"
+            ),
+            0
+        );
+        assert!(matches!(
+            s.supersede(old, new_id, t(11)),
+            Err(MemoryError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.supersede(new_id, 999, t(11)),
+            Err(MemoryError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn forget_erases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let wal = dir.path().join("memory.db-wal");
+        let text = "Mei keeps the spare key under the blue periwinkle pot";
+        let mut s = Store::open(&path).unwrap();
+        let keep = s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
+        let id = s.insert_fact(&new(text), t(1)).unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO facts_vec(fact_id, model, vec) VALUES (?1, 'm', zeroblob(1024))",
+                [id],
+            )
+            .unwrap();
+        checkpoint(&mut s);
+        assert!(file_has(&path, text), "sanity: text reached the main file");
+        assert!(file_has(&path, &normalize(text)));
+
+        assert_eq!(s.forget(&[id], t(5)).unwrap(), 1);
+        checkpoint(&mut s);
+        for p in [&path, &wal] {
+            assert!(!file_has(p, text), "{}", p.display());
+            assert!(!file_has(p, &normalize(text)), "{}", p.display());
+        }
+        assert!(fts_ids(&mut s, "periwinkle").is_empty());
+        assert!(s.list(false).unwrap().iter().all(|f| f.id == keep));
+        let all = s.list(true).unwrap();
+        let tomb = all.iter().find(|f| f.id == id).unwrap();
+        assert_eq!(tomb.text, "");
+        assert_eq!(tomb.forgotten, Some(t(5)));
+        assert_eq!(tomb.valid_to, Some(t(5)));
+        assert_eq!(count(&mut s, "SELECT count(*) FROM facts_vec"), 0);
+        assert_eq!(s.count_valid().unwrap(), 1);
+        assert_eq!(s.forget(&[id, 999], t(6)).unwrap(), 0);
+    }
+
+    #[test]
+    fn forget_scope() {
+        let mut s = Store::open_in_memory().unwrap();
+        let fact = |text: &str, conv: &str| NewFact {
+            source_conv: Some(conv.into()),
+            ..new(text)
+        };
+        let v1 = s
+            .insert_fact(&fact("Sam works at Acme", "c1"), t(0))
+            .unwrap();
+        let v2 = s
+            .insert_fact(&fact("Sam works at Initech", "c2"), t(1))
+            .unwrap();
+        let other = s.insert_fact(&fact("Sam likes jazz", "c3"), t(2)).unwrap();
+        s.supersede(v1, v2, t(1)).unwrap();
+        s.conn()
+            .execute_batch(&format!(
+                "INSERT INTO entities(id, name, kind) VALUES (10, 'Sam', 'person'),
+                     (11, 'Initech', 'org'), (12, 'Acme', 'org');
+                 INSERT INTO fact_entities VALUES ({v1}, 10), ({v1}, 12), ({v2}, 10),
+                     ({v2}, 11), ({other}, 10);
+                 INSERT INTO relations(subj_id, pred, obj_id, valid_from, fact_id)
+                     VALUES (10, 'works_at', 11, 1, {v2});
+                 INSERT INTO episodes(conv, started, summary) VALUES
+                     ('c2', 1, 'Talked about Sam''s job.'), ('c3', 2, 'Talked about music.');"
+            ))
+            .unwrap();
+        assert_eq!(s.forget(&[v2], t(9)).unwrap(), 2);
+        let all = s.list(true).unwrap();
+        for id in [v1, v2] {
+            let f = all.iter().find(|f| f.id == id).unwrap();
+            assert!(f.forgotten.is_some() && f.text.is_empty(), "{id}");
+        }
+        assert_eq!(s.list(false).unwrap()[0].id, other);
+        assert_eq!(count(&mut s, "SELECT count(*) FROM relations"), 0);
+        assert_eq!(
+            count(&mut s, "SELECT count(*) FROM fact_entities"),
+            1,
+            "only the kept fact's link"
+        );
+        let names: String = s
+            .conn()
+            .query_row(
+                "SELECT group_concat(name, ',') FROM (SELECT name FROM entities ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(names, "user,Sam", "orphaned Acme and Initech dropped");
+        let summaries: String = s
+            .conn()
+            .query_row(
+                "SELECT group_concat(conv || '=' || ifnull(summary, '-'), ',') FROM episodes",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(summaries, "c2=-,c3=Talked about music.");
+    }
+
+    #[test]
+    fn forget_ids_never_reused() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.insert_fact(&new("Lives in Lisbon"), t(0)).unwrap();
+        let b = s.insert_fact(&new("Works in Porto"), t(1)).unwrap();
+        s.forget(&[b], t(2)).unwrap();
+        let c = s.insert_fact(&new("Likes jazz"), t(3)).unwrap();
+        assert!(c > b);
+        s.conn()
+            .execute("DELETE FROM facts WHERE id = ?1", [c])
+            .unwrap();
+        assert!(fts_ids(&mut s, "jazz").is_empty());
+        let d = s.insert_fact(&new("Likes tea"), t(4)).unwrap();
+        assert!(d > c);
+    }
+
+    #[test]
+    fn same_text_matches_normalized() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .insert_fact(&new("The user's sister is Mei."), t(0))
+            .unwrap();
+        assert_eq!(s.same_text("the user's  sister is mei").unwrap(), Some(id));
+        assert_eq!(s.same_text("The user's sister is Mei!?").unwrap(), Some(id));
+        assert_eq!(s.same_text("The user's brother is Sam").unwrap(), None);
+        let new_id = s
+            .insert_fact(&new("The user's sister is Mei Li"), t(1))
+            .unwrap();
+        s.supersede(id, new_id, t(1)).unwrap();
+        assert_eq!(s.same_text("the user's sister is mei").unwrap(), None);
+        assert_eq!(normalize("  Hello\tWORLD \n again!! "), "hello world again");
+    }
+
+    #[test]
+    fn profile_fixed_order_and_keys() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.set_profile("people", Some("Mei (sister)"), t(0)).unwrap();
+        s.set_profile("location", Some("Lisbon"), t(1)).unwrap();
+        s.set_profile("voice", Some("calm"), t(2)).unwrap();
+        let keys = |s: &Store| {
+            s.profile()
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&s), ["location", "voice", "people"]);
+        s.set_profile("location", Some("Porto"), t(3)).unwrap();
+        assert_eq!(s.profile().unwrap()[0], ("location".into(), "Porto".into()));
+        s.set_profile("voice", None, t(4)).unwrap();
+        assert_eq!(keys(&s), ["location", "people"]);
+        for key in ["shoe", "name"] {
+            assert!(matches!(
+                s.set_profile(key, Some("x"), t(5)),
+                Err(MemoryError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn text_cap() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert!(matches!(
+            s.insert_fact(&new(&"é".repeat(FACT_MAX + 1)), t(0)),
+            Err(MemoryError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.insert_fact(&new("   "), t(0)),
+            Err(MemoryError::Invalid(_))
+        ));
+        let id = s.insert_fact(&new(&"é".repeat(FACT_MAX)), t(0)).unwrap();
+        assert_eq!(s.facts(&[id]).unwrap()[0].text.chars().count(), FACT_MAX);
+    }
+
+    #[test]
+    fn error_display_has_no_text() {
+        let mut s = Store::open_in_memory().unwrap();
+        let long = format!("Sam's secret plan {}", "x".repeat(FACT_MAX));
+        let e = s.insert_fact(&new(&long), t(0)).unwrap_err();
+        assert!(!e.to_string().contains("Sam"), "{e}");
+    }
+}
