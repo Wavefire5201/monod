@@ -97,14 +97,15 @@ const OPEN_TYPES: [&str; 34] = [
 ];
 /// Office Open XML documents, spreadsheets and slides.
 const OOXML: &str = "application/vnd.openxmlformats-officedocument.";
-/// Playlist and edit-list headers (M3U, PLS, mpv EDL, ASX, ref-ini), after an optional BOM
-/// and whitespace, ASCII case ignored: the player would fetch what they list.
-const PLAYLIST_MAGIC: [&[u8]; 5] = [
+/// Playlist and edit-list headers (M3U, PLS, mpv EDL, ASX, ref-ini, ffconcat), after an
+/// optional BOM and whitespace, ASCII case ignored: the player would fetch what they list.
+const PLAYLIST_MAGIC: [&[u8]; 6] = [
     b"#extm3u",
     b"[playlist]",
     b"# mpv edl",
     b"<asx",
     b"[reference]",
+    b"ffconcat version",
 ];
 /// Leading bytes of programs, scripts and Windows launchers.
 const EXEC_MAGIC: [&[u8]; 5] = [
@@ -253,7 +254,7 @@ pub(super) async fn blocking<T: Send + 'static>(
 }
 
 /// `p`'s file name as one speakable phrase.
-pub(super) fn name_of(p: &Path) -> Option<String> {
+fn name_of(p: &Path) -> Option<String> {
     let name = phrase(&p.file_name()?.to_string_lossy(), NAME_MAX).0;
     (!name.is_empty()).then_some(name)
 }
@@ -573,6 +574,11 @@ pub(super) fn exec_magic(head: &[u8]) -> bool {
         return true;
     }
     let lower = head.to_ascii_lowercase();
+    // An SDP session description: the player would connect to the address it names.
+    let has = |n: &[u8]| lower.windows(n.len()).any(|w| w == n);
+    if first.starts_with(b"v=0") && has(b"\nc=in ") {
+        return true;
+    }
     EXEC_MARKERS.iter().any(|m| {
         let utf16: Vec<u8> = m.bytes().flat_map(|b| [b, 0]).collect();
         [m.as_bytes(), &utf16]
@@ -1814,6 +1820,15 @@ mod tests {
             ),
             ("asx", b"<ASX version=\"3.0\"><entry/></ASX>".to_vec()),
             ("ref ini", b"[Reference]\nRef1=http://evil.org/\n".to_vec()),
+            (
+                "ffconcat",
+                b"ffconcat version 1.0\nfile 'http://10.0.0.1/a.mp4'\n".to_vec(),
+            ),
+            (
+                "sdp",
+                b"v=0\r\no=- 0 0 IN IP4 10.0.0.1\r\ns=x\r\nc=IN IP4 10.0.0.1\r\nm=video 5004 RTP/AVP 96\r\n"
+                    .to_vec(),
+            ),
         ];
         for (what, bytes) in fixtures {
             let r = rig();
@@ -1825,7 +1840,12 @@ mod tests {
             assert!(!spawned(&r), "{what}");
         }
         // Ordinary text and images still open.
-        for bytes in [&b"Buy tea."[..], b"\x89PNG\r\n\x1a\n", b""] {
+        for bytes in [
+            &b"Buy tea."[..],
+            b"\x89PNG\r\n\x1a\n",
+            b"",
+            b"v=0 of the notes\nno connection line\n",
+        ] {
             let r = rig();
             let p = r.docs.join("ok.png");
             fs::write(&p, bytes).unwrap();
