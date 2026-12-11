@@ -601,8 +601,8 @@ mod tests {
 
     #[test]
     fn latin1_and_windows_1252_are_decoded() {
-        let latin = b"Caf\xe9 na\xefve \x93q\x94 \x80 \x81";
-        let want = "Café naïve “q” € \u{81}";
+        let latin = b"d\xe9j\xe0 na\xefve \x93q\x94 \x80 \x81";
+        let want = "déjà naïve “q” € \u{81}";
         for ct in [
             "text/plain; charset=ISO-8859-1",
             "text/plain;charset=\"latin1\"",
@@ -646,13 +646,13 @@ mod tests {
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/html; charset=iso-8859-1")],
-                    b"<title>Caf\xe9</title><p>cr\xe8me br\xfbl\xe9e</p>".to_vec(),
+                    b"<title>\xc9t\xe9</title><p>cr\xe8me br\xfbl\xe9e</p>".to_vec(),
                 )
             }),
         );
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         let o = fetch(&exempt(&base), base.as_str()).await.unwrap();
-        assert_eq!(o.text, format!("Café\n{base}\n\ncrème brûlée"));
+        assert_eq!(o.text, format!("Été\n{base}\n\ncrème brûlée"));
     }
 
     #[test]

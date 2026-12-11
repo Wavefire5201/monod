@@ -896,10 +896,10 @@ mod tests {
                 .unwrap();
             assert_eq!(got.body.len(), 2 << 20, "{path}");
         }
-        let got = get_prefix(&c, &at(&base, "/hop"), 3, T, ok).await.unwrap();
+        let got = get_prefix(&c, &at(&base, "/hop"), 2, T, ok).await.unwrap();
         assert_eq!(
             (got.body.as_slice(), got.final_url),
-            (&b"hel"[..], at(&base, "/"))
+            (&b"he"[..], at(&base, "/"))
         );
         let got = get_prefix(&c, &base, 1000, T, ok).await.unwrap();
         assert_eq!(got.body, b"hello");
