@@ -271,10 +271,12 @@ mod tests {
 
     #[test]
     fn other_action_examples_skip_registered_tools() {
-        let all = "For any other action (for example sending messages, smart home, reading \
-                   files) say in one sentence that you can't, and when useful name the quickest \
-                   way the user can do it themselves.";
-        assert!(v1(&austin()).contains(all));
+        let v1 = v1(&austin());
+        let rest = "For any other action (for example sending messages, smart home) say in one \
+                    sentence that you can't, and when useful name the quickest way the user can \
+                    do it themselves.";
+        assert!(v1.contains(rest), "{v1}");
+        assert!(!v1.contains("reading files"), "{v1}");
         let p = system_prompt(&Profile::default(), &[("files", "read files")]);
         assert!(
             p.contains("For any other action (for example sending messages, smart home) say"),

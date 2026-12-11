@@ -191,6 +191,47 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Find, read, create or open files in the user's folders.",
+      "name": "files",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "find",
+              "read",
+              "write",
+              "open"
+            ],
+            "type": "string"
+          },
+          "append": {
+            "description": "For write: add to the end of an existing file.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "A path from find, or a name for write.",
+            "type": "string"
+          },
+          "query": {
+            "description": "For find: words of the file name.",
+            "type": "string"
+          },
+          "text": {
+            "description": "For write, up to 20000 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Read or set the clipboard.",
       "name": "clipboard",
       "parameters": {

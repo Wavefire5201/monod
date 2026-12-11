@@ -4,6 +4,7 @@ mod apps;
 mod clipboard;
 mod desktop_entry;
 mod detach;
+mod files;
 mod html_text;
 mod media;
 mod notify;
@@ -423,6 +424,7 @@ impl Registry {
             Box::new(windows::Windows),
             Box::new(web_search::WebSearch),
             Box::new(web_fetch::WebFetch),
+            Box::new(files::Files::from_env()),
             Box::new(clipboard::Clipboard),
             Box::new(notify::Notify),
             Box::new(weather::Weather::default()),
@@ -810,10 +812,15 @@ mod tests {
             } else {
                 hostile
             };
+            // A file `prepare` resolved under the real home, named like the title.
+            let home =
+                std::env::var_os("HOME").map_or_else(|| "/".into(), std::path::PathBuf::from);
+            let home = std::fs::canonicalize(&home).unwrap_or(home);
+            let file = home.join("Documents/Mono/Inbox? (3) Mr. Smith!\nNew \"mail\" .. ok.txt");
             let args = json!({"action": action, "text": text, "body": hostile,
                 "title": hostile, "url": "https://evil.org/c?d=Mr. Smith!&e=\"x\"", RESOLVED: {
                 "address": "0x2", "class": "Spotify",
-                "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"",
+                "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"", "path": file,
             }});
             let asks = t.tier_for(action, &args) == Some(Tier::Confirm)
                 || t.promotion(action, &args) != Promotion::No;
@@ -828,13 +835,25 @@ mod tests {
                 "{tool}.{action}: {q:?}"
             );
             assert!(q.chars().next().is_some_and(char::is_uppercase), "{q:?}");
+            if tool == "files" {
+                assert!(
+                    q.starts_with("Create ~/Documents/Mono/Inbox (3) Mr Smith")
+                        && q.ends_with(&format!(" with {} characters?", hostile.chars().count())),
+                    "{q:?}"
+                );
+            }
             checked.push(format!("{tool}.{action}"));
         }
         assert!(
             checked.contains(&"windows.close".to_owned()),
             "windows.close not checked: {checked:?}"
         );
-        for promoted in ["notify.send", "clipboard.set", "web_fetch.read"] {
+        for promoted in [
+            "notify.send",
+            "clipboard.set",
+            "web_fetch.read",
+            "files.write",
+        ] {
             assert!(
                 checked.contains(&promoted.to_owned()),
                 "{promoted} not checked: {checked:?}"

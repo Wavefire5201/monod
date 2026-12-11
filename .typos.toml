@@ -1,2 +1,6 @@
 [files]
 extend-exclude = ["Cargo.lock", ".superpowers/"]
+
+[default.extend-words]
+# O_WRONLY, the open(2) flag.
+WRONLY = "WRONLY"
