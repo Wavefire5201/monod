@@ -884,6 +884,32 @@ async fn transport_errors_are_not_attempts() {
     assert_eq!(cloud.requests().len(), 2, "backing off");
 }
 
+/// Final review: a 4xx other than 408 and 429 is the request's fault, so it is an attempt.
+#[tokio::test]
+async fn client_errors_are_attempts() {
+    let cloud = Fake::start_seq(vec![Script::text(&["A nurse, nice."]), Script::status(400)]).await;
+    let llm = format!(
+        "[llm]\norder = [\"cloud\"]\n\n[llm.cloud]\nurl = \"{}\"\nmodel = \"luna\"\nslots = false\n",
+        cloud.base_url()
+    );
+    let d = spawn_two(&llm, &cloud);
+    tell_and_end(&d).await;
+    assert!(
+        until(Duration::from_secs(3), || jobs(&d)
+            .first()
+            .is_some_and(|j| j.attempts == 1 || j.transport_fails == 1))
+        .await
+    );
+    let j = &jobs(&d)[0];
+    assert_eq!(
+        (j.attempts, j.starts, j.transport_fails),
+        (1, 0, 0),
+        "{j:?}"
+    );
+    assert_eq!(j.last_error.as_deref(), Some("status 400"));
+    assert!(j.has_payload && !j.dead);
+}
+
 /// Fix round 1: a write that kills monod every time is counted after 3 unfinished calls.
 #[tokio::test]
 async fn crash_loop_counts_an_attempt() {

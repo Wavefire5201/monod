@@ -142,7 +142,7 @@ pub struct JobStatus {
     pub attempts: u32,
     /// Calls begun since the last one that finished.
     pub starts: u32,
-    /// Transport failures in a row (refused, 429, 5xx, timeout); never attempts.
+    /// Transport failures in a row (refused, 408, 429, 5xx, timeout); never attempts.
     pub transport_fails: u32,
     /// When the current run of transport failures began.
     pub failing_since: Option<Timestamp>,
@@ -985,7 +985,8 @@ impl Store {
         Ok(())
     }
 
-    /// Records a transport failure of job `id` (refused, 429, 5xx, timeout): not an attempt.
+    /// Records a transport failure of job `id` (refused, 408, 429, 5xx, timeout): not an
+    /// attempt.
     /// The next try waits 60 s, doubling per failure in a row up to 1 h. After
     /// [`TRANSPORT_GIVE_UP`] of failures in a row the job is given up: its transcript is
     /// cleared and `err` kept.

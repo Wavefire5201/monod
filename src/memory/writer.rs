@@ -1623,8 +1623,8 @@ async fn call(
     }
 }
 
-/// Records a transport failure of job `id` (refused, 429, 5xx, timeout): backed off, never
-/// counted as an attempt.
+/// Records a transport failure of job `id` (refused, 408, 429, 5xx, timeout): backed off,
+/// never counted as an attempt.
 async fn transport(w: &WriterCtx, id: i64, provider: &str, err: String) -> Step {
     tracing::info!(job = id, provider, error = %err, "memory write couldn't reach the model");
     let now = Timestamp::now();
@@ -1695,6 +1695,12 @@ async fn write(
             tracing::info!(job = id, provider, error = %reason(&e), "memory: local write failed; trying the next provider");
             end_call(w, id).await;
             return Step::FirstDown;
+        }
+        // The request's own fault: retrying it unchanged won't help, so it is an attempt.
+        Err(Cut::Failed(e @ LlmError::Status(400..=499, _), _))
+            if !matches!(e, LlmError::Status(408 | 429, _)) =>
+        {
+            return fail(w, id, provider, reason(&e)).await;
         }
         Err(Cut::Failed(e, _)) => return transport(w, id, provider, reason(&e)).await,
     };
