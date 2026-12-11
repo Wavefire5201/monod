@@ -12,6 +12,7 @@ use super::{
     PrepFuture, RESOLVED, Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema,
 };
 use crate::hypr::{HClient, lua_address};
+use crate::text::quoted;
 
 /// Minimum normalised score for a window to match.
 const MIN_SCORE: f32 = 0.5;
@@ -163,21 +164,9 @@ fn best<'a>(clients: &'a [HClient], query: &str) -> Option<&'a HClient> {
     pick(|c| [&c.class, &c.initial_class]).or_else(|| pick(|c| [&c.title, ""]))
 }
 
-/// `s` as one quotable phrase: no quotes, sentence marks or line breaks, at most `max` chars.
-pub(super) fn phrase(s: &str, max: usize) -> String {
-    let mut flat: String = s
-        .chars()
-        .map(|c| if matches!(c, '"' | '?' | '!') { ' ' } else { c })
-        .collect();
-    // Clean, then drop sentence ends, until stable: "a.. b" and "a.\nb" both need a second pass.
-    let flat = loop {
-        flat = clean(&flat);
-        if !flat.contains(". ") {
-            break flat;
-        }
-        flat = flat.replace(". ", " ");
-    };
-    flat.chars().take(max).collect::<String>().trim().to_owned()
+/// A window class as bare words for a question (no quotes, never an ellipsis).
+fn quoted_class(class: &str) -> String {
+    crate::text::phrase(class, TITLE_MAX).0
 }
 
 /// The `list` text: up to [`LIST_MAX`] `class — title (workspace N)` lines, most recent first
@@ -305,15 +294,13 @@ impl Tool for Windows {
         let Some(t) = resolved(args) else {
             return "Close that window?".into();
         };
-        let class = phrase(&t.class, TITLE_MAX);
-        let what = if class.is_empty() {
-            "the window".to_owned()
-        } else {
-            format!("the {class} window")
+        let what = match quoted_class(&t.class) {
+            c if c.is_empty() => "the window".to_owned(),
+            c => format!("the {c} window"),
         };
-        match phrase(&t.title, TITLE_MAX) {
-            title if title.is_empty() => format!("Close {what}?"),
-            title => format!("Close {what} \"{title}\"?"),
+        match quoted(&t.title, TITLE_MAX) {
+            None => format!("Close {what}?"),
+            Some(title) => format!("Close {what} {title}?"),
         }
     }
 
@@ -717,7 +704,7 @@ mod tests {
         let q = Windows.confirm_question(&p);
         let body = &q[..q.len() - 1];
         assert!(
-            q.starts_with("Close the Mail app window \"") && q.ends_with("\"?"),
+            q.starts_with("Close the Mail app window \"") && q.ends_with("…\" and more?"),
             "{q}"
         );
         assert!(
@@ -725,7 +712,7 @@ mod tests {
             "{q}"
         );
         let title = body.split('"').nth(1).unwrap();
-        assert!(title.chars().count() <= 60, "{title}");
+        assert!(title.chars().count() <= 61, "{title}");
         assert_eq!(
             Windows.confirm_question(&json!({"action": "close"})),
             "Close that window?"
@@ -887,16 +874,6 @@ mod tests {
             Windows.label(&json!({"action": "close"})),
             "Closing a window"
         );
-    }
-
-    #[test]
-    fn phrase_leaves_no_sentence_end() {
-        for s in ["a.. b", "a.\nb", "Mr. Smith? \"x\"! y", ". . a"] {
-            let p = phrase(s, 60);
-            assert!(!p.contains(". ") && !p.contains('"'), "{s:?} -> {p:?}");
-            assert!(!p.contains(['?', '!', '\n']), "{s:?} -> {p:?}");
-        }
-        assert_eq!(phrase(&"ab ".repeat(40), 10), "ab ab ab a");
     }
 
     #[test]

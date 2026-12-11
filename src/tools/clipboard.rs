@@ -7,9 +7,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::detach::spawn_detached;
-use super::windows::phrase;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
 use crate::safety::Promotion;
+use crate::text::quoted;
 
 /// Most characters `set` takes.
 const SET_MAX: usize = 2000;
@@ -76,6 +76,10 @@ async fn set(ctx: &ToolCtx, text: Option<String>) -> Result<ToolOutput, ToolErro
     let Some(text) = text.filter(|t| !t.is_empty()) else {
         return bad("`set` needs `text`");
     };
+    // A NUL can't go in argv.
+    if text.contains('\0') {
+        return bad("`text` can't contain a NUL character");
+    }
     if text.chars().count() > SET_MAX {
         return bad("`text` is over 2000 characters");
     }
@@ -136,9 +140,9 @@ impl Tool for Clipboard {
 
     fn confirm_question(&self, args: &Value) -> String {
         let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
-        match phrase(text, QUOTE_MAX) {
-            q if q.is_empty() => "Copy that to the clipboard?".into(),
-            q => format!("Copy \"{q}\" to the clipboard?"),
+        match quoted(text, QUOTE_MAX) {
+            None => "Copy that to the clipboard?".into(),
+            Some(q) => format!("Copy {q} to the clipboard?"),
         }
     }
 
@@ -301,6 +305,22 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn text_read_times_out_at_two_seconds() {
+        let f = Rc::new(FakeRunner::new());
+        f.script_when("wl-paste", "--list-types", ok("text/plain\n"));
+        f.script_hang("wl-paste", "--type");
+        let ctx = test_ctx(f.clone());
+        let t0 = tokio::time::Instant::now();
+        let e = Clipboard
+            .call(json!({"action": "get"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e, ToolError::Timeout);
+        assert_eq!(t0.elapsed(), Duration::from_secs(2));
+        assert_eq!(f.calls().len(), 2);
+    }
+
     const HEAD: [&str; 7] = [
         "systemd-run",
         "--user",
@@ -353,6 +373,7 @@ mod tests {
             json!({"action": "set"}),
             json!({"action": "set", "text": ""}),
             json!({"action": "set", "text": big}),
+            json!({"action": "set", "text": "a\u{0}b"}),
             json!({"action": "paste", "text": "x"}),
             json!({"action": "set", "text": "x", "mime": "image/png"}),
         ] {
@@ -402,11 +423,12 @@ mod tests {
             !inner.contains(['"', '?', '!', '\n', '\u{7}']) && !inner.contains(". "),
             "{q:?}"
         );
-        let long =
-            Clipboard.confirm_question(&json!({"action": "set", "text": "word ".repeat(100)}));
-        assert!(
-            long.chars().count() <= 60 + "Copy \"\" to the clipboard?".len(),
-            "{long}"
+        assert_eq!(
+            Clipboard.confirm_question(&json!({"action": "set", "text": "word ".repeat(100)})),
+            format!(
+                "Copy \"{}…\" and more to the clipboard?",
+                "word ".repeat(12).trim_end()
+            )
         );
         for q in [
             Clipboard.confirm_question(&json!({"action": "set", "text": "\"?!\""})),

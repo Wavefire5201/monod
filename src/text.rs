@@ -83,6 +83,44 @@ pub(crate) fn single_line(s: &str, max: usize) -> String {
         .to_string()
 }
 
+/// `s` as one quotable phrase: no quotes, sentence marks or line breaks, at most `max` chars,
+/// ending in "…" when cut. The flag says whether it was cut.
+pub(crate) fn phrase(s: &str, max: usize) -> (String, bool) {
+    let mut flat: String = s
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '?' | '!') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    // Collapse, then drop sentence ends, until stable: "a.. b" and "a.\nb" need a second pass.
+    let flat = loop {
+        flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !flat.contains(". ") {
+            break flat;
+        }
+        flat = flat.replace(". ", " ");
+    };
+    if flat.chars().count() <= max {
+        return (flat, false);
+    }
+    let cut: String = flat.chars().take(max).collect();
+    (format!("{}…", cut.trim_end()), true)
+}
+
+/// `s` as a quoted phrase for a confirm question (`"first words…" and more` when cut), or
+/// `None` when nothing speakable is left.
+pub(crate) fn quoted(s: &str, max: usize) -> Option<String> {
+    match phrase(s, max) {
+        (p, _) if p.is_empty() => None,
+        (p, false) => Some(format!("\"{p}\"")),
+        (p, true) => Some(format!("\"{p}\" and more")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +156,32 @@ mod tests {
     fn single_line_sanitises() {
         assert_eq!(single_line("a<b>\n\tc\u{7}d   e", 100), "a b c d e");
         assert_eq!(single_line("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn phrase_leaves_no_sentence_end() {
+        for s in ["a.. b", "a.\nb", "Mr. Smith? \"x\"! y", ". . a", "a\u{7}b"] {
+            let (p, cut) = phrase(s, 60);
+            assert!(
+                !cut && !p.contains(". ") && !p.contains('"'),
+                "{s:?} -> {p:?}"
+            );
+            assert!(!p.contains(['?', '!', '\n', '\u{7}']), "{s:?} -> {p:?}");
+        }
+        assert_eq!(
+            phrase(&"ab ".repeat(40), 10),
+            ("ab ab ab a…".to_owned(), true)
+        );
+        assert_eq!(phrase("exactly", 7), ("exactly".to_owned(), false));
+    }
+
+    #[test]
+    fn quoted_marks_a_cut() {
+        assert_eq!(quoted("hi", 60).as_deref(), Some("\"hi\""));
+        assert_eq!(
+            quoted(&"word ".repeat(40), 12).as_deref(),
+            Some("\"word word wo…\" and more")
+        );
+        assert_eq!(quoted("\"?!\"", 60), None);
     }
 }

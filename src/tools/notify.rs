@@ -6,10 +6,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::windows::phrase;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
 use crate::safety::Promotion;
-use crate::text::single_line;
+use crate::text::{quoted, single_line};
 
 /// Longest title, in characters.
 const TITLE_MAX: usize = 80;
@@ -45,6 +44,10 @@ struct Args {
 fn parse(args: Value) -> Result<(String, String), ToolError> {
     let a: Args = serde_json::from_value(args).map_err(|e| ToolError::BadArgs(e.to_string()))?;
     let bad = |m: &str| Err(ToolError::BadArgs(m.into()));
+    // A NUL can't go in argv.
+    if a.body.contains('\0') || a.title.as_deref().is_some_and(|t| t.contains('\0')) {
+        return bad("text can't contain a NUL character");
+    }
     if a.body.trim().is_empty() {
         return bad("`body` is empty");
     }
@@ -97,9 +100,9 @@ impl Tool for Notify {
 
     fn confirm_question(&self, args: &Value) -> String {
         let body = args.get("body").and_then(Value::as_str).unwrap_or_default();
-        match phrase(body, QUOTE_MAX) {
-            q if q.is_empty() => "Show a notification?".into(),
-            q => format!("Show a notification saying \"{q}\"?"),
+        match quoted(body, QUOTE_MAX) {
+            None => "Show a notification?".into(),
+            Some(q) => format!("Show a notification saying {q}?"),
         }
     }
 
@@ -256,6 +259,8 @@ mod tests {
             json!({"action": "send", "body": long(301)}),
             json!({"action": "send", "title": long(81), "body": "x"}),
             json!({"action": "send", "body": ""}),
+            json!({"action": "send", "body": "a\u{0}b"}),
+            json!({"action": "send", "title": "a\u{0}", "body": "x"}),
             json!({"action": "send", "body": " \n "}),
             json!({"action": "send"}),
             json!({"action": "shout", "body": "x"}),
@@ -323,11 +328,14 @@ mod tests {
             Notify.confirm_question(&json!({"action": "send", "body": "Tea is ready"})),
             "Show a notification saying \"Tea is ready\"?"
         );
+        // 60 chars of "word " cut at a word edge, then the ellipsis and " and more".
         let long = json!({"action": "send", "body": "word ".repeat(40)});
-        let q = Notify.confirm_question(&long);
-        assert!(
-            q.chars().count() <= 60 + "Show a notification saying \"\"?".len(),
-            "{q}"
+        assert_eq!(
+            Notify.confirm_question(&long),
+            format!(
+                "Show a notification saying \"{}…\" and more?",
+                "word ".repeat(12).trim_end()
+            )
         );
         let hostile =
             json!({"action": "send", "body": "Hi \"you\"? Yes! Mr. Smith.\n.. next\u{7}"});
@@ -343,6 +351,11 @@ mod tests {
         assert_eq!(
             Notify.confirm_question(&json!({"action": "send", "body": "\"?!\""})),
             "Show a notification?"
+        );
+        let cut = Notify.confirm_question(&json!({"action": "send", "body": "a. ".repeat(80)}));
+        assert!(
+            cut.ends_with("…\" and more?") && !cut[..cut.len() - 1].contains(['?', '!']),
+            "{cut}"
         );
         assert_eq!(Notify.confirm_question(&json!({})), "Show a notification?");
     }
