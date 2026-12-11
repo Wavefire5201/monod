@@ -345,6 +345,7 @@ async fn run_checks() -> Vec<(String, Check)> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     match reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(1))
         .build()
     {

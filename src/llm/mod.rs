@@ -78,13 +78,16 @@ pub struct Client {
 }
 
 impl Client {
-    /// Builds the client (2 s connect timeout, rustls with ring).
+    /// Builds the client (2 s connect timeout, no proxy, rustls with ring). `ToolCtx.http` is
+    /// this client too.
     ///
     /// # Errors
     /// The TLS backend failed to initialise.
     pub fn new() -> Result<Self, LlmError> {
         install_crypto();
+        // No proxy: model servers are local, and a proxy env var must not reroute them.
         let http = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(2))
             .build()
             .map_err(http_err)?;

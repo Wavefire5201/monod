@@ -802,7 +802,8 @@ mod tests {
         assert_eq!(e, ToolError::Timeout);
     }
 
-    /// Re-runs itself in a child with every proxy variable pointing at a recording listener:
+    /// Re-runs itself in a child with every proxy variable pointing at a recording listener
+    /// (covering `net` and the shared `ToolCtx.http`/model client):
     /// reqwest reads proxy settings from the environment, and tests can't set it in-process.
     #[tokio::test]
     async fn proxy_ignored() {
@@ -810,7 +811,10 @@ mod tests {
             let (f, base) = serve().await;
             let c = ctx(exempt(&base));
             assert_eq!(get_capped(&c, &base, 1000, T).await.unwrap().body, b"hello");
-            assert_eq!(f.seen.lock().unwrap().len(), 1);
+            // The shared client (the model client's) goes direct too.
+            let r = c.http.get(base.clone()).send().await.unwrap();
+            assert_eq!(r.text().await.unwrap(), "hello");
+            assert_eq!(f.seen.lock().unwrap().len(), 2);
             return;
         }
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
