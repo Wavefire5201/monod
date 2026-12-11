@@ -23,9 +23,10 @@ fn main() -> ExitCode {
         Some("announce") => announce(std::env::args().skip(2).collect()),
         Some("ask") => ask(&std::env::args().skip(2).collect::<Vec<_>>().join(" ")),
         Some("doctor") => doctor(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("memory") => memory(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             eprintln!(
-                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | --version"
+                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | memory fetch-model | --version"
             );
             ExitCode::from(2)
         }
@@ -284,6 +285,64 @@ fn doctor(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// `memory fetch-model`.
+fn memory(args: &[String]) -> ExitCode {
+    if args.len() != 1 || args[0] != "fetch-model" {
+        eprintln!("usage: monoctl memory fetch-model");
+        return ExitCode::from(2);
+    }
+    match fetch_model() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("monoctl: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Downloads the embedding model at its pinned revision and verifies every file. This is the
+/// only download path: monod never fetches it. Does nothing when the files are already there
+/// and verified.
+fn fetch_model() -> Result<(), String> {
+    use mono::memory::embed::{HF_BASE, POTION, fetch_model, model_dir, model_verified};
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let dir = model_dir(&paths, POTION.name);
+    let print = || {
+        for f in POTION.files {
+            println!("{:>10}  {}", f.size, f.name);
+        }
+    };
+    if model_verified(&dir, &POTION).map_err(|e| e.to_string())? {
+        println!("{} already present in {}", POTION.name, dir.display());
+        print();
+        println!("ok");
+        return Ok(());
+    }
+    mono::llm::install_crypto();
+    // Its own client: redirects to the CDN, and a read timeout instead of a total one.
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
+    let base = reqwest::Url::parse(HF_BASE).map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "cannot start the async runtime".to_owned())?;
+    println!(
+        "fetching {} at {} into {}",
+        POTION.repo,
+        POTION.revision,
+        dir.display()
+    );
+    rt.block_on(fetch_model(&http, &base, &dir, &POTION))
+        .map_err(|e| e.to_string())?;
+    print();
+    println!("ok");
+    Ok(())
 }
 
 /// One doctor line's verdict; the text never contains a key.
