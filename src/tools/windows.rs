@@ -127,8 +127,14 @@ fn usable(c: &HClient) -> bool {
     c.mapped && !c.hidden && lua_address(&c.address).is_some()
 }
 
-/// The best match for `query` over class, initial class and title, scoring at least
-/// [`MIN_SCORE`] of the query's own score; ties go to the most recently focused.
+/// Recency rank: most recently focused first; never focused (`focusHistoryID` -1) last.
+fn recency(c: &HClient) -> (bool, i64) {
+    (c.focus_history_id < 0, c.focus_history_id)
+}
+
+/// The best match for `query`, scoring at least [`MIN_SCORE`] of the query's own score.
+/// Class and initial class come first; titles count only when no class matches. Ties go to
+/// the most recently focused.
 fn best<'a>(clients: &'a [HClient], query: &str) -> Option<&'a HClient> {
     let pat = Pattern::new(
         query,
@@ -143,25 +149,18 @@ fn best<'a>(clients: &'a [HClient], query: &str) -> Option<&'a HClient> {
     if ceiling == 0 {
         return None;
     }
-    let (c, raw) = clients
-        .iter()
-        .filter(|c| usable(c))
-        .map(|c| {
-            let raw = [&c.class, &c.initial_class, &c.title]
-                .into_iter()
-                .map(|h| score(h))
-                .max()
-                .unwrap_or(0);
-            (c, raw)
-        })
-        .filter(|(_, raw)| *raw > 0)
-        .min_by(|(a, ra), (b, rb)| {
-            rb.cmp(ra)
-                .then_with(|| a.focus_history_id.cmp(&b.focus_history_id))
-        })?;
     #[allow(clippy::cast_precision_loss)]
-    let norm = raw as f32 / ceiling as f32;
-    (norm >= MIN_SCORE).then_some(c)
+    let strong = |raw: u32| raw as f32 / ceiling as f32 >= MIN_SCORE;
+    let usable: Vec<&HClient> = clients.iter().filter(|c| usable(c)).collect();
+    let mut pick = |field: fn(&HClient) -> [&str; 2]| {
+        usable
+            .iter()
+            .map(|c| (*c, field(c).into_iter().map(&mut score).max().unwrap_or(0)))
+            .filter(|(_, raw)| strong(*raw))
+            .min_by(|(a, ra), (b, rb)| rb.cmp(ra).then_with(|| recency(a).cmp(&recency(b))))
+            .map(|(c, _)| c)
+    };
+    pick(|c| [&c.class, &c.initial_class]).or_else(|| pick(|c| [&c.title, ""]))
 }
 
 /// `s` as one quotable phrase: no quotes, sentence marks or line breaks, at most `max` chars.
@@ -178,13 +177,14 @@ fn phrase(s: &str, max: usize) -> String {
         .to_owned()
 }
 
-/// The `list` text: up to [`LIST_MAX`] `class — title (workspace N)` lines, most recent first.
+/// The `list` text: up to [`LIST_MAX`] `class — title (workspace N)` lines, most recent first
+/// and never-focused windows last.
 fn list_text(mut clients: Vec<HClient>) -> String {
     clients.retain(usable);
     if clients.is_empty() {
         return "No windows are open.".into();
     }
-    clients.sort_by_key(|c| c.focus_history_id);
+    clients.sort_by_key(recency);
     clients
         .iter()
         .take(LIST_MAX)
@@ -556,6 +556,58 @@ mod tests {
         assert_eq!(
             r.dispatches(),
             ["/dispatch hl.dsp.focus({ window = \"address:0x8\" })"]
+        );
+    }
+
+    /// A never-focused window (`focusHistoryID` -1) ranks after every focused one.
+    #[tokio::test]
+    async fn never_focused_sorts_last() {
+        let c = json!([
+            client("0x7", "kitty", "one", 1, -1),
+            client("0x8", "kitty", "two", 2, 3),
+            client("0x9", "foot", "three", 3, 0),
+        ]);
+        let r = rig(&c);
+        r.run(json!({"action": "focus", "window": "kitty"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.dispatches(),
+            ["/dispatch hl.dsp.focus({ window = \"address:0x8\" })"]
+        );
+        let o = rig(&c).run(json!({"action": "list"})).await.unwrap();
+        let classes: Vec<&str> = o
+            .text
+            .lines()
+            .map(|l| l.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(classes, ["foot", "kitty", "kitty"]);
+        assert!(o.text.lines().last().unwrap().contains("one"), "{}", o.text);
+    }
+
+    /// A class match wins over a title match; titles count only when no class matches.
+    #[tokio::test]
+    async fn class_beats_title() {
+        let tab = client("0x3", "brave-browser", "Spotify – Web Player", 1, 0);
+        let r = rig(&json!([client("0x1", "kitty", "shell", 1, 1), tab.clone()]));
+        r.run(json!({"action": "focus", "window": "spotify"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.dispatches(),
+            ["/dispatch hl.dsp.focus({ window = \"address:0x3\" })"]
+        );
+
+        // The app's class is a weaker raw match than the tab's title word, yet it wins.
+        let mut app = client("0x2", "com.spotify.Client", "Placeholder Song", 2, 5);
+        app["initialClass"] = json!("spotify-launcher");
+        let r = rig(&json!([tab, app]));
+        r.run(json!({"action": "focus", "window": "spotify"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.dispatches(),
+            ["/dispatch hl.dsp.focus({ window = \"address:0x2\" })"]
         );
     }
 
