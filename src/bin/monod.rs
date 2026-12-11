@@ -10,7 +10,7 @@ use mono::config::{Config, Paths, ScreenMode};
 use mono::handler::ConversationManager;
 use mono::hypr::Hypr;
 use mono::llm::{Client, Router};
-use mono::server::serve;
+use mono::server::{lock, serve};
 use mono::state::State;
 use mono::tools::{
     Apps, CmdOutput, CommandRunner, EchoAct, EchoConfirm, EchoPage, EchoScreen, FakeRunner,
@@ -49,6 +49,11 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
+    // The lock first: a second instance must exit before it touches anything of the first's.
+    let lock = match lock(&paths) {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
     // Screenshots and a browser unit a crashed run left behind, whether or not `screen` is
     // offered now; this process owns no browser yet.
     mono::tools::sweep_screenshots(&paths);
@@ -64,7 +69,7 @@ async fn main() -> ExitCode {
     let state = Rc::new(State::new(config, paths).with_slot_flag(agent.router.slot_flag()));
     let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();
-    let result = local.run_until(serve(state, manager.clone())).await;
+    let result = local.run_until(serve(lock, state, manager.clone())).await;
     local.run_until(manager.shutdown(DRAIN)).await;
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -1486,8 +1486,41 @@ async fn untainted_act_runs() {
 async fn startup_stops_a_leftover_browser() {
     let fake = Fake::start(Script::text(&["Hi."])).await;
     let d = spawn(&fake, 5.0);
-    let _c = Client::connect(&d.sock()).await;
+    let mut c = Client::connect(&d.sock()).await;
+    c.send(&ClientMsg::Status).await;
+    assert!(matches!(c.recv().await, ServerMsg::Status(_)));
     assert_eq!(d.raw_runner_log(), [STARTUP_STOP]);
+}
+
+#[tokio::test]
+async fn a_second_instance_touches_nothing_before_the_lock() {
+    let fake = Fake::start(Script::text(&["Hi."])).await;
+    let d = spawn(&fake, 5.0);
+    let p = d.dir.path();
+    // The running daemon's screenshot in flight, and a second monod with its own log.
+    let shot = p.join("run/mono/screen-7.jpg");
+    std::fs::write(&shot, b"jpeg").unwrap();
+    let log = p.join("second.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_monod"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", p.join("home"))
+        .env("XDG_RUNTIME_DIR", p.join("run"))
+        .env("XDG_CONFIG_HOME", p.join("config"))
+        .env("XDG_STATE_HOME", p.join("state"))
+        .env("XDG_CACHE_HOME", p.join("cache"))
+        .env("MONO_FAKE_RUNNER", "1")
+        .env("MONO_FAKE_RUNNER_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("monod is already running"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!log.exists(), "{}", std::fs::read_to_string(&log).unwrap());
+    assert!(shot.exists());
 }
 
 #[tokio::test]

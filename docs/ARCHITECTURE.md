@@ -168,7 +168,7 @@ over CDP. `monod` itself writes no CDP code.
 - **Session:** the first `read` checks `systemctl --user is-active mono-browser`. A unit this
   `monod` started is reused. One it didn't start (left by a crashed run) is stopped first, since
   its Brave points at a proxy port that no longer exists; `monod` also stops any `mono-browser`
-  at startup, and `StopPropagatedFrom=mono.service` stops it (never restarts it) with the daemon. If the CDP port still answers, the
+  at startup, once it holds the socket lock, and `StopPropagatedFrom=mono.service` stops it (never restarts it) with the daemon. If the CDP port still answers, the
   session refuses ("the browser port is busy") rather than attach to a browser that isn't ours.
   It also refuses below 4 GB `MemAvailable`. Then it starts the proxy, prepares the profile,
   starts the unit and waits up to 5 s for the port. Five idle minutes (`[browser] idle`) after
