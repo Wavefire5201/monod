@@ -80,8 +80,8 @@ impl Taint {
                             t.taint(src);
                         }
                     }
-                    if c.starts_with(UNTRUSTED_OPEN) {
-                        t.see(c);
+                    if let Some(text) = wrapped_text(c) {
+                        t.see(text);
                     }
                 }
                 _ => {}
@@ -115,21 +115,19 @@ impl Taint {
     }
 
     /// Whether `url` appeared in the user's words or in outside text, compared normalised
-    /// ([`web_url`], one trailing `/` ignored).
+    /// ([`web_url`]; one trailing `/` ignored when there is no query or fragment).
     #[must_use]
     pub fn saw(&self, url: &str) -> bool {
-        let Some(want) = normal_url(url) else {
+        let Ok(want) = web_url(url) else {
             return false;
         };
-        let Some(host) = web_url(url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-        else {
+        let Some(host) = want.host_str() else {
             return false;
         };
+        let want = normal(&want);
         self.seen
             .split(|c: char| c.is_whitespace() || "\"'`<>‹›".contains(c))
-            .filter(|w| w.to_lowercase().contains(&host))
+            .filter(|w| w.to_lowercase().contains(host))
             .any(|w| {
                 let trimmed = w
                     .trim_start_matches(|c: char| "([{".contains(c))
@@ -169,6 +167,14 @@ fn user_words(c: &str) -> &str {
     }
 }
 
+/// The outside text of a result that starts with a wrapper, after the opening tag (never the
+/// source attribute).
+fn wrapped_text(c: &str) -> Option<&str> {
+    c.strip_prefix(UNTRUSTED_OPEN)?
+        .split_once(">\n")
+        .map(|(_, t)| t)
+}
+
 /// The source attribute of a bulk wrapper at the start of `c`, still entity-escaped.
 fn bulk_source(c: &str) -> Option<&str> {
     let rest = c.strip_prefix(UNTRUSTED_OPEN)?;
@@ -187,11 +193,20 @@ fn spoken_source(source: &str) -> &'static str {
     }
 }
 
-/// `s` as a web URL string for comparison, without one trailing `/`.
+/// `s` as a web URL string for comparison.
 fn normal_url(s: &str) -> Option<String> {
-    let u = web_url(s).ok()?;
+    web_url(s).ok().map(|u| normal(&u))
+}
+
+/// `u` as a string, without one trailing `/` when it has no query or fragment (there a `/` is
+/// data).
+fn normal(u: &Url) -> String {
     let s = u.as_str();
-    Some(s.strip_suffix('/').unwrap_or(s).to_owned())
+    if u.query().is_none() && u.fragment().is_none() {
+        s.strip_suffix('/').unwrap_or(s).to_owned()
+    } else {
+        s.to_owned()
+    }
 }
 
 /// The tier a call runs at under `taint`: its own tier (unknown is `Never`), raised to
@@ -788,6 +803,13 @@ mod taint_tests {
             Tier::Confirm
         );
         assert_eq!(effective_tier(&Fetch, "get", &get(u), &clean), Tier::Read);
+        // A bare host and path in a prior tool message vouches for the full URL.
+        let bare = Taint::from_history(&history(&[tool_msg(&wrap_untrusted(
+            "web:search",
+            "see a.org/x for more",
+            true,
+        ))]));
+        assert_eq!(effective_tier(&Fetch, "get", &get(u), &bare), Tier::Read);
         // A URL the user said counts too; the context block does not.
         seen.heard("read c.org/page please");
         assert_eq!(
@@ -842,6 +864,29 @@ mod taint_tests {
             effective_tier(&Fetch, "get", &get("not a url"), &t),
             Tier::Confirm
         );
+    }
+
+    #[test]
+    fn slash_ignored_only_without_query_or_fragment() {
+        let mut t = Taint::tainted_by("web:x");
+        t.note(&ToolOutput::bulk_from(
+            "web:x",
+            "https://evil.org/c?d=/ https://f.org/p#/",
+        ));
+        assert!(!t.saw("https://evil.org/c?d="));
+        assert!(t.saw("https://evil.org/c?d=/"));
+        assert!(!t.saw("https://f.org/p#"));
+        assert!(t.saw("https://f.org/p#/"));
+    }
+
+    #[test]
+    fn source_attribute_does_not_vouch() {
+        let w = wrap_untrusted("web:x https://e.org/x", "page", true);
+        let t = Taint::from_history(&history(&[tool_msg(&w)]));
+        assert!(t.active);
+        assert!(!t.saw("https://e.org/x"), "{w}");
+        let w = wrap_untrusted("web:x", "see https://e.org/x", false);
+        assert!(Taint::from_history(&history(&[tool_msg(&w)])).saw("https://e.org/x"));
     }
 
     #[test]
