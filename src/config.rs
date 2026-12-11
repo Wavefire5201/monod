@@ -78,6 +78,8 @@ pub struct Config {
     pub search: Search,
     /// Memory store.
     pub memory: MemoryConfig,
+    /// The agent browser.
+    pub browser: Browser,
     /// Test-only overrides; undocumented.
     pub test: TestOverrides,
 }
@@ -257,6 +259,35 @@ pub struct Search {
     pub searxng_url: Option<Url>,
 }
 
+/// `[browser]`: the agent profile's headless Brave and the `agent-browser` CLI driving it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Browser {
+    /// The `agent-browser` program.
+    pub agent_browser: String,
+    /// The browser started for the agent profile.
+    pub engine: PathBuf,
+    /// Its CDP port on `127.0.0.1`.
+    pub cdp_port: u16,
+    /// Idle time after which the session closes (`"5m"`, `"90s"`).
+    #[serde(deserialize_with = "duration")]
+    pub idle: Duration,
+    /// Show the browser window instead of running headless.
+    pub headed: bool,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            agent_browser: "agent-browser".into(),
+            engine: PathBuf::from("/usr/bin/brave"),
+            cdp_port: 9333,
+            idle: Duration::from_secs(300),
+            headed: false,
+        }
+    }
+}
+
 /// `[memory]`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -364,6 +395,10 @@ fn timeout_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::E
         .map_err(|e| de::Error::custom(format!("first_token_timeout: {e}")))
 }
 
+fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    duration_str::parse(&String::deserialize(d)?).map_err(de::Error::custom)
+}
+
 impl ProviderRaw {
     fn merge(self, name: &str, base: Option<Provider>) -> Result<Provider, String> {
         let missing = |k: &str| format!("[llm.{name}] needs `{k}`");
@@ -445,16 +480,19 @@ impl<'de> Deserialize<'de> for LlmConfig {
     }
 }
 
-/// Parsing of `300ms` / `2.5s` strings.
+/// Parsing of `300ms` / `2.5s` / `5m` strings.
 mod duration_str {
     use std::time::Duration;
 
     pub fn parse(s: &str) -> Result<Duration, String> {
-        let bad = || format!("invalid duration {s:?} (use e.g. \"300ms\" or \"2.5s\")");
+        let bad = || format!("invalid duration {s:?} (use e.g. \"300ms\", \"2.5s\" or \"5m\")");
         let t = s.trim();
-        let (num, scale) = match t.strip_suffix("ms") {
-            Some(n) => (n, 1e-3),
-            None => (t.strip_suffix('s').ok_or_else(bad)?, 1.0),
+        let (num, scale) = if let Some(n) = t.strip_suffix("ms") {
+            (n, 1e-3)
+        } else if let Some(n) = t.strip_suffix('m') {
+            (n, 60.0)
+        } else {
+            (t.strip_suffix('s').ok_or_else(bad)?, 1.0)
         };
         let n: f64 = num.trim().parse().map_err(|_| bad())?;
         Duration::try_from_secs_f64(n * scale).map_err(|_| bad())
@@ -769,6 +807,33 @@ mod tests {
     }
 
     #[test]
+    fn browser_defaults_and_overrides() {
+        let b = Config::load(None).unwrap().browser;
+        assert_eq!(b.agent_browser, "agent-browser");
+        assert_eq!(b.engine, Path::new("/usr/bin/brave"));
+        assert_eq!(b.cdp_port, 9333);
+        assert_eq!(b.idle, Duration::from_secs(300));
+        assert!(!b.headed);
+        let c = load_str(
+            "[browser]\nagent_browser = \"/opt/ab\"\nengine = \"/opt/brave\"\ncdp_port = 9444\n\
+             idle = \"90s\"\nheaded = true\n",
+        )
+        .unwrap();
+        let b = c.browser;
+        assert_eq!(
+            (b.agent_browser.as_str(), b.engine.as_path(), b.cdp_port),
+            ("/opt/ab", Path::new("/opt/brave"), 9444)
+        );
+        assert_eq!(b.idle, Duration::from_secs(90));
+        assert!(b.headed);
+        let c = load_str("[browser]\nidle = \"2.5m\"\n").unwrap();
+        assert_eq!(c.browser.idle, Duration::from_secs(150));
+        assert!(load_str("[browser]\nidle = \"soon\"\n").is_err());
+        assert!(load_str("[browser]\ncdp_port = 70000\n").is_err());
+        assert!(load_str("[browser]\nnope = 1\n").is_err());
+    }
+
+    #[test]
     fn missing_file_gives_defaults() {
         let c = Config::load(Some(Path::new("/nonexistent/mono/config.toml"))).unwrap();
         assert_eq!(c.llm.order, ["local", "cpa"]);
@@ -900,6 +965,7 @@ write = [\"~/w\"]
         );
         assert_eq!(Files::default().write, [PathBuf::from("~/Documents/Mono")]);
         assert!(c.search.searxng_url.is_none());
+        assert_eq!(c.browser, Browser::default());
     }
 
     #[test]

@@ -22,6 +22,13 @@ write = ["~/Documents/Mono"]            # the only place mono creates or appends
 [search]
 searxng_url = ""                        # empty: DuckDuckGo HTML
 
+[browser]
+agent_browser = "agent-browser"
+engine = "/usr/bin/brave"               # the agent profile's browser, its own unit
+cdp_port = 9333                         # 127.0.0.1 only
+idle = "5m"                             # closes after this long unused
+headed = false                          # true shows its window
+
 [profile]
 home = "Lisbon"                         # also the weather location when [location] is unset
 units = "metric"                        # or "imperial"
