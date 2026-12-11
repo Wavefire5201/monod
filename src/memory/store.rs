@@ -741,12 +741,19 @@ mod tests {
         checkpoint(&mut s);
         assert!(file_has(&path, text), "sanity: text reached the main file");
         assert!(file_has(&path, &normalize(text)));
+        // The porter-stemmed term, as stored in the FTS segment.
+        let term = "periwinkl";
+        assert!(
+            file_has(&path, term),
+            "sanity: the FTS term reached the main file"
+        );
 
         assert_eq!(s.forget(&[id], t(5)).unwrap(), 1);
         checkpoint(&mut s);
         for p in [&path, &wal] {
-            assert!(!file_has(p, text), "{}", p.display());
-            assert!(!file_has(p, &normalize(text)), "{}", p.display());
+            for needle in [text, &normalize(text), term] {
+                assert!(!file_has(p, needle), "{needle:?} in {}", p.display());
+            }
         }
         assert!(fts_ids(&mut s, "periwinkle").is_empty());
         assert!(s.list(false).unwrap().iter().all(|f| f.id == keep));
