@@ -137,7 +137,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Open a website or web search in the user's browser for them to see; nothing comes back, so use web_fetch to read or summarise a page. Or read a page here and click or type into its elements by ref (type needs no click first).",
+      "description": "Open a website or web search in the user's browser only when they ask to open, go to or show it; nothing comes back, so to read, summarise or answer from a page use web_fetch. Or read a page here and click or type into its elements by ref (type needs no click first).",
       "name": "browser",
       "parameters": {
         "additionalProperties": false,
@@ -221,7 +221,7 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Read a web page's text, to summarise it or answer from it.",
+      "description": "Get a page's text back to read out or summarise, as in \"read me example.com\".",
       "name": "web_fetch",
       "parameters": {
         "additionalProperties": false,

@@ -216,7 +216,7 @@ impl Tool for WebFetch {
     }
 
     fn description(&self) -> &'static str {
-        "Read a web page's text, to summarise it or answer from it."
+        "Get a page's text back to read out or summarise, as in \"read me example.com\"."
     }
 
     fn capability(&self) -> &'static str {

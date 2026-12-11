@@ -480,7 +480,7 @@ impl Tool for Browser {
     }
 
     fn description(&self) -> &'static str {
-        "Open a website or web search in the user's browser for them to see; nothing comes back, so use web_fetch to read or summarise a page. Or read a page here and click or type into its elements by ref (type needs no click first)."
+        "Open a website or web search in the user's browser only when they ask to open, go to or show it; nothing comes back, so to read, summarise or answer from a page use web_fetch. Or read a page here and click or type into its elements by ref (type needs no click first)."
     }
 
     fn capability(&self) -> &'static str {
