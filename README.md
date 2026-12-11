@@ -130,17 +130,19 @@ monod remembers facts across conversations in `$XDG_STATE_HOME/mono/memory.db` (
   "Forget that my sister is Mei" names the matching facts (at most 5) and asks; anything but yes
   keeps them.
 - **In the background:** after a conversation ends (`end`, eviction, or shutdown), one
-  structured-output call to the model extracts facts, people and places, and a one-sentence
-  summary. The queue lives in the database, so a restart loses nothing. The call sees the user's
-  words and plain replies (never tool results, window titles or recalled memories), plus the
-  stored profile (`location`, `units`, `voice`, `people`) and up to 20 related known facts. It
+  structured-output call to the model extracts facts, people and places, and a summary of at
+  most two sentences. The queue lives in the database, so a restart loses nothing. The call sees
+  the user's words and plain replies (never tool results, the context block's window titles or
+  recalled memories, though a plain reply can repeat either), plus the stored profile
+  (`location`, `units`, `voice`, `people`) and up to 20 related known facts. It
   goes to the providers in `llm.order`: it waits for the local model's slot to be free, and goes
   to the next provider after 10 minutes, or at once when the local server is down or not in the
   order. With `order = ["cpa"]` (or a busy or down local model) all of that is sent to the remote
   provider.
 
 Before each model turn, recall puts up to 8 relevant facts (400 tokens) in the last user message.
-It never calls a model and gives up after 150 ms.
+It never calls a model and gives up after 150 ms. Every model turn sends that context block (the
+time, location, focused window title and the recalled facts) to the provider serving the turn.
 
 Recall is keyword-only until the embedding model is downloaded (about 31 MB, checked by size and
 SHA-256, into `$XDG_CACHE_HOME/mono/models`):

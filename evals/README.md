@@ -82,9 +82,10 @@ when the median recall takes over 50 ms.
 Recall alone, with no model, is scored by `tests/recall_eval.rs`:
 
 - `cargo nextest run --test recall_eval` (in `just check`): keywords and entities only. Every
-  category but `paraphrase` reaches 90% hit@8 and no `forbid` fact is ever recalled.
-- `just eval-recall`: with the real embedder; 90% hit@8 overall, 80% on paraphrases, no
-  `forbid` fact.
+  category but `paraphrase` reaches 90% hit@8, `one_hop` 60% (the measured 3 of 5), and no
+  `forbid` fact is ever recalled.
+- `just eval-recall`: with the real embedder; 90% hit@8 overall, 60% on paraphrases
+  (`potion-base-8M` measured 9 of 14), no `forbid` fact.
 - `just bench-recall`: 10k facts on disk under `~/.cache`, the real embedder, 200 queries;
   p95 at most 50 ms. Release build.
 

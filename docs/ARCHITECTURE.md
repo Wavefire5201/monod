@@ -145,8 +145,10 @@ thread. The embedder loads on a one-shot thread of its own.
 reciprocal rank, plus the facts of entities the query names (exact or fuzzy, one relation hop).
 Only valid facts, unless the query is about the past; a small recency boost. Top 8 facts within
 400 tokens, each with its date, go into the context block of the last user message. They are
-stripped from history, and the system prompt never changes: DB profile rows reach no prompt
-(N1), only the config's home, units and clock do.
+stripped from history, and the system prompt never changes: DB profile rows reach no turn's
+prompt (N1), only the config's home, units and clock do. The writer's own input is the
+exception: it carries the stored profile, so it goes to whichever provider writes (CPA with the
+standing order).
 
 **Embeddings.** `potion-base-8M` (Model2Vec, 256-d, about 30 MB) under
 `$XDG_CACHE_HOME/mono/models`, fetched by `monoctl memory fetch-model` (pinned size and SHA-256).
