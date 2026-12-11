@@ -215,20 +215,53 @@ pub async fn download_to(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<u64, ToolError> {
+    let place = |_: &Url, _: &str| Ok(path.to_path_buf());
+    let (_, n) = download_checked(ctx, url, max_bytes, timeout, place).await?;
+    Ok(n)
+}
+
+/// Like [`download_to`], but `place` sees the final URL and the `Content-Type` (or empty)
+/// before any body byte is read, and returns where the body goes or refuses.
+///
+/// # Errors
+/// As [`download_to`], plus whatever `place` returns.
+pub async fn download_checked(
+    ctx: &ToolCtx,
+    url: &Url,
+    max_bytes: u64,
+    timeout: Duration,
+    place: impl FnOnce(&Url, &str) -> Result<PathBuf, ToolError>,
+) -> Result<(PathBuf, u64), ToolError> {
     let fetch = async {
-        let (_, mut resp) = open(ctx, url).await?;
-        let mut part = PartFile::create(part_path(path))?;
+        let (final_url, mut resp) = open(ctx, url).await?;
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let path = place(&final_url, content_type)?;
+        let mut part = PartFile::create(part_path(&path))?;
         let file = &mut part.file;
         let n = read_capped(&mut resp, max_bytes, Over::Fail, |c| {
             file.write_all(c).map_err(io_failed)
         })
         .await?;
-        part.finish(path)?;
-        Ok(n)
+        part.finish(&path)?;
+        Ok((path, n))
     };
     tokio::time::timeout(timeout, fetch)
         .await
         .unwrap_or(Err(ToolError::Timeout))
+}
+
+/// The HTTP status of a non-success response, from the `Failed` that [`get_capped`] and
+/// friends return for it.
+#[must_use]
+pub fn http_status(e: &ToolError) -> Option<u16> {
+    let ToolError::Failed(m) = e else {
+        return None;
+    };
+    m.strip_prefix("http ")?.get(..3)?.parse().ok()
 }
 
 /// A `.part` file that removes itself unless [`PartFile::finish`] renamed it into place.
@@ -580,6 +613,10 @@ mod tests {
             .route("/to-file", redirect("/to-file", "file:///etc/passwd"))
             .route("/to-ftp", redirect("/to-ftp", "ftp://x.org/"))
             .route("/loop", redirect("/loop", "/loop"))
+            .route(
+                "/limited",
+                get(|| async { (StatusCode::TOO_MANY_REQUESTS, "slow down") }),
+            )
             .with_state(fake.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
@@ -1063,5 +1100,48 @@ mod tests {
         assert_eq!(r, Ok(100_000));
         assert_eq!(std::fs::read(&path).unwrap(), vec![7_u8; 100_000]);
         assert!(!dir.path().join("x.png.part").exists());
+    }
+
+    #[tokio::test]
+    async fn download_checked_places_by_type() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let dir = tempfile::tempdir().unwrap();
+        let seen = std::cell::RefCell::new(None);
+        let (path, n) = download_checked(&c, &at(&base, "/file"), 1 << 20, T, |u, ct| {
+            *seen.borrow_mut() = Some((u.path().to_owned(), ct.to_owned()));
+            Ok(dir.path().join("x.png"))
+        })
+        .await
+        .unwrap();
+        assert_eq!((path, n), (dir.path().join("x.png"), 100_000));
+        assert_eq!(
+            seen.take(),
+            Some(("/file".to_owned(), "image/png".to_owned()))
+        );
+        // A refusal reads no body and leaves no file.
+        let e = download_checked(&c, &at(&base, "/"), 1 << 20, T, |_, _| {
+            Err(ToolError::Refused("no".into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e, ToolError::Refused("no".into()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_status_reads_the_failure() {
+        let (_f, base) = serve().await;
+        let c = ctx(exempt(&base));
+        let e = get_capped(&c, &at(&base, "/limited"), 1000, T)
+            .await
+            .unwrap_err();
+        assert_eq!(http_status(&e), Some(429), "{e:?}");
+        assert_eq!(
+            http_status(&ToolError::Failed("http: refused".into())),
+            None
+        );
+        assert_eq!(http_status(&ToolError::Timeout), None);
+        assert_eq!(http_status(&refused_private()), None);
     }
 }
