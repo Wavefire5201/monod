@@ -348,10 +348,10 @@ mod tests {
     }
 
     #[test]
-    fn registered_after_windows() {
+    fn registered_after_clipboard() {
         let r = crate::tools::Registry::default_v1();
         let names: Vec<_> = r.capabilities().iter().map(|c| c.0).collect();
-        let at = names.iter().position(|n| *n == "windows").unwrap();
+        let at = names.iter().position(|n| *n == "clipboard").unwrap();
         assert_eq!(names.get(at + 1), Some(&"notify"));
     }
 

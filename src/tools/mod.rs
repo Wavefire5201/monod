@@ -1,6 +1,7 @@
 //! Tool framework: the `Tool` trait, registry, context and risk tiers.
 
 mod apps;
+mod clipboard;
 mod desktop_entry;
 mod detach;
 mod media;
@@ -416,6 +417,7 @@ impl Registry {
             Box::new(media::Media),
             Box::new(apps.clone()),
             Box::new(windows::Windows),
+            Box::new(clipboard::Clipboard),
             Box::new(notify::Notify),
             Box::new(weather::Weather::default()),
             Box::new(timer::Timer::from_env()),
@@ -826,10 +828,12 @@ mod tests {
             checked.contains(&"windows.close".to_owned()),
             "windows.close not checked: {checked:?}"
         );
-        assert!(
-            checked.contains(&"notify.send".to_owned()),
-            "notify.send not checked: {checked:?}"
-        );
+        for promoted in ["notify.send", "clipboard.set"] {
+            assert!(
+                checked.contains(&promoted.to_owned()),
+                "{promoted} not checked: {checked:?}"
+            );
+        }
     }
 
     #[test]

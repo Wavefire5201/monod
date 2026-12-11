@@ -137,6 +137,33 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Read or set the clipboard.",
+      "name": "clipboard",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "get",
+              "set"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "For set, up to 2000 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Show a desktop notification.",
       "name": "notify",
       "parameters": {
