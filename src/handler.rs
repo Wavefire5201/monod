@@ -5,18 +5,24 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot};
+use jiff::Timestamp;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, field};
 
 use crate::agent::{AgentCtx, TurnError, run_turn};
 use crate::conversation::{Conversation, Turn};
+use crate::memory::writer::Job;
+use crate::memory::{Memory, MemoryError};
 use crate::protocol::{ClientMsg, ServedBy, ServerMsg};
 use crate::server::{BasicHandler, ClientId, Handler};
 use crate::state::State;
 
 /// Conversations kept; past this the least recently used idle one is dropped.
 const MAX_CONVS: usize = 32;
+
+/// Longest shutdown waits to queue the open conversations for the memory writer.
+const QUEUE_WAIT: Duration = Duration::from_secs(2);
 
 /// Longest a finished turn waits for room in a client's outbound queue.
 const RESERVE_WAIT: Duration = Duration::from_secs(5);
@@ -51,9 +57,11 @@ impl Inner {
             .filter(|t| t.id == turn)
     }
 
-    fn evict(&mut self) {
+    /// Drops the least recently used idle conversation when there are [`MAX_CONVS`];
+    /// returns it, for the memory writer.
+    fn evict(&mut self) -> Option<Conversation> {
         if self.convs.len() < MAX_CONVS {
-            return;
+            return None;
         }
         let oldest = self
             .convs
@@ -61,9 +69,7 @@ impl Inner {
             .filter(|c| c.turn.is_none())
             .min_by_key(|c| c.last_used)
             .map(|c| c.id.clone());
-        if let Some(id) = oldest {
-            self.convs.remove(&id);
-        }
+        self.convs.remove(&oldest?)
     }
 }
 
@@ -88,11 +94,26 @@ impl ConversationManager {
         }
     }
 
-    /// Cancels every turn, waits up to `wait` for act and confirm-tier calls already running
-    /// to finish, then shuts every tool down. Call before dropping the `LocalSet`.
+    /// Cancels every turn, queues every conversation a model served for the memory writer
+    /// (waiting up to 2 s), waits up to `wait` for act and confirm-tier calls already running
+    /// to finish, then shuts every tool down. Cancel the writer first. Call before dropping
+    /// the `LocalSet`.
     pub async fn shutdown(&self, wait: Duration) {
-        for c in self.inner.borrow_mut().convs.values_mut() {
-            c.cancel_turn();
+        let convs: Vec<Conversation> = self
+            .inner
+            .borrow_mut()
+            .convs
+            .drain()
+            .map(|(_, mut c)| {
+                c.cancel_turn();
+                c
+            })
+            .collect();
+        let now = Timestamp::now();
+        let jobs: Vec<Job> = convs.iter().filter_map(|c| c.job(now)).collect();
+        let queue = enqueue(&self.agent.memory, &self.state.writer_wake, jobs);
+        if tokio::time::timeout(QUEUE_WAIT, queue).await.is_err() {
+            tracing::warn!("memory: queueing conversations at shutdown timed out");
         }
         if tokio::time::timeout(wait, self.agent.inflight.idle())
             .await
@@ -106,12 +127,26 @@ impl ConversationManager {
         self.agent.tools.shutdown(&self.agent.tool_ctx).await;
     }
 
+    /// Queues `c` for the memory writer when a model served one of its turns, then wakes the
+    /// writer. The insert runs in a task on the `LocalSet`, so this never awaits.
+    pub fn queue(&self, c: &Conversation) {
+        let Some(job) = c.job(Timestamp::now()) else {
+            return;
+        };
+        let memory = self.agent.memory.clone();
+        let wake = self.state.writer_wake.clone();
+        tokio::task::spawn_local(async move { enqueue(&memory, &wake, vec![job]).await });
+    }
+
     fn ask(&self, client: ClientId, conv: String, text: String, out: mpsc::Sender<ServerMsg>) {
-        let (id, cancel, history) = {
+        let running = Running::enter(&self.state);
+        let (id, cancel, history, evicted) = {
             let mut inner = self.inner.borrow_mut();
-            if !inner.convs.contains_key(&conv) {
-                inner.evict();
-            }
+            let evicted = if inner.convs.contains_key(&conv) {
+                None
+            } else {
+                inner.evict()
+            };
             inner.next_turn += 1;
             let id = inner.next_turn;
             let c = inner
@@ -128,9 +163,13 @@ impl ConversationManager {
                 client,
             });
             c.last_used = Instant::now();
-            (id, cancel, c.history.clone())
+            (id, cancel, c.history.clone(), evicted)
         };
+        if let Some(c) = evicted {
+            self.queue(&c);
+        }
         let task = TurnTask {
+            _running: running,
             inner: self.inner.clone(),
             agent: self.agent.clone(),
             state: self.state.clone(),
@@ -151,7 +190,53 @@ impl ConversationManager {
     }
 }
 
+/// Queues `jobs` for the memory writer and wakes it.
+async fn enqueue(memory: &Memory, wake: &Notify, jobs: Vec<Job>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let now = Timestamp::now();
+    let res = memory
+        .with_writer(move |s, _| {
+            let mut queued = 0;
+            for j in &jobs {
+                queued += usize::from(s.enqueue(j, None, now)?.is_some());
+            }
+            Ok(queued)
+        })
+        .await;
+    match res {
+        Ok(queued) => {
+            tracing::info!(queued, "memory: conversations queued");
+            wake.notify_one();
+        }
+        Err(MemoryError::Disabled) => tracing::debug!("memory: off; nothing queued"),
+        Err(e) => tracing::warn!(error = %e, "memory: queueing a conversation failed"),
+    }
+}
+
+/// Counts a turn in [`State::turns_running`] while held; entering wakes
+/// [`State::turn_started`] waiters, so a local memory write yields to the turn.
+struct Running(Rc<State>);
+
+impl Running {
+    fn enter(state: &Rc<State>) -> Self {
+        state.turns_running.set(state.turns_running.get() + 1);
+        state.turn_started.notify_waiters();
+        Running(state.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let n = &self.0.turns_running;
+        n.set(n.get().saturating_sub(1));
+    }
+}
+
 struct TurnTask {
+    /// Held for the turn's life, on every exit path.
+    _running: Running,
     inner: Rc<RefCell<Inner>>,
     agent: Rc<AgentCtx>,
     state: Rc<State>,
@@ -214,8 +299,9 @@ impl TurnTask {
             }
             if let Some(c) = inner.convs.get_mut(&self.conv) {
                 c.turn = None;
-                if res.is_ok() {
+                if let Ok(r) = &res {
                     c.history = history;
+                    c.record_turn(r.served_by != ServedBy::Fast);
                 }
             }
         }
@@ -281,10 +367,11 @@ impl Handler for ConversationManager {
                     c.cancel_turn();
                 }
             }
-            // M3 queues the history for the memory writer here.
             ClientMsg::End { conv } => {
-                if let Some(mut c) = self.inner.borrow_mut().convs.remove(&conv) {
+                let removed = self.inner.borrow_mut().convs.remove(&conv);
+                if let Some(mut c) = removed {
                     c.cancel_turn();
+                    self.queue(&c);
                 }
                 self.agent.tools.end_conversation();
             }

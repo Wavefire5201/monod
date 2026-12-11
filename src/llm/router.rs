@@ -24,6 +24,17 @@ const NO_CLOUD: &str = "The screenshot can't be sent to the cloud model.";
 /// First attempt plus one retry.
 const MAX_ATTEMPTS: usize = 2;
 
+/// What a `slots` provider's `/slots` probe said (ruling N7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    /// An idle slot beyond the reserve (or the provider has no slots to check).
+    Free,
+    /// Every slot busy, or no answer within the probe timeout: worth waiting for.
+    Busy,
+    /// Refused, an error or a non-2xx answer: not worth waiting for.
+    Down,
+}
+
 /// Sends each turn to the first usable provider, retrying once on the next.
 #[derive(Debug)]
 pub struct Router {
@@ -140,6 +151,57 @@ impl Router {
         Err(last)
     }
 
+    /// The configured providers in `order`, each with whether it has `/slots` to check.
+    /// Names in `order` without a provider table are left out.
+    #[must_use]
+    pub fn order(&self) -> Vec<(String, bool)> {
+        self.cfg
+            .order
+            .iter()
+            .filter_map(|n| self.cfg.providers.get(n).map(|p| (n.clone(), p.slots)))
+            .collect()
+    }
+
+    /// Probes provider `name`'s `/slots` (see [`SlotState`]); a provider without slots is
+    /// [`SlotState::Free`] and an unknown one [`SlotState::Down`]. Updates the `status` flag.
+    pub async fn slot_state(&self, name: &str) -> SlotState {
+        match self.cfg.providers.get(name) {
+            None => SlotState::Down,
+            Some(p) if !p.slots => SlotState::Free,
+            Some(p) => self.probe(p).await,
+        }
+    }
+
+    /// Whether provider `name` has an idle slot now (see [`Router::slot_state`]).
+    pub async fn slot_free(&self, name: &str) -> bool {
+        self.slot_state(name).await == SlotState::Free
+    }
+
+    /// Streams one request to provider `name` only: no retry on another provider and no
+    /// first-token deadline (the caller bounds the call).
+    ///
+    /// # Errors
+    /// [`LlmError::NoProvider`] for an unknown name, the request's error, or
+    /// [`LlmError::Cancelled`] on cancel or when `tx` is closed.
+    pub async fn stream_on(
+        &self,
+        name: &str,
+        body: Value,
+        tx: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> Result<(), LlmError> {
+        let p = self.cfg.providers.get(name).ok_or(LlmError::NoProvider)?;
+        let sent = if sees_images(name, p) {
+            body
+        } else {
+            without_images(&body)
+        };
+        match self.attempt(p, sent, &tx, &cancel, true).await {
+            Ok(()) => Ok(()),
+            Err(Failure::Fatal(e) | Failure::Retry(e)) => Err(e),
+        }
+    }
+
     /// Whether any configured provider sits at or after position `from` in `order`.
     fn has_provider_after(&self, from: usize) -> bool {
         self.cfg
@@ -163,6 +225,12 @@ impl Router {
     }
 
     async fn has_idle_slot(&self, p: &Provider) -> bool {
+        self.probe(p).await == SlotState::Free
+    }
+
+    /// `p`'s `/slots`: refused, an error, a non-2xx answer or a body that isn't a slot list is
+    /// [`SlotState::Down`]; no answer within 300 ms is [`SlotState::Busy`] (N7).
+    async fn probe(&self, p: &Provider) -> SlotState {
         let mut url = p.url.clone();
         let path = url.path().trim_end_matches('/');
         let base = path.strip_suffix("/v1").unwrap_or(path);
@@ -176,18 +244,23 @@ impl Router {
             }
             resp.json::<Value>().await.ok()
         };
-        let free = match timeout(SLOTS_TIMEOUT, fetch).await {
+        let state = match timeout(SLOTS_TIMEOUT, fetch).await {
             Ok(Some(Value::Array(slots))) => {
                 let idle = slots
                     .iter()
                     .filter(|s| s.get("is_processing").and_then(Value::as_bool) == Some(false))
                     .count();
-                idle > self.cfg.reserve_slots as usize
+                if idle > self.cfg.reserve_slots as usize {
+                    SlotState::Free
+                } else {
+                    SlotState::Busy
+                }
             }
-            _ => false,
+            Ok(_) => SlotState::Down,
+            Err(_) => SlotState::Busy,
         };
-        self.slot_free.set(Some(free));
-        free
+        self.slot_free.set(Some(state == SlotState::Free));
+        state
     }
 
     /// One request; the in-flight future is dropped (closing the connection)

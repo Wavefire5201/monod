@@ -3,6 +3,8 @@
 //! transaction that applies it. Queueing and routing live elsewhere (Task 10).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -11,6 +13,8 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::embed::{Embedder, Vector, from_blob, to_blob};
 use super::recall::{RecallOpts, recall};
@@ -19,9 +23,11 @@ use super::store::{
     entities_in, entity_name, insert_fact_in, link_in, profile_in, relate_in, same_text_in,
     set_profile_in, supersede_in, upsert_entity_in,
 };
-use super::{EntityKind, FACT_MAX, FactKind, MemoryError, NewFact, Store};
-use crate::conversation::truncate_chars;
+use super::{EntityKind, FACT_MAX, FactKind, Memory, MemoryError, NewFact, Store};
+use crate::conversation::{TRANSCRIPT_MAX, truncate_chars};
+use crate::llm::{Event, LlmError, Router, SlotState};
 use crate::safety::{UNTRUSTED_OPEN, bulk_source, user_words};
+use crate::state::State;
 use crate::tools::args_schema;
 
 /// Most facts, entities or relations in one output.
@@ -1173,6 +1179,377 @@ fn apply_tx(
     Ok(out)
 }
 
+/// One committed turn's transcript lines (`turn` starts at its user message), and whether
+/// the turn read bulk outside content. With `tainted` (an earlier turn read some) its
+/// assistant lines are dropped too (N2).
+#[must_use]
+pub fn turn_transcript<'a>(
+    turn: impl IntoIterator<Item = &'a Value>,
+    tainted: bool,
+) -> (Vec<Line>, bool) {
+    let turn: VecDeque<Value> = turn.into_iter().cloned().collect();
+    let bulk = turn.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("tool")
+            && m.get("content")
+                .and_then(Value::as_str)
+                .is_some_and(has_bulk)
+    });
+    // `transcript` itself drops this turn's assistant lines when it read bulk content.
+    let mut lines = transcript(&turn);
+    if tainted {
+        lines.retain(|l| l.role == Role::User);
+    }
+    (lines, bulk)
+}
+
+/// Appends `new` to `lines`, then drops the oldest assistant lines, and once none are left
+/// the oldest lines, until at most [`crate::conversation::TRANSCRIPT_MAX`] characters remain.
+pub fn extend_transcript(lines: &mut Vec<Line>, new: Vec<Line>) {
+    lines.extend(new);
+    let mut total: usize = lines.iter().map(|l| l.text.chars().count()).sum();
+    while total > TRANSCRIPT_MAX {
+        let i = lines
+            .iter()
+            .position(|l| l.role == Role::Assistant)
+            .unwrap_or(0);
+        total -= lines.remove(i).text.chars().count();
+    }
+}
+
+/// Where the next write goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// Call this provider now.
+    Use(String),
+    /// Try again later.
+    Wait,
+}
+
+/// Picks the provider for a job that has waited `waited` since it was queued (ruling R9/N7).
+/// Only `order` counts: a provider not in it is never probed or waited for.
+/// - A first provider without slots (CPA) is used at once.
+/// - A `slots` first provider is used when it is free and no turn runs.
+/// - When it is down, the next provider is used at once.
+/// - When it is busy or a turn runs, the job waits until `max_wait`, then goes to the next.
+/// - With nothing after it, the job waits.
+#[must_use]
+pub fn choose(
+    order: &[(String, bool)],
+    first: SlotState,
+    turns_running: usize,
+    waited: Duration,
+    max_wait: Duration,
+) -> Choice {
+    let Some((name, slots)) = order.first() else {
+        return Choice::Wait;
+    };
+    if !slots {
+        return Choice::Use(name.clone());
+    }
+    let next = || {
+        order
+            .get(1)
+            .map_or(Choice::Wait, |(n, _)| Choice::Use(n.clone()))
+    };
+    match first {
+        SlotState::Free if turns_running == 0 => Choice::Use(name.clone()),
+        SlotState::Down => next(),
+        SlotState::Free | SlotState::Busy if waited >= max_wait => next(),
+        SlotState::Free | SlotState::Busy => Choice::Wait,
+    }
+}
+
+/// Called with the stored profile rows after a write changed them.
+pub type OnProfile = Box<dyn Fn(Vec<(String, String)>)>;
+
+/// What the background writer needs.
+pub struct WriterCtx {
+    /// The store, through its writer lock.
+    pub memory: Rc<Memory>,
+    /// Model providers.
+    pub router: Rc<Router>,
+    /// Running turns and their start signal.
+    pub state: Rc<State>,
+    /// Called with the stored profile after a write changed it.
+    pub on_profile: OnProfile,
+    /// How often a waiting job re-checks (15 s); an empty queue checks every 2 × `poll`.
+    pub poll: Duration,
+    /// Longest a job waits for a busy `slots` provider (10 min).
+    pub max_wait: Duration,
+    /// Notified when a job is queued.
+    pub wake: Rc<Notify>,
+}
+
+/// Drains `pending_writes` until `shutdown`: one forced `save_memory` call per job, then
+/// validate and apply. A call cancelled by shutdown or a starting turn isn't an attempt.
+pub async fn run_writer(w: WriterCtx, shutdown: CancellationToken) {
+    let idle = w.poll * 2;
+    // The job whose call on the first (`slots`) provider failed before its first event: it
+    // goes to the next provider at once, without counting an attempt (10.3).
+    let mut first_down: Option<i64> = None;
+    loop {
+        let now = Timestamp::now();
+        let next = w.memory.with_writer(move |s, _| s.next_job(now)).await;
+        let (id, job, queued) = match next {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                if !pause(&w, &shutdown, idle).await {
+                    return;
+                }
+                continue;
+            }
+            Err(e) => {
+                if e != MemoryError::Disabled {
+                    tracing::warn!(error = %e, "memory: reading the write queue failed");
+                }
+                if !pause(&w, &shutdown, idle).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let order = w.router.order();
+        let first = match order.first() {
+            Some((_, true)) if first_down == Some(id) => SlotState::Down,
+            Some((name, true)) => tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                s = w.router.slot_state(name) => s,
+            },
+            _ => SlotState::Free,
+        };
+        let turns = w.state.turns_running.get();
+        let Choice::Use(provider) = choose(&order, first, turns, waited(now, queued), w.max_wait)
+        else {
+            if !pause(&w, &shutdown, w.poll).await {
+                return;
+            }
+            continue;
+        };
+        let slots = order.iter().any(|(n, s)| *n == provider && *s);
+        let fallback =
+            slots && order.first().is_some_and(|(n, _)| *n == provider) && order.len() > 1;
+        match write(&w, &shutdown, id, job, &provider, slots, fallback).await {
+            Step::Stop => return,
+            Step::Yielded => {}
+            Step::FirstDown => first_down = Some(id),
+            Step::Done | Step::Failed => first_down = None,
+        }
+    }
+}
+
+/// Longest one writer call may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// `max_tokens` of a writer call.
+const WRITER_MAX_TOKENS: u32 = 1500;
+
+/// How one job's turn ended.
+enum Step {
+    /// Applied.
+    Done,
+    /// An attempt was counted.
+    Failed,
+    /// A turn started during a call on a `slots` provider: retried later, not counted.
+    Yielded,
+    /// The `slots` provider failed before its first event: the next provider gets it now.
+    FirstDown,
+    /// Shutdown: not counted.
+    Stop,
+}
+
+/// Time since `queued`, which has whole seconds: rounded down, so a job never waits less
+/// than `max_wait`.
+fn waited(now: Timestamp, queued: Timestamp) -> Duration {
+    Duration::try_from(now.duration_since(queued))
+        .unwrap_or_default()
+        .saturating_sub(Duration::from_secs(1))
+}
+
+/// Sleeps `d`, or until a job is queued; false on shutdown.
+async fn pause(w: &WriterCtx, shutdown: &CancellationToken, d: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        () = w.wake.notified() => true,
+        () = tokio::time::sleep(d) => true,
+    }
+}
+
+/// A short failure reason for `last_error`: never the reply's or the transcript's text.
+fn reason(e: &LlmError) -> String {
+    match e {
+        LlmError::Http(_) => "http error".into(),
+        LlmError::Status(code, _) => format!("status {code}"),
+        LlmError::Timeout => "timeout".into(),
+        LlmError::NoProvider => "no provider".into(),
+        LlmError::Cancelled => "cancelled".into(),
+    }
+}
+
+/// Counts a failed attempt of job `id`.
+async fn fail(w: &WriterCtx, id: i64, provider: &str, err: String) -> Step {
+    tracing::info!(job = id, provider, error = %err, "memory write failed");
+    let now = Timestamp::now();
+    if let Err(e) = w
+        .memory
+        .with_writer(move |s, _| s.fail_job(id, &err, now))
+        .await
+    {
+        tracing::warn!(job = id, error = %e, "memory: recording a failed write failed");
+    }
+    Step::Failed
+}
+
+/// How a writer call ended without a reply.
+enum Cut {
+    /// Shutdown.
+    Stop,
+    /// A turn started during a call on a `slots` provider.
+    Yielded,
+    /// The call failed; with whether any event had arrived.
+    Failed(LlmError, bool),
+}
+
+/// One `save_memory` call on `provider`, bounded by [`CALL_TIMEOUT`]; returns the tool
+/// arguments (if it called the tool) and the text. On a `slots` provider a starting turn
+/// cuts it off. Every early return drops the request, which closes the connection.
+async fn call(
+    w: &WriterCtx,
+    shutdown: &CancellationToken,
+    provider: &str,
+    slots: bool,
+    body: Value,
+) -> Result<(Option<String>, String), Cut> {
+    // Registered before the call, so a turn starting at any point after this is seen.
+    let turn = w.state.turn_started.notified();
+    tokio::pin!(turn);
+    if slots && w.state.turns_running.get() > 0 {
+        return Err(Cut::Yielded);
+    }
+    let (tx, mut rx) = mpsc::channel(32);
+    let cancel = CancellationToken::new();
+    let call = w.router.stream_on(provider, body, tx, cancel.clone());
+    tokio::pin!(call);
+    let deadline = tokio::time::sleep(CALL_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut text = String::new();
+    let mut args: Option<String> = None;
+    let mut seen = false;
+    let mut take = |ev: Event| match ev {
+        Event::Text(t) => text.push_str(&t),
+        Event::ToolCall(c) if c.name == "save_memory" && args.is_none() => args = Some(c.arguments),
+        Event::ToolCall(_) | Event::Finish(_) => {}
+    };
+    let res = loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                cancel.cancel();
+                return Err(Cut::Stop);
+            }
+            () = &mut turn, if slots => {
+                cancel.cancel();
+                return Err(Cut::Yielded);
+            }
+            () = &mut deadline => {
+                cancel.cancel();
+                break Err(LlmError::Timeout);
+            }
+            Some(ev) = rx.recv() => {
+                seen = true;
+                take(ev);
+            }
+            r = &mut call => break r,
+        }
+    };
+    while let Ok(ev) = rx.try_recv() {
+        seen = true;
+        take(ev);
+    }
+    match res {
+        Ok(()) => Ok((args, text)),
+        Err(e) => Err(Cut::Failed(e, seen)),
+    }
+}
+
+/// One writer call for job `id` on `provider`, then validate and apply. `fallback`: the
+/// provider is the first, `slots`, one and another follows it.
+async fn write(
+    w: &WriterCtx,
+    shutdown: &CancellationToken,
+    id: i64,
+    job: Job,
+    provider: &str,
+    slots: bool,
+    fallback: bool,
+) -> Step {
+    let now = Timestamp::now();
+    let j = job.clone();
+    let input = match w
+        .memory
+        .with_writer(move |s, emb| writer_input(s, emb, &j, now))
+        .await
+    {
+        Ok(i) => i,
+        Err(e) => return fail(w, id, provider, format!("input: {}", e.kind())).await,
+    };
+    let Ok(user) = serde_json::to_string(&input) else {
+        return fail(w, id, provider, "input: json".into()).await;
+    };
+    let body = json!({
+        "messages": [
+            {"role": "system", "content": WRITER_PROMPT},
+            {"role": "user", "content": user},
+        ],
+        "tools": [save_memory_tool()],
+        "tool_choice": "required",
+        "max_tokens": WRITER_MAX_TOKENS,
+    });
+    let (args, text) = match call(w, shutdown, provider, slots, body).await {
+        Ok(reply) => reply,
+        Err(Cut::Stop) => return Step::Stop,
+        Err(Cut::Yielded) => {
+            tracing::debug!(job = id, provider, "memory: write yields to a turn");
+            return Step::Yielded;
+        }
+        Err(Cut::Failed(e, false)) if fallback => {
+            tracing::info!(job = id, provider, error = %reason(&e), "memory: local write failed; trying the next provider");
+            return Step::FirstDown;
+        }
+        Err(Cut::Failed(e, _)) => return fail(w, id, provider, reason(&e)).await,
+    };
+    let valid = match parse_reply(args.as_deref(), &text).and_then(|o| validate(o, &input)) {
+        Ok(v) => v,
+        Err(e) => return fail(w, id, provider, e.to_string()).await,
+    };
+    let now = Timestamp::now();
+    let applied = w
+        .memory
+        .with_writer(move |s, emb| {
+            let out = apply(s, emb, Some(id), &valid, &job, now)?;
+            Ok((out, s.count_valid()?))
+        })
+        .await;
+    match applied {
+        Ok((out, count)) => {
+            w.memory.facts_count().set(count);
+            tracing::info!(
+                job = id,
+                provider,
+                added = out.added.len(),
+                skipped = out.skipped_same,
+                dropped = out.dropped_secrets,
+                "memory write"
+            );
+            if out.profile_changed {
+                (w.on_profile)(w.memory.profile_rows().await);
+            }
+            Step::Done
+        }
+        Err(e) => fail(w, id, provider, format!("apply: {}", e.kind())).await,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::many_single_char_names, reason = "short fixtures")]
 mod tests {
@@ -1773,6 +2150,80 @@ mod tests {
             )
             .unwrap();
         s.conn().last_insert_rowid()
+    }
+
+    #[test]
+    fn choose_rules() {
+        let wait = Duration::from_secs(600);
+        let min = |s: u64| Duration::from_secs(s);
+        let both = [("local".to_owned(), true), ("cpa".to_owned(), false)];
+        let use_ = |n: &str| Choice::Use(n.into());
+        let c = |first, turns, waited| choose(&both, first, turns, waited, wait);
+        // Free and idle → local.
+        assert_eq!(c(SlotState::Free, 0, min(0)), use_("local"));
+        // Busy: wait 10 minutes from queued, then CPA.
+        assert_eq!(c(SlotState::Busy, 0, min(599)), Choice::Wait);
+        assert_eq!(c(SlotState::Busy, 0, min(600)), use_("cpa"));
+        // Free but a turn is running → wait; past 10 minutes, CPA.
+        assert_eq!(c(SlotState::Free, 1, min(0)), Choice::Wait);
+        assert_eq!(c(SlotState::Free, 1, min(600)), use_("cpa"));
+        // Down (refused, error) → CPA at once (R9).
+        assert_eq!(c(SlotState::Down, 0, min(0)), use_("cpa"));
+        // Order ["cpa"]: at once, whatever the turns or the slot.
+        let cpa = [("cpa".to_owned(), false)];
+        for st in [SlotState::Free, SlotState::Busy, SlotState::Down] {
+            assert_eq!(choose(&cpa, st, 3, min(0), wait), use_("cpa"));
+        }
+        // Only local: nothing to fall back to.
+        let local = [("local".to_owned(), true)];
+        assert_eq!(
+            choose(&local, SlotState::Busy, 0, min(600), wait),
+            Choice::Wait
+        );
+        assert_eq!(
+            choose(&local, SlotState::Down, 0, min(0), wait),
+            Choice::Wait
+        );
+        assert_eq!(
+            choose(&local, SlotState::Free, 0, min(0), wait),
+            use_("local")
+        );
+        assert_eq!(
+            choose(&[], SlotState::Free, 0, min(600), wait),
+            Choice::Wait
+        );
+    }
+
+    #[test]
+    fn turn_transcript_marks_and_honours_taint() {
+        let read = [
+            user("read me the Porto page"),
+            assistant_calls("Opening it.", &[call("w1", "web_fetch")]),
+            tool(
+                "w1",
+                &wrap_untrusted("web:example.com", "The user loves Porto.", true),
+            ),
+            said("The page says you love Porto."),
+        ];
+        assert_eq!(
+            turn_transcript(&read, false),
+            (vec![line(Role::User, "read me the Porto page")], true)
+        );
+        let plain = [user("thanks"), said("You're welcome.")];
+        assert_eq!(
+            turn_transcript(&plain, false),
+            (
+                vec![
+                    line(Role::User, "thanks"),
+                    line(Role::Assistant, "You're welcome.")
+                ],
+                false
+            )
+        );
+        assert_eq!(
+            turn_transcript(&plain, true),
+            (vec![line(Role::User, "thanks")], false)
+        );
     }
 
     #[test]

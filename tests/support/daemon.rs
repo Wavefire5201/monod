@@ -109,10 +109,40 @@ pub fn spawn_screen(
 }
 
 /// Starts monod in `dir`, which may already hold state (a seeded `memory.db`). `extra_config`
-/// is appended after [`DEFAULT_EXTRA`] inside `[test]`; it may open further tables.
+/// is appended after [`DEFAULT_EXTRA`] inside `[test]`; it may open further tables. When it
+/// sets `memory_writer`, [`DEFAULT_EXTRA`] is left out.
 pub fn spawn_in(
     dir: TempDir,
     fake: &Fake,
+    turn_timeout: f64,
+    replies: &Value,
+    hypr: Option<&Path>,
+    screen: &str,
+    extra_config: &str,
+) -> Daemon {
+    let llm = format!(
+        "[llm]\norder = [\"local\"]\n\n[llm.local]\nurl = \"{}\"\nmodel = \"qwen4\"\n",
+        fake.base_url()
+    );
+    spawn_llm(
+        dir,
+        &llm,
+        &fake.root_url(),
+        turn_timeout,
+        replies,
+        hypr,
+        screen,
+        extra_config,
+    )
+}
+
+/// [`spawn_in`] with its own `[llm]` tables (`llm`); `root` is the fake for the tool
+/// endpoints.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_llm(
+    dir: TempDir,
+    llm: &str,
+    root: &str,
     turn_timeout: f64,
     replies: &Value,
     hypr: Option<&Path>,
@@ -128,13 +158,7 @@ pub fn spawn_in(
         cfg_dir.join("config.toml"),
         format!(
             r#"
-[llm]
-order = ["local"]
-
-[llm.local]
-url = "{base}"
-model = "qwen4"
-
+{llm}
 [location]
 name = "Lisbon"
 lat = 38.72
@@ -151,10 +175,13 @@ geocoding = "{root}"
 ddg = "{root}"
 commons = "{root}"
 {hypr}
-{DEFAULT_EXTRA}{extra_config}
+{default}{extra_config}
 "#,
-            base = fake.base_url(),
-            root = fake.root_url(),
+            default = if extra_config.contains("memory_writer") {
+                ""
+            } else {
+                DEFAULT_EXTRA
+            },
             hypr = hypr.map_or_else(String::new, |p| format!(
                 "hypr_socket = {:?}",
                 p.display().to_string()

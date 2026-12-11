@@ -1,5 +1,7 @@
 //! Memory in turns: recall into the last user message over the real `monod`, the DB profile
-//! kept out of the system prompt, and in process the 150 ms recall deadline.
+//! kept out of the system prompt, and in process the 150 ms recall deadline. Then the
+//! background writer: queueing on end, eviction and shutdown, slot waits and CPA fallback,
+//! yielding to turns, failed attempts, and a write killed half-way applied once on restart.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "support/fake_llm.rs"]
@@ -13,13 +15,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use daemon::{Client, Daemon, spawn_in};
-use fake_llm::{Fake, Script};
+use daemon::{Client, Daemon, spawn_in, spawn_llm};
+use fake_llm::{Fake, Hang, Script};
 use mono::agent::{AgentCtx, TurnReport, run_turn};
 use mono::config::{Config, Paths};
 use mono::llm::{Client as LlmClient, Router};
 use mono::memory::embed::{Embedder, EmbedderSlot, HashEmbedder, IDLE_UNLOAD};
-use mono::memory::{FactKind, Memory, NewFact, Store};
+use mono::memory::writer::WRITER_PROMPT;
+use mono::memory::{FactKind, JobStatus, Memory, NewFact, Store};
 use mono::protocol::{ClientMsg, ServerMsg, Timings};
 use mono::tools::{FakeRunner, Registry, ToolCtx};
 use serde_json::{Value, json};
@@ -350,4 +353,432 @@ fn fast_turn_never_waits_for_memory() {
         }
         held.join().unwrap();
     });
+}
+
+// The background writer over the real monod.
+
+const WRITER: &str = "memory_writer = true\nwriter_poll = 0.05\nfake_embedder = true\n";
+const NURSE: &str = "The user's sister Mei is a nurse.";
+
+/// A valid `save_memory` call: the nurse fact, Mei, and an episode.
+fn save_memory() -> Script {
+    let args = json!({
+        "facts": [{"text": NURSE, "kind": "fact", "entities": ["Mei"]}],
+        "entities": [{"name": "Mei", "kind": "person", "aliases": []}],
+        "relations": [],
+        "profile": [],
+        "episode": "The user said their sister Mei is a nurse.",
+    });
+    Script::tool("save_memory", &args.to_string())
+}
+
+fn spawn_writer(dir: TempDir, fake: &Fake, extra: &str) -> Daemon {
+    spawn_in(dir, fake, 5.0, &json!([]), None, "false", extra)
+}
+
+fn reader(d: &Daemon) -> Store {
+    Store::open_reader(&d.state_dir().join("memory.db")).unwrap()
+}
+
+fn jobs(d: &Daemon) -> Vec<JobStatus> {
+    let s = reader(d);
+    s.jobs(&s.job_ids().unwrap()).unwrap()
+}
+
+fn facts(d: &Daemon) -> Vec<String> {
+    reader(d)
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.text)
+        .collect()
+}
+
+fn episodes(d: &Daemon) -> Vec<(Option<String>, String)> {
+    let c = rusqlite::Connection::open_with_flags(
+        d.state_dir().join("memory.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut st = c.prepare("SELECT conv, summary FROM episodes").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Polls `cond` every 20 ms for up to `within`.
+async fn until(within: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cond()
+}
+
+async fn end(c: &mut Client, conv: &str) {
+    c.send(&ClientMsg::End { conv: conv.into() }).await;
+}
+
+/// Sends `signal` to monod and waits for it to exit; returns its directory.
+fn stop(mut d: Daemon, signal: &str) -> TempDir {
+    let pid = d.child.id().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args([signal, &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let end = Instant::now() + Duration::from_secs(10);
+    while d.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "monod didn't exit after {signal}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::mem::replace(&mut d.dir, TempDir::new().unwrap())
+}
+
+fn is_writer(req: &Value) -> bool {
+    req["tool_choice"] == "required"
+}
+
+#[tokio::test]
+async fn end_queues_and_writes() {
+    let fake = Fake::start_seq(vec![Script::text(&["A nurse, nice."]), save_memory()]).await;
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    assert!(
+        until(Duration::from_secs(3), || facts(&d) == [NURSE]).await,
+        "{:?}",
+        facts(&d)
+    );
+    let names: Vec<String> = reader(&d)
+        .entities()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.contains(&"Mei".to_owned()), "{names:?}");
+    let eps = episodes(&d);
+    assert_eq!(eps.len(), 1, "{eps:?}");
+    assert_eq!(eps[0].0.as_deref(), Some("c1"));
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let w = &reqs[1];
+    assert!(is_writer(w), "{w}");
+    assert_eq!(w["max_tokens"], 1500);
+    let tools = w["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["function"]["name"], "save_memory");
+    let msgs = w["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["content"], WRITER_PROMPT);
+    let input: Value = serde_json::from_str(content(&msgs[1])).unwrap();
+    let transcript = input["transcript"].to_string();
+    assert!(!transcript.contains("<context>"), "{transcript}");
+    assert_eq!(
+        input["transcript"],
+        json!([
+            {"role": "user", "text": "my sister Mei is a nurse"},
+            {"role": "assistant", "text": "A nurse, nice."},
+        ])
+    );
+    // Done in the same transaction as the apply, and the transcript is gone (R10).
+    let j = jobs(&d);
+    assert_eq!(j.len(), 1);
+    assert!(j[0].done.is_some() && !j[0].has_payload, "{j:?}");
+    assert_eq!(j[0].attempts, 0);
+    assert_eq!(status(&mut c).await.memory_facts, 1);
+}
+
+#[tokio::test]
+async fn fast_only_conversation_not_queued() {
+    let fake = Fake::start(Script::text(&["unused"])).await;
+    let d = spawn_in(
+        TempDir::new().unwrap(),
+        &fake,
+        5.0,
+        &json!([["wpctl", "get-volume", "Volume: 0.30\n"]]),
+        None,
+        "false",
+        WRITER,
+    );
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "volume 30").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(fake.requests().is_empty());
+    assert!(jobs(&d).is_empty());
+}
+
+#[tokio::test]
+async fn writer_waits_for_busy_slot_then_falls_back() {
+    let local =
+        Fake::start(Script::text(&["unused"]).slots(json!([{"id": 0, "is_processing": true}])))
+            .await;
+    let cloud = Fake::start_seq(vec![Script::text(&["A nurse, nice."]), save_memory()]).await;
+    let llm = format!(
+        "[llm]\norder = [\"local\", \"cloud\"]\n\n[llm.local]\nurl = \"{}\"\nmodel = \"qwen4\"\n\n\
+         [llm.cloud]\nurl = \"{}\"\nmodel = \"luna\"\nslots = false\n",
+        local.base_url(),
+        cloud.base_url()
+    );
+    let d = spawn_llm(
+        TempDir::new().unwrap(),
+        &llm,
+        &local.root_url(),
+        5.0,
+        &json!([]),
+        None,
+        "false",
+        &format!("{WRITER}writer_wait = 0.5\n"),
+    );
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    let t0 = Instant::now();
+    end(&mut c, "c1").await;
+    assert!(until(Duration::from_secs(4), || cloud.requests().len() == 2).await);
+    let waited = t0.elapsed();
+    assert!(waited >= Duration::from_millis(500), "{waited:?}");
+    assert!(is_writer(&cloud.requests()[1]));
+    assert!(local.requests().is_empty(), "the writer never called local");
+    assert!(local.slot_hits() >= 2, "it probed while waiting");
+    assert!(until(Duration::from_secs(2), || facts(&d) == [NURSE]).await);
+}
+
+#[tokio::test]
+async fn writer_yields_to_a_turn() {
+    let fake = Fake::start_seq(vec![
+        Script::text(&["A nurse, nice."]),
+        Script::hang(Hang::AfterHeaders),
+        Script::text(&["Hi."]),
+        Script::hang(Hang::AfterHeaders),
+    ])
+    .await;
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    assert!(until(Duration::from_secs(3), || fake.requests().len() == 2).await);
+    assert!(is_writer(&fake.requests()[1]));
+    c.ask("c2", "hello").await;
+    let t = c.turn().await;
+    assert!(matches!(t.last(), Some(ServerMsg::Done { .. })), "{t:?}");
+    assert!(
+        fake.wait_disconnects(1).await,
+        "the writer call was dropped"
+    );
+    assert!(!is_writer(&fake.requests()[2]), "the turn went first");
+    let j = jobs(&d);
+    assert_eq!(j.len(), 1);
+    assert_eq!((j[0].attempts, j[0].done), (0, None), "{j:?}");
+    assert!(j[0].has_payload);
+}
+
+#[tokio::test]
+async fn bad_output_counts_attempt() {
+    let fake = Fake::start_seq(vec![
+        Script::text(&["A nurse, nice."]),
+        Script::tool("save_memory", r#"{"oops":1}"#),
+    ])
+    .await;
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    assert!(
+        until(Duration::from_secs(3), || jobs(&d)
+            .first()
+            .is_some_and(|j| j.attempts == 1))
+        .await
+    );
+    let j = &jobs(&d)[0];
+    assert_eq!(j.done, None);
+    assert!(j.has_payload, "kept for the next attempt");
+    let err = j.last_error.clone().unwrap();
+    assert!(!err.contains("oops") && !err.contains("Mei"), "{err}");
+    assert!(facts(&d).is_empty());
+    assert!(episodes(&d).is_empty());
+    // Backed off: no second writer call soon after.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn eviction_and_shutdown_queue() {
+    let fake = Fake::start(Script::text(&["Ok."])).await;
+    // Writer off: the jobs stay queued.
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, "fake_embedder = true\n");
+    let mut c = Client::connect(&d.sock()).await;
+    for i in 0..33 {
+        c.ask(&format!("c{i}"), &format!("note number {i}")).await;
+        c.turn().await;
+    }
+    // MAX_CONVS is 32: the 33rd evicted c0, the least recently used.
+    let keys = |d: &Daemon| -> Vec<String> { jobs(d).into_iter().map(|j| j.source_key).collect() };
+    assert!(until(Duration::from_secs(2), || keys(&d).len() == 1).await);
+    assert!(keys(&d)[0].starts_with("conv:c0:"), "{:?}", keys(&d));
+    drop(c);
+    let dir = stop(d, "-TERM");
+    let s = Store::open_reader(&dir.path().join("state/mono/memory.db")).unwrap();
+    let all = s.jobs(&s.job_ids().unwrap()).unwrap();
+    let mut convs: Vec<String> = all
+        .iter()
+        .map(|j| j.source_key.split(':').nth(1).unwrap().to_owned())
+        .collect();
+    convs.sort();
+    let mut want: Vec<String> = (0..33).map(|i| format!("c{i}")).collect();
+    want.sort();
+    assert_eq!(convs, want);
+    assert!(all.iter().all(|j| j.done.is_none() && j.has_payload));
+}
+
+/// Review Focus 4: a write cut off by SIGTERM or SIGKILL survives, isn't counted as an
+/// attempt, and is applied exactly once after restart.
+#[tokio::test]
+async fn restart_mid_write_applies_once() {
+    let first = Fake::start_seq(vec![
+        Script::text(&["A nurse, nice."]),
+        Script::hang(Hang::AfterHeaders),
+    ])
+    .await;
+    let d = spawn_writer(TempDir::new().unwrap(), &first, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    assert!(until(Duration::from_secs(3), || first.requests().len() == 2).await);
+    drop(c);
+    let dir = stop(d, "-TERM");
+    let pending = |dir: &TempDir| {
+        let s = Store::open_reader(&dir.path().join("state/mono/memory.db")).unwrap();
+        s.jobs(&s.job_ids().unwrap()).unwrap()
+    };
+    let j = pending(&dir);
+    assert_eq!(j.len(), 1);
+    assert_eq!(
+        (j[0].attempts, j[0].done, j[0].has_payload),
+        (0, None, true)
+    );
+
+    // Killed outright mid-call this time.
+    let second = Fake::start(Script::hang(Hang::AfterHeaders)).await;
+    let d = spawn_writer(dir, &second, WRITER);
+    assert!(until(Duration::from_secs(3), || second.requests().len() == 1).await);
+    assert!(is_writer(&second.requests()[0]));
+    let dir = stop(d, "-KILL");
+    let j = pending(&dir);
+    assert_eq!(
+        (j[0].attempts, j[0].done, j[0].has_payload),
+        (0, None, true)
+    );
+
+    let third = Fake::start(save_memory()).await;
+    let d = spawn_writer(dir, &third, WRITER);
+    assert!(until(Duration::from_secs(3), || facts(&d) == [NURSE]).await);
+    // Several polls later: still one write, one fact, one episode.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(third.requests().len(), 1);
+    assert_eq!(facts(&d), [NURSE]);
+    assert_eq!(episodes(&d).len(), 1);
+    let j = jobs(&d);
+    assert_eq!(j.len(), 1);
+    assert!(j[0].done.is_some() && !j[0].has_payload);
+}
+
+/// `[llm]` with `local` at `local_url` (slots) and then `cloud` (no slots) at `cloud`.
+fn two_providers(local_url: &str, cloud: &Fake) -> String {
+    format!(
+        "[llm]\norder = [\"local\", \"cloud\"]\n\n[llm.local]\nurl = \"{local_url}\"\nmodel = \"qwen4\"\n\n\
+         [llm.cloud]\nurl = \"{}\"\nmodel = \"luna\"\nslots = false\n",
+        cloud.base_url()
+    )
+}
+
+fn spawn_two(llm: &str, cloud: &Fake) -> Daemon {
+    spawn_llm(
+        TempDir::new().unwrap(),
+        llm,
+        &cloud.root_url(),
+        5.0,
+        &json!([]),
+        None,
+        "false",
+        WRITER,
+    )
+}
+
+async fn tell_and_end(d: &Daemon) {
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    let t = c.turn().await;
+    assert!(matches!(t.last(), Some(ServerMsg::Done { .. })), "{t:?}");
+    end(&mut c, "c1").await;
+}
+
+/// The standing config: CPA only. The writer goes there at once, never probes `/slots`,
+/// and runs alongside a turn (10.8).
+#[tokio::test]
+async fn cpa_only_writes_at_once_without_probing() {
+    let cloud = Fake::start_seq(vec![
+        Script::text(&["A nurse, nice."]),
+        save_memory(),
+        Script::text(&["Hi."]),
+    ])
+    .await;
+    let llm = format!(
+        "[llm]\norder = [\"cloud\"]\n\n[llm.cloud]\nurl = \"{}\"\nmodel = \"luna\"\nslots = false\n",
+        cloud.base_url()
+    );
+    let d = spawn_two(&llm, &cloud);
+    tell_and_end(&d).await;
+    assert!(until(Duration::from_secs(3), || facts(&d) == [NURSE]).await);
+    assert_eq!(cloud.slot_hits(), 0);
+    assert!(is_writer(&cloud.requests()[1]));
+}
+
+/// R9: a local server that refuses connections is down, so the write goes to the next
+/// provider at once instead of waiting 10 minutes.
+#[tokio::test]
+async fn refused_local_goes_to_the_next_at_once() {
+    let cloud = Fake::start_seq(vec![Script::text(&["A nurse, nice."]), save_memory()]).await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let d = spawn_two(
+        &two_providers(&format!("http://127.0.0.1:{port}/v1"), &cloud),
+        &cloud,
+    );
+    tell_and_end(&d).await;
+    // writer_wait is the default 10 minutes: only `Down` explains a write now.
+    assert!(until(Duration::from_secs(3), || facts(&d) == [NURSE]).await);
+    assert_eq!(jobs(&d)[0].attempts, 0);
+}
+
+/// 10.3: local looked free but failed before its first event: the next provider gets the
+/// job at once and no attempt is counted.
+#[tokio::test]
+async fn failing_local_call_is_not_an_attempt() {
+    let local = Fake::start(Script::status(500)).await;
+    let cloud = Fake::start_seq(vec![Script::text(&["A nurse, nice."]), save_memory()]).await;
+    let d = spawn_two(&two_providers(&local.base_url(), &cloud), &cloud);
+    tell_and_end(&d).await;
+    assert!(until(Duration::from_secs(3), || facts(&d) == [NURSE]).await);
+    // The turn's try and the writer's try.
+    assert_eq!(local.requests().len(), 2);
+    assert!(is_writer(&local.requests()[1]));
+    let j = jobs(&d);
+    assert_eq!((j[0].attempts, j[0].last_error.clone()), (0, None));
 }

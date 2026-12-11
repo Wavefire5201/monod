@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::embed::{Vector, to_blob};
+use super::writer::{Job, JobSource};
 use super::{MemoryError, schema};
 
 /// Longest fact, in characters. Leaves room for the date prefix inside the context block's
@@ -111,6 +112,32 @@ pub struct NewFact {
     pub valid_from: Option<Timestamp>,
     /// The conversation it came from.
     pub source_conv: Option<String>,
+}
+
+/// Attempts a write job gets before it is given up.
+pub const JOB_ATTEMPTS: u32 = 5;
+
+/// A queued write's state. Its transcript is never included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobStatus {
+    /// Row id.
+    pub id: i64,
+    /// `conversation` or `hermes`.
+    pub kind: String,
+    /// The dedup key (`conv:<id>:<start>` for conversations).
+    pub source_key: String,
+    /// When it was queued.
+    pub queued: Timestamp,
+    /// Failed attempts so far.
+    pub attempts: u32,
+    /// The last failure's short reason.
+    pub last_error: Option<String>,
+    /// When it was applied.
+    pub done: Option<Timestamp>,
+    /// What applying it did (ids and counts, JSON).
+    pub outcome: Option<String>,
+    /// Whether the transcript is still stored.
+    pub has_payload: bool,
 }
 
 /// The memory database.
@@ -727,6 +754,155 @@ impl Store {
         now: Timestamp,
     ) -> Result<(), MemoryError> {
         relate_in(&self.conn, subj, pred, obj, fact, now)
+    }
+
+    /// Queues `job` for the writer under `source_key`, or under a key made from the
+    /// conversation id and start time when `None`. Returns the new job's id, or `None` when
+    /// a job with that key already exists.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn enqueue(
+        &mut self,
+        job: &Job,
+        source_key: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Option<i64>, MemoryError> {
+        let (kind, key) = match job.source {
+            JobSource::Conversation => (
+                "conversation",
+                source_key.map_or_else(
+                    || {
+                        format!(
+                            "conv:{}:{}",
+                            job.conv.as_deref().unwrap_or_default(),
+                            job.started.as_microsecond()
+                        )
+                    },
+                    str::to_owned,
+                ),
+            ),
+            JobSource::HermesUser | JobSource::HermesNotes => (
+                "hermes",
+                source_key
+                    .map_or_else(|| format!("hermes:{}", now.as_microsecond()), str::to_owned),
+            ),
+        };
+        let payload =
+            serde_json::to_string(job).map_err(|e| MemoryError::Invalid(e.to_string()))?;
+        let n = self.conn.execute(
+            "INSERT INTO pending_writes(kind, source_key, payload, queued) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(source_key) DO NOTHING",
+            params![kind, key, payload, now.as_second()],
+        )?;
+        Ok((n == 1).then(|| self.conn.last_insert_rowid()))
+    }
+
+    /// The oldest job that isn't done, has fewer than [`JOB_ATTEMPTS`] attempts and is due
+    /// at `now`, with when it was queued. A job whose payload doesn't parse is ended as
+    /// failed and skipped.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn next_job(
+        &mut self,
+        now: Timestamp,
+    ) -> Result<Option<(i64, Job, Timestamp)>, MemoryError> {
+        loop {
+            let row: Option<(i64, String, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT id, payload, queued FROM pending_writes
+                     WHERE done IS NULL AND attempts < ?1 AND (next_try IS NULL OR next_try <= ?2)
+                     ORDER BY queued, id LIMIT 1",
+                    params![JOB_ATTEMPTS, now.as_second()],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((id, payload, queued)) = row else {
+                return Ok(None);
+            };
+            let queued = Timestamp::from_second(queued).unwrap_or(Timestamp::UNIX_EPOCH);
+            match serde_json::from_str::<Job>(&payload) {
+                Ok(job) => return Ok(Some((id, job, queued))),
+                Err(_) => {
+                    self.conn.execute(
+                        "UPDATE pending_writes SET attempts = ?2, payload = '{}',
+                             last_error = 'unreadable payload' WHERE id = ?1",
+                        params![id, JOB_ATTEMPTS],
+                    )?;
+                }
+            }
+        }
+    }
+
+    /// Counts a failed attempt of job `id` with a short reason (never transcript text). The
+    /// next try waits 60 s × attempts; the last attempt clears the transcript (N10).
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn fail_job(&mut self, id: i64, err: &str, now: Timestamp) -> Result<(), MemoryError> {
+        // The right-hand sides all see the old `attempts`.
+        self.conn.execute(
+            "UPDATE pending_writes SET attempts = attempts + 1, last_error = ?2,
+                 next_try = ?3 + 60 * (attempts + 1),
+                 payload = CASE WHEN attempts + 1 >= ?4 THEN '{}' ELSE payload END
+             WHERE id = ?1 AND done IS NULL",
+            params![id, err, now.as_second(), JOB_ATTEMPTS],
+        )?;
+        Ok(())
+    }
+
+    /// The state of jobs `ids` that exist, by id.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn jobs(&self, ids: &[i64]) -> Result<Vec<JobStatus>, MemoryError> {
+        let ts = |s: Option<i64>| s.and_then(|s| Timestamp::from_second(s).ok());
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, kind, source_key, queued, attempts, last_error, done, outcome,
+                 payload IS NOT NULL AND payload <> '{}'
+             FROM pending_writes WHERE id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let row = st
+                .query_row([id], |r| {
+                    Ok(JobStatus {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        source_key: r.get(2)?,
+                        queued: ts(r.get(3)?).unwrap_or(Timestamp::UNIX_EPOCH),
+                        attempts: r.get(4)?,
+                        last_error: r.get(5)?,
+                        done: ts(r.get(6)?),
+                        outcome: r.get(7)?,
+                        has_payload: r.get(8)?,
+                    })
+                })
+                .optional()?;
+            out.extend(row);
+        }
+        out.sort_by_key(|j| j.id);
+        Ok(out)
+    }
+
+    /// Every job id, oldest first.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn job_ids(&self) -> Result<Vec<i64>, MemoryError> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT id FROM pending_writes ORDER BY id")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The connection, for reads by recall.
@@ -1659,6 +1835,123 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, [a, b]);
         assert!(s.facts_in(&[]).unwrap().is_empty());
+    }
+
+    fn conv_job(conv: &str, text: &str) -> Job {
+        Job {
+            source: JobSource::Conversation,
+            conv: Some(conv.into()),
+            started: t(0),
+            ended: t(60),
+            lines: vec![crate::memory::writer::Line {
+                role: crate::memory::writer::Role::User,
+                text: text.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn queue_dedups_orders_and_backs_off() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = conv_job("c1", "my sister Mei is a nurse");
+        let id = s.enqueue(&a, None, t(10)).unwrap().unwrap();
+        // The same conversation (id and start) again: already queued.
+        assert_eq!(s.enqueue(&a, None, t(11)).unwrap(), None);
+        let b = conv_job("c2", "I live in Porto");
+        let hermes = Job {
+            source: JobSource::HermesUser,
+            conv: None,
+            ..b.clone()
+        };
+        let h = s
+            .enqueue(&hermes, Some("hermes:abc"), t(12))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.enqueue(&hermes, Some("hermes:abc"), t(13)).unwrap(), None);
+        let id2 = s.enqueue(&b, None, t(12)).unwrap().unwrap();
+        assert_eq!(s.job_ids().unwrap(), [id, h, id2]);
+
+        assert_eq!(s.next_job(t(20)).unwrap(), Some((id, a.clone(), t(10))));
+        s.fail_job(id, "status 500", t(20)).unwrap();
+        // 60 s backoff: the next job comes first meanwhile.
+        assert_eq!(s.next_job(t(79)).unwrap().unwrap().0, h);
+        let st = &s.jobs(&[id]).unwrap()[0];
+        assert_eq!(
+            (
+                st.attempts,
+                st.last_error.as_deref(),
+                st.has_payload,
+                st.done
+            ),
+            (1, Some("status 500"), true, None)
+        );
+        assert_eq!(st.kind, "conversation");
+        assert!(st.source_key.starts_with("conv:c1:"), "{}", st.source_key);
+        assert_eq!(s.jobs(&[h]).unwrap()[0].kind, "hermes");
+        // Due again 60 s × attempts after the failure.
+        s.fail_job(h, "x", t(79)).unwrap();
+        s.fail_job(id2, "x", t(79)).unwrap();
+        assert_eq!(s.next_job(t(80)).unwrap().unwrap().0, id);
+        s.fail_job(id, "timeout", t(80)).unwrap();
+        assert_eq!(s.next_job(t(199)).unwrap().unwrap().0, h);
+        assert_eq!(s.jobs(&[id]).unwrap()[0].attempts, 2);
+        assert!(s.jobs(&[999]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fifth_failure_clears_the_transcript() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .enqueue(&conv_job("c1", "my sister Mei is a nurse"), None, t(0))
+            .unwrap()
+            .unwrap();
+        for i in 0..JOB_ATTEMPTS {
+            let now = t(i64::from(i) * 1000);
+            assert_eq!(s.next_job(now).unwrap().unwrap().0, id);
+            s.fail_job(id, "rejected", now).unwrap();
+        }
+        let st = &s.jobs(&[id]).unwrap()[0];
+        assert_eq!((st.attempts, st.has_payload), (JOB_ATTEMPTS, false));
+        assert_eq!(st.last_error.as_deref(), Some("rejected"));
+        assert_eq!(s.next_job(t(1_000_000)).unwrap(), None);
+        assert_eq!(
+            count(
+                &mut s,
+                "SELECT count(*) FROM pending_writes WHERE payload LIKE '%Mei%'"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn done_and_unreadable_jobs_are_skipped() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s
+            .enqueue(&conv_job("c1", "hi"), None, t(0))
+            .unwrap()
+            .unwrap();
+        let b = s
+            .enqueue(&conv_job("c2", "hi"), None, t(1))
+            .unwrap()
+            .unwrap();
+        let c = s
+            .enqueue(&conv_job("c3", "hi"), None, t(2))
+            .unwrap()
+            .unwrap();
+        s.conn()
+            .execute("UPDATE pending_writes SET done = 5 WHERE id = ?1", [a])
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE pending_writes SET payload = 'junk' WHERE id = ?1",
+                [b],
+            )
+            .unwrap();
+        assert_eq!(s.next_job(t(10)).unwrap().unwrap().0, c);
+        let st = &s.jobs(&[b]).unwrap()[0];
+        assert_eq!((st.attempts, st.has_payload), (JOB_ATTEMPTS, false));
+        assert_eq!(st.done, None);
+        assert_eq!(s.jobs(&[a]).unwrap()[0].done, Some(t(-1_765_000_000 + 5)));
     }
 
     #[test]

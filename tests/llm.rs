@@ -639,3 +639,77 @@ async fn image_needs_local_name_and_loopback_host() {
     assert!(!router(off_loopback(&l), cpa(&c), 0).local_vision().await);
     assert_eq!(l.models_hits(), 0);
 }
+
+/// Ruling N7: busy and slow are worth waiting for; refused, non-2xx and junk are not.
+#[tokio::test]
+async fn slot_state_three_ways() {
+    use mono::llm::SlotState;
+    async fn state(s: Script) -> SlotState {
+        let l = Fake::start(s).await;
+        router(local(&l), cpa(&l), 0).slot_state("local").await
+    }
+    let c = Fake::start(Script::text(&["x"])).await;
+    let r = router(local(&c), cpa(&c), 0);
+    assert_eq!(
+        r.order(),
+        [("local".to_owned(), true), ("cpa".to_owned(), false)]
+    );
+    assert_eq!(r.slot_state("cpa").await, SlotState::Free);
+    assert_eq!(r.slot_state("nope").await, SlotState::Down);
+    assert_eq!(state(Script::default()).await, SlotState::Free);
+    assert_eq!(
+        state(Script::default().slots(busy())).await,
+        SlotState::Busy
+    );
+    let slow = Script::default().slots_delay(Duration::from_millis(500));
+    assert_eq!(state(slow).await, SlotState::Busy);
+    assert_eq!(
+        state(Script::default().slots(json!({"error": "no"}))).await,
+        SlotState::Down
+    );
+    // Nothing listening.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut gone = local(&c);
+    gone.url = format!("http://127.0.0.1:{port}/v1").parse().unwrap();
+    let r = router(gone, cpa(&c), 0);
+    assert_eq!(r.slot_state("local").await, SlotState::Down);
+    assert_eq!(r.slot_flag().get(), Some(false));
+    assert!(!r.slot_free("local").await);
+}
+
+/// One provider, no retry, no first-token deadline.
+#[tokio::test]
+async fn stream_on_uses_only_the_named_provider() {
+    let l = Fake::start(Script::status(500)).await;
+    let c = Fake::start(Script::text(&["late"])).await;
+    let r = router(local(&l), cpa(&c), 0);
+    let (tx, _rx) = mpsc::channel(64);
+    let res = r
+        .stream_on("local", body(), tx, CancellationToken::new())
+        .await;
+    assert!(matches!(res, Err(LlmError::Status(500, _))), "{res:?}");
+    assert!(c.requests().is_empty(), "no fallback");
+    assert_eq!(l.slot_hits(), 0, "no probe");
+    // A first token later than the provider's timeout is still waited for.
+    let mut slow = Script::text(&["late"]);
+    slow.chunks[0].0 = Duration::from_millis(300);
+    let l = Fake::start(slow).await;
+    let mut p = local(&l);
+    p.first_token_timeout = Duration::from_millis(50);
+    let r = router(p, cpa(&c), 0);
+    let (tx, mut rx) = mpsc::channel(64);
+    r.stream_on("local", body(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await, Some(text("late")));
+    assert!(c.requests().is_empty());
+    let (tx, _rx) = mpsc::channel(64);
+    let res = r
+        .stream_on("nope", body(), tx, CancellationToken::new())
+        .await;
+    assert_eq!(res, Err(LlmError::NoProvider));
+}

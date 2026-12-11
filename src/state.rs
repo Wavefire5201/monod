@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::config::{Config, Paths};
 use crate::memory::MemoryState;
@@ -31,6 +31,13 @@ pub struct State {
     pub memory_facts: Rc<Cell<u64>>,
     /// Whether memory is on (see [`crate::memory::Memory::state`]).
     pub memory_state: Rc<Cell<MemoryState>>,
+    /// Turns running now; the memory writer waits for none on a `slots` provider.
+    pub turns_running: Cell<usize>,
+    /// Notified (`notify_waiters`) when a turn starts, so a writer call on a `slots`
+    /// provider yields to it.
+    pub turn_started: Notify,
+    /// Wakes the memory writer when a job was queued.
+    pub writer_wake: Rc<Notify>,
 }
 
 impl State {
@@ -46,6 +53,9 @@ impl State {
             slot_free: Rc::default(),
             memory_facts: Rc::default(),
             memory_state: Rc::new(Cell::new(MemoryState::Off)),
+            turns_running: Cell::new(0),
+            turn_started: Notify::new(),
+            writer_wake: Rc::default(),
         }
     }
 

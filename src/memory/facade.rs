@@ -564,6 +564,23 @@ impl Memory {
         .await
     }
 
+    /// Runs `f` on the blocking pool with the writer connection and the embedder if it is
+    /// loaded (never starting a load): the memory writer's queue, input and apply work. The
+    /// writer lock keeps it one background job at a time (rule c).
+    ///
+    /// # Errors
+    /// Memory is disabled, or `f`'s error.
+    pub async fn with_writer<T, F>(&self, f: F) -> Result<T, MemoryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store, Option<&dyn Embedder>) -> Result<T, MemoryError> + Send + 'static,
+    {
+        let inner = self.inner()?;
+        let emb = inner.slot.as_ref().and_then(EmbedderSlot::peek);
+        let mut store = Arc::clone(&inner.writer).lock_owned().await;
+        blocking(move || f(&mut store, emb.as_deref())).await
+    }
+
     /// The stored profile rows; empty when disabled or on error.
     pub async fn profile_rows(&self) -> Vec<(String, String)> {
         let Ok(inner) = self.inner() else {
