@@ -81,11 +81,8 @@ async fn run() -> ExitCode {
     }
     let run = runner();
     mono::tools::stop_leftover_browser(run.as_ref()).await;
-    // A broken database must not take the assistant down with it (ruling N5).
-    let memory = Rc::new(Memory::open(&paths, &config).unwrap_or_else(|e| {
-        tracing::error!(error = %e, "memory: cannot open the database; memory is off");
-        Memory::disabled()
-    }));
+    // A broken database must not take the assistant down with it (ruling N5); tick retries.
+    let memory = Rc::new(Memory::open_or_disabled(&paths, &config));
     let agent = match agent(&config, &paths, run).await {
         Ok(a) => Rc::new(a.with_memory(memory.clone())),
         Err(e) => return fail(&e),
@@ -93,7 +90,8 @@ async fn run() -> ExitCode {
     let state = Rc::new(
         State::new(config, paths)
             .with_slot_flag(agent.router.slot_flag())
-            .with_memory_count(memory.facts_count()),
+            .with_memory_count(memory.facts_count())
+            .with_memory_state(memory.state()),
     );
     let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();

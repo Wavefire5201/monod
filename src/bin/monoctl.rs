@@ -132,6 +132,7 @@ fn print_status(s: &StatusInfo) {
     println!("model: {}", s.model);
     println!("slot_free: {}", s.slot_free);
     println!("memory_facts: {}", s.memory_facts);
+    println!("memory: {}", s.memory);
     println!("rss_mb: {}", s.rss_mb);
     println!("uptime_s: {}", s.uptime_s);
     for (name, n) in &s.served {

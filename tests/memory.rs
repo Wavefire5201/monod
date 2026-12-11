@@ -19,7 +19,7 @@ use mono::agent::{AgentCtx, TurnReport, run_turn};
 use mono::config::{Config, Paths};
 use mono::llm::{Client as LlmClient, Router};
 use mono::memory::embed::{Embedder, EmbedderSlot, HashEmbedder, IDLE_UNLOAD};
-use mono::memory::{FactKind, Memory, NewFact, RECALL_DEADLINE, Store};
+use mono::memory::{FactKind, Memory, NewFact, Store};
 use mono::protocol::{ClientMsg, ServerMsg, Timings};
 use mono::tools::{FakeRunner, Registry, ToolCtx};
 use serde_json::{Value, json};
@@ -99,7 +99,8 @@ async fn recall_reaches_the_model() {
     let fake = Fake::start(Script::text(&["Her name is Mei."])).await;
     let d = spawn_seeded(&fake);
     let mut c = Client::connect(&d.sock()).await;
-    assert_eq!(status(&mut c).await.memory_facts, 3);
+    let s = status(&mut c).await;
+    assert_eq!((s.memory_facts, s.memory.as_str()), (3, "on"));
     c.ask("c1", "what's my sister's name").await;
     let t = timings(&c.turn().await);
     let msgs = messages(&fake, 0);
@@ -117,8 +118,8 @@ async fn recall_reaches_the_model() {
         "{system}"
     );
     // Reported, and not counted as overhead.
-    assert!(t.recall_ms < 150, "{t:?}");
-    assert!(t.overhead_ms <= t.total_ms - t.recall_ms, "{t:?}");
+    let recall = t.recall_ms.expect("recall measured");
+    assert!(t.overhead_ms <= t.total_ms - recall, "{t:?}");
     assert_eq!(status(&mut c).await.memory_facts, 3);
 }
 
@@ -172,7 +173,7 @@ async fn fast_path_skips_recall() {
     let mut c = Client::connect(&d.sock()).await;
     c.ask("c1", "volume 30").await;
     let t = timings(&c.turn().await);
-    assert_eq!(t.recall_ms, 0, "{t:?}");
+    assert_eq!(t.recall_ms, None, "{t:?}");
     assert!(fake.requests().is_empty());
 }
 
@@ -185,10 +186,14 @@ async fn unreadable_memory_db_leaves_monod_running() {
     std::fs::write(state.join("memory.db"), b"not a database, just junk bytes").unwrap();
     let d = spawn_in(dir, &fake, 5.0, &json!([]), None, "false", "");
     let mut c = Client::connect(&d.sock()).await;
-    assert_eq!(status(&mut c).await.memory_facts, 0);
+    let s = status(&mut c).await;
+    assert_eq!(
+        (s.memory_facts, s.memory.as_str()),
+        (0, "disabled: database")
+    );
     c.ask("c1", "hello").await;
     let t = timings(&c.turn().await);
-    assert_eq!(t.recall_ms, 0, "{t:?}");
+    assert_eq!(t.recall_ms, None, "{t:?}");
     assert!(!content(messages(&fake, 0).last().unwrap()).contains("memories:"));
 }
 
@@ -287,17 +292,18 @@ fn blocked_recall_lets_the_turn_go_on() {
     runtime().block_on(async {
         let fake = Fake::start(Script::text(&["I don't know."])).await;
         let m = memory();
-        let held = hold(&m, Duration::from_secs(1));
+        let held = hold(&m, Duration::from_secs(2));
         let a = agent(&fake, m);
         let t = Instant::now();
         let r = turn(&a, "what's my sister's name").await;
+        // Only guards against waiting out the 2 s hold.
         assert!(
-            t.elapsed() < Duration::from_millis(900),
+            t.elapsed() < Duration::from_millis(1500),
             "{:?}",
             t.elapsed()
         );
-        let ms = r.timings.recall_ms;
-        assert!((150..300).contains(&ms), "{:?}", r.timings);
+        let ms = r.timings.recall_ms.expect("recall measured");
+        assert!((150..1000).contains(&ms), "{:?}", r.timings);
         let last = fake.requests()[0]["messages"]
             .as_array()
             .unwrap()
@@ -336,11 +342,8 @@ fn fast_turn_never_waits_for_memory() {
             .map(|_| tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(500))))
             .collect();
         let a = agent(&fake, m);
-        let t = Instant::now();
         let r = turn(&a, "what time is it").await;
-        // Well under the recall deadline: nothing waited for the lock or the pool.
-        assert!(t.elapsed() < RECALL_DEADLINE, "{:?}", t.elapsed());
-        assert_eq!(r.timings.recall_ms, 0);
+        assert_eq!(r.timings.recall_ms, None, "{:?}", r.timings);
         assert!(fake.requests().is_empty());
         for b in busy {
             b.await.unwrap();

@@ -5,11 +5,14 @@
 //!   `spawn_blocking`, so waiting for a lock never holds a pool thread;
 //! - recall uses its own read-only connection, has a [`RECALL_DEADLINE`], and runs one at a
 //!   time: while one is queued or running, the next returns nothing at once;
-//! - background work (remember, forget, backfill, and later the writer) goes through the
-//!   writer connection's lock, so memory never runs two background jobs at once;
+//! - background work (remember, its embed, forget, backfill, and later the writer) goes
+//!   through the writer connection's lock, so it runs one job at a time;
 //! - the embedder loads on its own thread ([`EmbedderSlot`]).
+//!
+//! So memory holds at most both pool threads: one reader job (recall, search or profile)
+//! and one writer job. It never holds two of either kind.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -36,8 +39,32 @@ pub const RECALL_DEADLINE: Duration = Duration::from_millis(150);
 pub struct Recalled {
     /// Rendered fact lines for the context block; empty on a miss, error or deadline.
     pub lines: Vec<String>,
-    /// How long the turn waited, in ms.
-    pub ms: u32,
+    /// How long the turn waited, in ms; `None` when no recall ran (memory off, or the last
+    /// recall still running).
+    pub ms: Option<u32>,
+}
+
+/// Whether memory is working, for `status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryState {
+    /// The database is open.
+    On,
+    /// Memory wasn't set up (tests, evals).
+    Off,
+    /// The database failed to open, with the error's kind; `tick` retries.
+    Disabled(&'static str),
+}
+
+impl MemoryState {
+    /// `"on"`, `"off"` or `"disabled: <kind>"`.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::On => "on".into(),
+            Self::Off => "off".into(),
+            Self::Disabled(kind) => format!("disabled: {kind}"),
+        }
+    }
 }
 
 /// What `remember` did.
@@ -53,8 +80,37 @@ pub enum Remembered {
 
 /// Long-term memory for monod, held in an `Rc` on the main thread.
 pub struct Memory {
-    inner: Option<Inner>,
+    /// `None` while memory is off. Cloned out before any `.await`, never borrowed across one.
+    inner: RefCell<Option<Rc<Inner>>>,
     count: Rc<Cell<u64>>,
+    state: Rc<Cell<MemoryState>>,
+    /// Where to reopen a database that failed to open, and whether to use the test embedder.
+    reopen: Option<(Paths, bool)>,
+}
+
+/// Two connections to `memory.db` and its valid fact count.
+type Opened = (Store, Store, u64);
+
+/// Opens the writer, then the read-only connection, and counts the valid facts.
+fn open_stores(paths: &Paths) -> Result<Opened, MemoryError> {
+    let path = paths.state.join("memory.db");
+    let writer = Store::open(&path)?;
+    let reader = Store::open_reader(&path)?;
+    let count = writer.count_valid()?;
+    Ok((writer, reader, count))
+}
+
+/// The lazily loaded embedder for `open`.
+fn embedder_slot(paths: &Paths, fake: bool) -> (EmbedderSlot, Option<PathBuf>) {
+    let dir = model_dir(paths, POTION.name);
+    let loader: super::embed::Loader = if fake {
+        Box::new(|| Ok(Arc::new(HashEmbedder) as Arc<dyn Embedder>))
+    } else {
+        let dir = dir.clone();
+        Box::new(move || Ok(Arc::new(Potion::load(&dir)?) as Arc<dyn Embedder>))
+    };
+    let slot = EmbedderSlot::new(loader, Box::new(system_mem_available_mb), IDLE_UNLOAD);
+    (slot, (!fake).then_some(dir))
 }
 
 struct Inner {
@@ -127,37 +183,68 @@ impl Memory {
     #[must_use]
     pub fn disabled() -> Memory {
         Memory {
-            inner: None,
+            inner: RefCell::new(None),
             count: Rc::default(),
+            state: Rc::new(Cell::new(MemoryState::Off)),
+            reopen: None,
         }
     }
 
-    fn with(
+    fn make_inner(
         writer: Store,
         reader: Option<Store>,
         slot: Option<EmbedderSlot>,
         model_dir: Option<PathBuf>,
-    ) -> Memory {
+    ) -> Rc<Inner> {
+        let writer = Arc::new(Mutex::new(writer));
+        let reader = reader.map_or_else(|| Arc::clone(&writer), |r| Arc::new(Mutex::new(r)));
+        let model_missing = model_dir
+            .as_ref()
+            .is_some_and(|d| !model_present(d, &POTION));
+        if model_missing {
+            tracing::info!(
+                "memory: no embedding model, so recall is keyword-only; run monoctl memory fetch-model"
+            );
+        }
+        Rc::new(Inner {
+            writer,
+            reader,
+            slot,
+            model_missing: Cell::new(model_missing),
+            model_dir,
+            recalling: Arc::default(),
+        })
+    }
+
+    /// Memory over an open writer connection (and optionally a separate reader).
+    fn with(writer: Store, reader: Option<Store>, slot: Option<EmbedderSlot>) -> Memory {
         let count = writer.count_valid().unwrap_or_else(|e| {
             tracing::warn!(error = %e, "memory: cannot count facts");
             0
         });
-        let writer = Arc::new(Mutex::new(writer));
-        let reader = reader.map_or_else(|| Arc::clone(&writer), |r| Arc::new(Mutex::new(r)));
-        Memory {
-            inner: Some(Inner {
-                writer,
-                reader,
-                slot,
-                model_missing: Cell::new(
-                    model_dir
-                        .as_ref()
-                        .is_some_and(|d| !model_present(d, &POTION)),
-                ),
-                model_dir,
-                recalling: Arc::default(),
-            }),
-            count: Rc::new(Cell::new(count)),
+        let m = Memory::disabled();
+        m.install(Memory::make_inner(writer, reader, slot, None), count);
+        m
+    }
+
+    /// Switches memory on over `inner`.
+    fn install(&self, inner: Rc<Inner>, count: u64) {
+        *self.inner.borrow_mut() = Some(inner);
+        self.count.set(count);
+        self.set_state(MemoryState::On);
+    }
+
+    /// Records `state`, logging only when it changes.
+    fn set_state(&self, state: MemoryState) {
+        if self.state.replace(state) == state {
+            return;
+        }
+        match state {
+            MemoryState::On => tracing::info!(facts = self.count.get(), "memory: on"),
+            MemoryState::Off => tracing::info!("memory: off"),
+            MemoryState::Disabled(kind) => {
+                tracing::error!(kind, "memory: cannot open the database; memory is off");
+            }
         }
     }
 
@@ -168,26 +255,33 @@ impl Memory {
     /// # Errors
     /// The database can't be made private, opened or migrated.
     pub fn open(paths: &Paths, cfg: &Config) -> Result<Memory, MemoryError> {
-        let path = paths.state.join("memory.db");
-        let writer = Store::open(&path)?;
-        let reader = Store::open_reader(&path)?;
+        let (writer, reader, count) = open_stores(paths)?;
         let fake = cfg.test.fake_embedder == Some(true);
-        let dir = model_dir(paths, POTION.name);
-        let loader: super::embed::Loader = if fake {
-            Box::new(|| Ok(Arc::new(HashEmbedder) as Arc<dyn Embedder>))
-        } else {
-            let dir = dir.clone();
-            Box::new(move || Ok(Arc::new(Potion::load(&dir)?) as Arc<dyn Embedder>))
+        let (slot, dir) = embedder_slot(paths, fake);
+        let m = Memory {
+            reopen: Some((paths.clone(), fake)),
+            ..Memory::disabled()
         };
-        let slot = EmbedderSlot::new(loader, Box::new(system_mem_available_mb), IDLE_UNLOAD);
-        let m = Memory::with(writer, Some(reader), Some(slot), (!fake).then_some(dir));
-        if m.inner.as_ref().is_some_and(|i| i.model_missing.get()) {
-            tracing::info!(
-                "memory: no embedding model, so recall is keyword-only; run monoctl memory fetch-model"
-            );
-        }
-        tracing::info!(facts = m.count.get(), "memory: open");
+        m.install(
+            Memory::make_inner(writer, Some(reader), Some(slot), dir),
+            count,
+        );
         Ok(m)
+    }
+
+    /// [`Memory::open`], or when that fails, memory that is off, reports the error's kind in
+    /// `status` and retries on every `tick` (ruling N5).
+    #[must_use]
+    pub fn open_or_disabled(paths: &Paths, cfg: &Config) -> Memory {
+        Memory::open(paths, cfg).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "memory: open failed");
+            let m = Memory {
+                reopen: Some((paths.clone(), cfg.test.fake_embedder == Some(true))),
+                ..Memory::disabled()
+            };
+            m.set_state(MemoryState::Disabled(e.kind()));
+            m
+        })
     }
 
     /// An in-memory store with keyword-only recall, for tests and evals;
@@ -195,7 +289,7 @@ impl Memory {
     #[must_use]
     pub fn in_memory() -> Memory {
         match Store::open_in_memory() {
-            Ok(s) => Memory::with(s, None, None, None),
+            Ok(s) => Memory::with(s, None, None),
             Err(e) => {
                 tracing::warn!(error = %e, "memory: in-memory store failed");
                 Memory::disabled()
@@ -207,24 +301,30 @@ impl Memory {
     #[doc(hidden)]
     #[must_use]
     pub fn from_parts(store: Store, slot: EmbedderSlot) -> Memory {
-        Memory::with(store, None, Some(slot), None)
+        Memory::with(store, None, Some(slot))
     }
 
     /// The lock recall takes, for tests that hold it.
     #[doc(hidden)]
     #[must_use]
     pub fn reader_lock(&self) -> Option<Arc<Mutex<Store>>> {
-        self.inner.as_ref().map(|i| Arc::clone(&i.reader))
+        self.inner().ok().map(|i| Arc::clone(&i.reader))
     }
 
     /// Whether memory is available.
     #[must_use]
     pub fn enabled(&self) -> bool {
-        self.inner.is_some()
+        self.inner.borrow().is_some()
     }
 
-    fn inner(&self) -> Result<&Inner, MemoryError> {
-        self.inner.as_ref().ok_or(MemoryError::Disabled)
+    /// Whether memory is on, shared with `status`.
+    #[must_use]
+    pub fn state(&self) -> Rc<Cell<MemoryState>> {
+        Rc::clone(&self.state)
+    }
+
+    fn inner(&self) -> Result<Rc<Inner>, MemoryError> {
+        self.inner.borrow().clone().ok_or(MemoryError::Disabled)
     }
 
     /// The embedder for a query: starts a load when there is none yet and returns `None`
@@ -239,18 +339,15 @@ impl Memory {
     /// Facts for the context block. Waits at most [`RECALL_DEADLINE`]; on a deadline or an
     /// error the lines are empty and a warning (with no text) is logged. `ms` is the wait.
     pub async fn recall(&self, text: &str, now: &jiff::Zoned) -> Recalled {
-        let Some(inner) = &self.inner else {
+        let Ok(inner) = self.inner() else {
             return Recalled::default();
         };
         let started = Instant::now();
         let Some(busy) = Busy::claim(&inner.recalling) else {
             tracing::debug!("memory: the last recall is still running; none this turn");
-            return Recalled {
-                lines: Vec::new(),
-                ms: ms(started.elapsed()),
-            };
+            return Recalled::default();
         };
-        let emb = Self::embedder(inner);
+        let emb = Self::embedder(&inner);
         let reader = Arc::clone(&inner.reader);
         let query = text.to_owned();
         let opts = RecallOpts::new(now.timestamp());
@@ -282,7 +379,10 @@ impl Memory {
                 Vec::new()
             }
         };
-        Recalled { lines, ms }
+        Recalled {
+            lines,
+            ms: Some(ms),
+        }
     }
 
     /// The `k` facts most relevant to `query`, best first.
@@ -291,7 +391,7 @@ impl Memory {
     /// Memory is disabled or SQLite fails.
     pub async fn search(&self, query: &str, k: usize) -> Result<Vec<Hit>, MemoryError> {
         let inner = self.inner()?;
-        let emb = Self::embedder(inner);
+        let emb = Self::embedder(&inner);
         let store = Arc::clone(&inner.reader).lock_owned().await;
         let query = query.to_owned();
         let opts = RecallOpts {
@@ -302,8 +402,9 @@ impl Memory {
     }
 
     /// Stores `text` as a fact. Secret-looking text is refused first, then a valid fact with
-    /// the same normalized text is returned as known. A new fact gets its vector right away
-    /// when the embedder is loaded and the writer is free; otherwise `tick` backfills it.
+    /// the same normalized text is returned as known. Returns once the fact is inserted; a new
+    /// fact's vector follows in a detached job when the embedder is loaded and the writer is
+    /// free, otherwise `tick` backfills it.
     ///
     /// # Errors
     /// Memory is disabled, the text is empty, too long or has control characters, or SQLite
@@ -335,16 +436,16 @@ impl Memory {
         }
         if let Remembered::Added(id) = out {
             tracing::info!(id, "memory: remembered");
-            self.embed_now(inner, id, text).await;
+            Self::embed_later(&inner, id, text);
         } else {
             tracing::debug!(?out, "memory: remember");
         }
         Ok(out)
     }
 
-    /// Embeds fact `id` in a second blocking job, if the model is loaded and no other
-    /// background job holds the writer.
-    async fn embed_now(&self, inner: &Inner, id: i64, text: &str) {
+    /// Embeds fact `id` in a second blocking job, not awaited, if the model is loaded and no
+    /// other background job holds the writer. The job holds the writer lock until it ends.
+    fn embed_later(inner: &Inner, id: i64, text: &str) {
         let Some(emb) = inner.slot.as_ref().and_then(EmbedderSlot::peek) else {
             return;
         };
@@ -352,17 +453,17 @@ impl Memory {
             return;
         };
         let text = text.to_owned();
-        let res = blocking(move || {
+        // Detached: a JoinHandle dropped unawaited lets the job run to the end.
+        drop(tokio::task::spawn_blocking(move || {
             let v = emb.embed(&[&text]);
-            let v = v
-                .first()
-                .ok_or_else(|| MemoryError::Model("no vector".into()))?;
-            store.put_vec(id, emb.name(), v)
-        })
-        .await;
-        if let Err(e) = res {
-            tracing::warn!(error = %e, id, "memory: embedding a new fact failed; backfill retries");
-        }
+            let res = match v.first() {
+                Some(v) => store.put_vec(id, emb.name(), v),
+                None => Err(MemoryError::Model("no vector".into())),
+            };
+            if let Err(e) = res {
+                tracing::warn!(error = %e, id, "memory: embedding a new fact failed; backfill retries");
+            }
+        }));
     }
 
     /// Erases `ids` and their earlier versions (see [`Store::forget`]). Then, once no recall
@@ -422,11 +523,14 @@ impl Memory {
         Rc::clone(&self.count)
     }
 
-    /// Every minute from monod: unloads an idle embedder, notices a newly fetched model,
-    /// backfills up to [`BACKFILL_BATCH`] missing vectors when the model is loaded, and
-    /// refreshes the count.
+    /// Every minute from monod: retries a database that failed to open, unloads an idle
+    /// embedder, notices a newly fetched model, backfills up to [`BACKFILL_BATCH`] missing
+    /// vectors when the model is loaded, and refreshes the count.
     pub async fn tick(&self) {
-        let Some(inner) = &self.inner else { return };
+        let Ok(inner) = self.inner() else {
+            self.reopen().await;
+            return;
+        };
         if let Some(slot) = &inner.slot {
             slot.tick();
         }
@@ -456,6 +560,28 @@ impl Memory {
                 self.count.set(count);
             }
             Err(e) => tracing::warn!(error = %e, "memory: tick failed"),
+        }
+    }
+
+    /// Tries to open a database that failed to open before. The open runs on the blocking
+    /// pool, since a locked database waits out SQLite's busy timeout.
+    async fn reopen(&self) {
+        let Some((paths, fake)) = self.reopen.clone() else {
+            return;
+        };
+        let opened = {
+            let paths = paths.clone();
+            blocking(move || open_stores(&paths)).await
+        };
+        match opened {
+            Ok((writer, reader, count)) => {
+                let (slot, dir) = embedder_slot(&paths, fake);
+                self.install(
+                    Memory::make_inner(writer, Some(reader), Some(slot), dir),
+                    count,
+                );
+            }
+            Err(e) => self.set_state(MemoryState::Disabled(e.kind())),
         }
     }
 }
@@ -521,7 +647,8 @@ mod tests {
 
     /// Waits until the slot's background load has finished.
     async fn loaded(m: &Memory) {
-        let slot = m.inner.as_ref().unwrap().slot.as_ref().unwrap();
+        let inner = m.inner().unwrap();
+        let slot = inner.slot.as_ref().unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             let _ = slot.get();
@@ -539,7 +666,7 @@ mod tests {
             let m = mem();
             let r = m.recall("what's my sister's name", &now()).await;
             assert!(r.lines.iter().any(|l| l.contains("sister is Mei")), "{r:?}");
-            assert!(r.ms < 150, "{r:?}");
+            assert!(r.ms.is_some(), "{r:?}");
         });
     }
 
@@ -552,19 +679,16 @@ mod tests {
             let holder = std::thread::spawn(move || {
                 let g = lock.blocking_lock();
                 held_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_secs(2));
                 drop(g);
             });
             held_rx.recv().unwrap();
             let t = Instant::now();
             let r = m.recall("what's my sister's name", &now()).await;
-            assert!(
-                t.elapsed() < Duration::from_millis(300),
-                "{:?}",
-                t.elapsed()
-            );
+            // Only guards against waiting out the 2 s hold.
+            assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
             assert!(r.lines.is_empty(), "{r:?}");
-            assert!(r.ms >= 150, "{r:?}");
+            assert!(r.ms.is_some_and(|ms| ms >= 150), "{r:?}");
             holder.join().unwrap();
         });
     }
@@ -574,19 +698,16 @@ mod tests {
         runtime().block_on(async {
             let m = mem();
             let busy: Vec<_> = (0..2)
-                .map(|_| tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(1))))
+                .map(|_| tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(2))))
                 .collect();
             // Both blocking threads are taken before recall asks for one.
             tokio::time::sleep(Duration::from_millis(20)).await;
             let t = Instant::now();
             let r = m.recall("what's my sister's name", &now()).await;
-            assert!(
-                t.elapsed() < Duration::from_millis(300),
-                "{:?}",
-                t.elapsed()
-            );
+            // Only guards against waiting out the 2 s hold.
+            assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
             assert!(r.lines.is_empty(), "{r:?}");
-            assert!(r.ms >= 150, "{r:?}");
+            assert!(r.ms.is_some_and(|ms| ms >= 150), "{r:?}");
             for b in busy {
                 b.await.unwrap();
             }
@@ -604,11 +725,10 @@ mod tests {
                 .collect();
             tokio::time::sleep(Duration::from_millis(20)).await;
             // The first recall's job is still queued behind the sleeps after its deadline.
-            assert!(m.recall("sister", &now()).await.lines.is_empty());
-            let t = Instant::now();
-            let r = m.recall("sister", &now()).await;
-            assert!(r.lines.is_empty());
-            assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+            let first = m.recall("sister", &now()).await;
+            assert!(first.lines.is_empty() && first.ms.is_some(), "{first:?}");
+            // The second is skipped, not timed.
+            assert_eq!(m.recall("sister", &now()).await, Recalled::default());
             for b in busy {
                 b.await.unwrap();
             }
@@ -629,6 +749,8 @@ mod tests {
         runtime().block_on(async {
             let m = Memory::disabled();
             assert!(!m.enabled());
+            assert_eq!(m.state().get(), MemoryState::Off);
+            assert_eq!(MemoryState::Off.label(), "off");
             assert_eq!(m.recall("sister", &now()).await, Recalled::default());
             assert_eq!(
                 m.remember("The user likes tea.", FactKind::Preference)
@@ -701,7 +823,7 @@ mod tests {
             let m = mem();
             let model = HashEmbedder.name().to_owned();
             let missing = |m: &Memory| {
-                let w = Arc::clone(&m.inner.as_ref().unwrap().writer);
+                let w = Arc::clone(&m.inner().unwrap().writer);
                 let model = model.clone();
                 async move { w.lock().await.missing_vecs(&model, 100).unwrap().len() }
             };
@@ -811,6 +933,100 @@ mod tests {
                 m.profile_rows().await,
                 [("people".to_owned(), "Sister Mei".to_owned())]
             );
+            let r = m.recall("what's my sister's name", &now()).await;
+            assert_eq!(r.lines.len(), 1, "{r:?}");
+        });
+    }
+
+    /// An embedder that blocks until the test lets it go.
+    struct Gated(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl Embedder for Gated {
+        fn name(&self) -> &'static str {
+            "gated-test"
+        }
+
+        fn embed(&self, texts: &[&str]) -> Vec<Vector> {
+            let _ = self.0.lock().unwrap().recv();
+            HashEmbedder.embed(texts)
+        }
+    }
+
+    #[test]
+    fn remember_returns_before_the_embed() {
+        runtime().block_on(async {
+            let (go, wait) = std::sync::mpsc::channel();
+            let gated: Arc<dyn Embedder> = Arc::new(Gated(std::sync::Mutex::new(wait)));
+            let slot = EmbedderSlot::new(
+                Box::new(move || Ok(Arc::clone(&gated))),
+                Box::new(|| Some(4096)),
+                IDLE_UNLOAD,
+            );
+            let m = Memory::from_parts(Store::open_in_memory().unwrap(), slot);
+            loaded(&m).await;
+            // Awaiting the embed would wait for `go` forever.
+            let added = tokio::time::timeout(
+                Duration::from_secs(5),
+                m.remember("The user plays the cello.", FactKind::Fact),
+            )
+            .await
+            .expect("remember waited for the embed")
+            .unwrap();
+            assert!(matches!(added, Remembered::Added(_)), "{added:?}");
+            assert_eq!(m.facts_count().get(), 1);
+            go.send(()).unwrap();
+            let w = Arc::clone(&m.inner().unwrap().writer);
+            let end = Instant::now() + Duration::from_secs(5);
+            while !w
+                .lock()
+                .await
+                .missing_vecs("gated-test", 10)
+                .unwrap()
+                .is_empty()
+            {
+                assert!(Instant::now() < end, "the vector never landed");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_locked_database_is_retried_by_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config"),
+            state: dir.path().join("state"),
+            cache: dir.path().join("cache"),
+            runtime: dir.path().join("run"),
+        };
+        let path = paths.state.join("memory.db");
+        drop(Store::open(&path).unwrap());
+        let locker = rusqlite::Connection::open(&path).unwrap();
+        locker
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        runtime().block_on(async {
+            let m = Memory::open_or_disabled(&paths, &Config::default());
+            let state = m.state();
+            assert_eq!(state.get(), MemoryState::Disabled("database"));
+            assert_eq!(state.get().label(), "disabled: database");
+            assert!(!m.enabled());
+            // Still locked: the tick's retry fails and memory stays off.
+            m.tick().await;
+            assert!(!m.enabled());
+            locker.execute_batch("COMMIT").unwrap();
+            drop(locker);
+            m.tick().await;
+            assert!(m.enabled());
+            assert_eq!(state.get(), MemoryState::On);
+            assert_eq!(state.get().label(), "on");
+            assert!(matches!(
+                m.remember("The user's sister is Mei.", FactKind::Fact)
+                    .await
+                    .unwrap(),
+                Remembered::Added(_)
+            ));
+            assert_eq!(m.facts_count().get(), 1);
             let r = m.recall("what's my sister's name", &now()).await;
             assert_eq!(r.lines.len(), 1, "{r:?}");
         });

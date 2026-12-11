@@ -10,7 +10,7 @@ pub mod secrets;
 pub mod seed;
 pub mod store;
 
-pub use facade::{Memory, RECALL_DEADLINE, Recalled, Remembered};
+pub use facade::{Memory, MemoryState, RECALL_DEADLINE, Recalled, Remembered};
 pub use store::{
     Entity, EntityKind, FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, PROFILE_VALUE_MAX, Store,
     normalize,
@@ -34,6 +34,20 @@ pub enum MemoryError {
     /// Memory is off: the database failed to open at startup.
     #[error("memory isn't available")]
     Disabled,
+}
+
+impl MemoryError {
+    /// A one-word kind for `status`, with no detail.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Db(_) => "database",
+            Self::Invalid(_) => "invalid",
+            Self::Io(_) => "file",
+            Self::Model(_) => "model",
+            Self::Disabled => "off",
+        }
+    }
 }
 
 impl From<rusqlite::Error> for MemoryError {

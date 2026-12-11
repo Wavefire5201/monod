@@ -223,7 +223,7 @@ pub async fn run_turn(
         spoken: String::new(),
         did: Vec::new(),
         taint: Taint::default(),
-        recall: Duration::ZERO,
+        recall: None,
         stored_first: None,
     };
     // Cancel is checked first on every poll, so nothing is sent once it fired.
@@ -244,12 +244,12 @@ pub async fn run_turn(
     let fast = provider == FAST;
     let timings = Timings {
         fast_ms: if fast { ms(total) } else { 0 },
-        recall_ms: ms(run.recall),
+        recall_ms: run.recall.map(ms),
         first_token_ms: run.first_token.map(ms),
         total_ms: ms(total),
         rounds: run.rounds,
         // Recall has its own budget and is reported apart.
-        overhead_ms: ms(total.saturating_sub(run.model + run.tool + run.recall)),
+        overhead_ms: ms(total.saturating_sub(run.model + run.tool + run.recall.unwrap_or_default())),
     };
     Ok(TurnReport {
         text: plain(&run.spoken).trim().to_owned(),
@@ -520,8 +520,8 @@ struct Run<'a> {
     did: Vec<String>,
     /// Outside text in context, from history and this turn's results.
     taint: Taint,
-    /// Time waiting for memory recall.
-    recall: Duration,
+    /// Time waiting for memory recall; `None` when none ran.
+    recall: Option<Duration>,
     /// The user message for history when the one sent carries recalled memories.
     stored_first: Option<Value>,
 }
@@ -555,7 +555,7 @@ impl Run<'_> {
         }
         // Only turns that reach the model recall, and only its copy carries the memories.
         let recalled = ctx.memory.recall(text, &now).await;
-        self.recall = Duration::from_millis(u64::from(recalled.ms));
+        self.recall = recalled.ms.map(|ms| Duration::from_millis(u64::from(ms)));
         if !recalled.lines.is_empty()
             && let Some(first) = msgs.first_mut()
         {

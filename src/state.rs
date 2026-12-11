@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::config::{Config, Paths};
+use crate::memory::MemoryState;
 use crate::protocol::{ServerMsg, StatusInfo};
 
 /// Daemon state, held in an `Rc` on the single-threaded runtime.
@@ -28,6 +29,8 @@ pub struct State {
     pub slot_free: Rc<Cell<Option<bool>>>,
     /// Valid memory facts (see [`crate::memory::Memory::facts_count`]).
     pub memory_facts: Rc<Cell<u64>>,
+    /// Whether memory is on (see [`crate::memory::Memory::state`]).
+    pub memory_state: Rc<Cell<MemoryState>>,
 }
 
 impl State {
@@ -42,7 +45,15 @@ impl State {
             clients: RefCell::default(),
             slot_free: Rc::default(),
             memory_facts: Rc::default(),
+            memory_state: Rc::new(Cell::new(MemoryState::Off)),
         }
+    }
+
+    /// Reports `state` as `memory` in `status`.
+    #[must_use]
+    pub fn with_memory_state(mut self, state: Rc<Cell<MemoryState>>) -> Self {
+        self.memory_state = state;
+        self
     }
 
     /// Reports `count` as `memory_facts` in `status`.
@@ -74,6 +85,7 @@ impl State {
             model,
             slot_free: self.slot_free.get().unwrap_or(false),
             memory_facts: self.memory_facts.get(),
+            memory: self.memory_state.get().label(),
             rss_mb: rss_mb(),
             uptime_s: self.started.elapsed().as_secs(),
             served: self.served.borrow().clone(),

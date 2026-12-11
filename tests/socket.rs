@@ -279,6 +279,7 @@ fn monoctl_status() {
         stdout.lines().any(|l| l.starts_with("uptime_s:")),
         "{stdout}"
     );
+    assert!(stdout.lines().any(|l| l == "memory: on"), "{stdout}");
 }
 
 #[test]
