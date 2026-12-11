@@ -106,6 +106,14 @@ pub struct TestOverrides {
     pub hypr_socket: Option<PathBuf>,
     /// Lets fetches reach private and local addresses (fake servers on loopback).
     pub allow_private_fetch: Option<bool>,
+    /// Runs the background memory writer (default on).
+    pub memory_writer: Option<bool>,
+    /// Seconds between writer queue polls.
+    pub writer_poll: Option<f64>,
+    /// Seconds a write waits for the local slot before going to CPA.
+    pub writer_wait: Option<f64>,
+    /// Uses the hash test embedder instead of `potion-base-8M`.
+    pub fake_embedder: Option<bool>,
 }
 
 impl TestOverrides {
@@ -129,6 +137,10 @@ impl TestOverrides {
             commons,
             hypr_socket,
             allow_private_fetch,
+            memory_writer,
+            writer_poll,
+            writer_wait,
+            fake_embedder,
         } = self;
         [
             ("confirm_timeout", confirm_timeout.is_some()),
@@ -139,6 +151,10 @@ impl TestOverrides {
             ("commons", commons.is_some()),
             ("hypr_socket", hypr_socket.is_some()),
             ("allow_private_fetch", allow_private_fetch.is_some()),
+            ("memory_writer", memory_writer.is_some()),
+            ("writer_poll", writer_poll.is_some()),
+            ("writer_wait", writer_wait.is_some()),
+            ("fake_embedder", fake_embedder.is_some()),
         ]
         .into_iter()
         .filter_map(|(k, set)| set.then_some(k))
@@ -356,8 +372,23 @@ impl<'de> Deserialize<'de> for ScreenMode {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryConfig {
-    /// Embedding model name.
+    /// Embedding model name; only `potion-base-8M` is built in.
+    #[serde(deserialize_with = "embedder")]
     pub embedder: String,
+}
+
+fn embedder<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let name = String::deserialize(d)?;
+    match name.as_str() {
+        "potion-base-8M" => Ok(name),
+        "embeddinggemma-300m" => Err(de::Error::custom(
+            "embeddinggemma-300m isn't built into this monod yet",
+        )),
+        // The value isn't echoed: it could be anything pasted.
+        _ => Err(de::Error::custom(
+            "unknown embedder, expected potion-base-8M",
+        )),
+    }
 }
 
 impl Default for LlmConfig {
@@ -904,6 +935,47 @@ mod tests {
         assert!(c.llm.providers["local"].slots);
         assert!(!c.llm.providers["cpa"].slots);
         assert_eq!(c.memory.embedder, "potion-base-8M");
+    }
+
+    #[test]
+    fn embeddinggemma_rejected() {
+        let ok = load_str("[memory]\nembedder = \"potion-base-8M\"\n").unwrap();
+        assert_eq!(ok.memory.embedder, "potion-base-8M");
+        let e = load_str("[memory]\nembedder = \"embeddinggemma-300m\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("embeddinggemma-300m isn't built into this monod yet"),
+            "{e}"
+        );
+        let e = load_str("[memory]\nembedder = \"sk-pasted-by-mistake\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("potion-base-8M") && !e.contains("sk-pasted"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn memory_test_overrides() {
+        let c = load_str(
+            "[test]\nmemory_writer = false\nwriter_poll = 0.05\nwriter_wait = 0.2\nfake_embedder = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.test.memory_writer, Some(false));
+        assert_eq!(c.test.writer_poll, Some(0.05));
+        assert_eq!(c.test.writer_wait, Some(0.2));
+        assert_eq!(c.test.fake_embedder, Some(true));
+        assert_eq!(
+            c.test.set_keys(),
+            [
+                "memory_writer",
+                "writer_poll",
+                "writer_wait",
+                "fake_embedder"
+            ]
+        );
     }
 
     #[test]

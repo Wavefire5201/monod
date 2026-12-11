@@ -537,6 +537,13 @@ impl EmbedderSlot {
         }
     }
 
+    /// The model if loaded, without counting a use or starting a load, so background work
+    /// never keeps an idle model alive.
+    #[must_use]
+    pub fn peek(&self) -> Option<Arc<dyn Embedder>> {
+        self.lock().model.clone()
+    }
+
     /// Whether a model is loaded.
     #[must_use]
     pub fn is_loaded(&self) -> bool {

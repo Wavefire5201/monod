@@ -611,6 +611,7 @@ ddg = "{web}"
 commons = "{web}"
 hypr_socket = {hypr:?}
 allow_private_fetch = true
+memory_writer = false
 "#,
         base = fake.base_url(),
         files = files.to_str().unwrap(),

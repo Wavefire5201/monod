@@ -3,12 +3,14 @@
 //! and monoctl.
 
 pub mod embed;
+pub mod facade;
 pub mod recall;
 pub mod schema;
 pub mod secrets;
 pub mod seed;
 pub mod store;
 
+pub use facade::{Memory, RECALL_DEADLINE, Recalled, Remembered};
 pub use store::{
     Entity, EntityKind, FACT_MAX, Fact, FactKind, NewFact, PROFILE_KEYS, PROFILE_VALUE_MAX, Store,
     normalize,
@@ -29,6 +31,9 @@ pub enum MemoryError {
     /// The embedding model failed.
     #[error("embedding model: {0}")]
     Model(String),
+    /// Memory is off: the database failed to open at startup.
+    #[error("memory isn't available")]
+    Disabled,
 }
 
 impl From<rusqlite::Error> for MemoryError {

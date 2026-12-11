@@ -10,6 +10,7 @@ use mono::config::{Config, Paths, ScreenMode};
 use mono::handler::ConversationManager;
 use mono::hypr::Hypr;
 use mono::llm::{Client, Router};
+use mono::memory::Memory;
 use mono::server::{lock, serve};
 use mono::state::State;
 use mono::tools::{
@@ -22,9 +23,27 @@ const USAGE: &str = "usage: monod [--version | --help]\n\
 
 /// How long shutdown waits for actions already running.
 const DRAIN: Duration = Duration::from_secs(5);
+/// How long exit waits for blocking jobs still running (a DNS lookup, a model load).
+const BLOCKING_DRAIN: Duration = Duration::from_secs(2);
+/// How often memory unloads an idle embedder, backfills vectors and recounts facts.
+const MEMORY_TICK: Duration = Duration::from_secs(60);
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Two blocking threads, shared by memory and the tools (§6.3, ruling N6).
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return fail(&e),
+    };
+    let code = rt.block_on(run());
+    rt.shutdown_timeout(BLOCKING_DRAIN);
+    code
+}
+
+async fn run() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         None => {}
         Some("--version") => {
@@ -62,13 +81,30 @@ async fn main() -> ExitCode {
     }
     let run = runner();
     mono::tools::stop_leftover_browser(run.as_ref()).await;
+    // A broken database must not take the assistant down with it (ruling N5).
+    let memory = Rc::new(Memory::open(&paths, &config).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "memory: cannot open the database; memory is off");
+        Memory::disabled()
+    }));
     let agent = match agent(&config, &paths, run).await {
-        Ok(a) => Rc::new(a),
+        Ok(a) => Rc::new(a.with_memory(memory.clone())),
         Err(e) => return fail(&e),
     };
-    let state = Rc::new(State::new(config, paths).with_slot_flag(agent.router.slot_flag()));
+    let state = Rc::new(
+        State::new(config, paths)
+            .with_slot_flag(agent.router.slot_flag())
+            .with_memory_count(memory.facts_count()),
+    );
     let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();
+    local.spawn_local(async move {
+        let mut every = tokio::time::interval(MEMORY_TICK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            memory.tick().await;
+        }
+    });
     let result = local.run_until(serve(lock, state, manager.clone())).await;
     local.run_until(manager.shutdown(DRAIN)).await;
     match result {
