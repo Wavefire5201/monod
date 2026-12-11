@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use mono::config::{Clock, Config, Paths};
 use mono::fastpath::{FastCall, parse_with};
-use mono::tools::{AppIndex, Apps, FakeRunner, Registry, ToolCtx, ToolError};
+use mono::tools::{AppIndex, Apps, FakeRunner, Features, Registry, ToolCtx, ToolError};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -140,7 +140,7 @@ fn fast_under_5ms() {
 
 #[tokio::test]
 async fn tool_cases_validate_in_the_real_tools() {
-    let registry = Registry::v1_with(Apps::new(apps_dirs(), None));
+    let registry = Registry::v1_with(Apps::new(apps_dirs(), None), Features::default());
     let paths = Paths {
         config: "/c".into(),
         state: "/s".into(),
@@ -200,4 +200,55 @@ fn app_verbs_need_the_index() {
     assert!(!wants_apps("volume 30") && !wants_apps("set a timer for 5 minutes"));
     // Without an index, an app request escalates.
     assert_eq!(run("open firefox", &AppIndex::default()), None);
+}
+
+#[test]
+fn go_to_a_site_needs_no_app_index() {
+    use mono::fastpath::wants_apps;
+    let want = |u: &str| {
+        Some(FastCall::Tool {
+            tool: "browser",
+            args: serde_json::json!({"action": "open", "url": u}),
+        })
+    };
+    let none = AppIndex::default();
+    assert_eq!(run("go to example.com", &none), want("https://example.com"));
+    assert_eq!(run("open github.com", &none), want("https://github.com"));
+    assert!(wants_apps("open firefox") && wants_apps("open notes.txt"));
+    // An app name with no dot still wins for "open".
+    let index = AppIndex::load(&apps_dirs(), None);
+    assert!(matches!(
+        run("open firefox", &index),
+        Some(FastCall::Tool { tool: "apps", .. })
+    ));
+}
+
+#[test]
+fn an_app_named_like_a_site_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, name) in [("drawio.desktop", "draw.io"), ("nodejs.desktop", "node.js")] {
+        std::fs::write(
+            dir.path().join(file),
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\n"),
+        )
+        .unwrap();
+    }
+    let index = AppIndex::load(&[dir.path().to_path_buf()], None);
+    for (text, name) in [("open draw.io", "draw.io"), ("open node.js", "node.js")] {
+        match run(text, &index) {
+            Some(FastCall::Tool { tool: "apps", args }) => assert_eq!(args["name"], name),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    // Without a matching app the same shape is a site (".io" is allowed, ".js" is not).
+    assert!(matches!(
+        run("open github.io", &index),
+        Some(FastCall::Tool {
+            tool: "browser",
+            ..
+        })
+    ));
+    assert_eq!(run("open other.js", &index), None);
+    // The index must load for a site-shaped request so an app can win.
+    assert!(mono::fastpath::wants_apps("open draw.io"));
 }

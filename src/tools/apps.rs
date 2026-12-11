@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::desktop_entry;
+use super::detach::spawn_detached;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
 
 /// Wall-clock limit for the launch command.
@@ -391,7 +392,6 @@ enum Action {
     List,
 }
 
-/// Flat arguments as the model sends them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Args {
@@ -488,8 +488,10 @@ impl Apps {
                     _ if more > 0 => format!("{}, and {more} more.", names.join(", ")),
                     _ => names.join(", "),
                 };
+                // Names come from desktop files: short metadata, wrapped but not tainting.
                 Ok(ToolOutput {
                     text,
+                    untrusted: (!names.is_empty()).then(|| "apps".into()),
                     ..ToolOutput::default()
                 })
             }
@@ -497,35 +499,20 @@ impl Apps {
                 let app = index
                     .launchable(&name)
                     .ok_or_else(|| ToolError::NotFound(format!("an app called {name}")))?;
-                let argv: Vec<String> = if ctx.run.exists("uwsm") {
+                if ctx.run.exists("uwsm") {
                     // Service mode returns once the unit starts; scope (the default) blocks.
-                    ["uwsm", "app", "-t", "service", "--"]
+                    let argv: Vec<String> = ["uwsm", "app", "-t", "service", "--"]
                         .map(String::from)
                         .into_iter()
                         .chain([format!("{}.desktop", app.id)])
-                        .collect()
+                        .collect();
+                    let out = ctx.run.run(&argv, TIMEOUT).await?;
+                    if out.status != 0 {
+                        return Err(ToolError::Failed(format!("uwsm exited {}", out.status)));
+                    }
                 } else {
-                    // A transient user unit, so the app stays out of monod's cgroup and sandbox.
-                    [
-                        "systemd-run",
-                        "--user",
-                        "--collect",
-                        "--quiet",
-                        "--",
-                        "gtk-launch",
-                        "--",
-                    ]
-                    .map(String::from)
-                    .into_iter()
-                    .chain([app.id.clone()])
-                    .collect()
-                };
-                let out = ctx.run.run(&argv, TIMEOUT).await?;
-                if out.status != 0 {
-                    return Err(ToolError::Failed(format!(
-                        "{} exited {}",
-                        argv[0], out.status
-                    )));
+                    let argv = ["gtk-launch", "--", app.id.as_str()].map(String::from);
+                    spawn_detached(ctx, None, "app", &argv).await?;
                 }
                 let text = format!("Opening {}.", clean(&app.name));
                 Ok(ToolOutput {
@@ -544,7 +531,7 @@ impl Tool for Apps {
     }
 
     fn description(&self) -> &'static str {
-        "Open an installed desktop app by name, list the apps the user opens most, or find installed apps by kind (browser, music)."
+        "Open an installed desktop app by name (to switch to an open one, use windows), list the apps the user opens most, or find installed apps by kind (browser, music)."
     }
 
     fn capability(&self) -> &'static str {
@@ -761,7 +748,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_via_gtk_launch_without_uwsm() {
+    async fn apps_gtk_fallback_detached() {
         let f = Rc::new(FakeRunner::new());
         f.script("systemd-run", ok());
         tool()
@@ -775,6 +762,10 @@ mod tests {
                 "--user",
                 "--collect",
                 "--quiet",
+                "--expand-environment=no",
+                "-p",
+                "Type=exec",
+                "--description=mono app",
                 "--",
                 "gtk-launch",
                 "--",
@@ -912,6 +903,15 @@ mod tests {
             .unwrap();
         assert_eq!(o.text, "Firefox, kitty, Nested Tool, Signal, Spotify");
         assert!(o.template.is_none());
+        // Names come from desktop files: wrapped as metadata, not bulk, so no taint.
+        assert_eq!(o.untrusted.as_deref(), Some("apps"));
+        assert!(!o.bulk);
+        let none = Apps::new(vec![], None)
+            .call(json!({"action":"list"}), &ctx(&f))
+            .await
+            .unwrap();
+        assert_eq!(none.text, "No apps found.");
+        assert!(none.untrusted.is_none());
     }
 
     async fn query(q: &str) -> String {

@@ -16,6 +16,10 @@ RuntimeDirectoryMode=0700
 StateDirectory=mono
 CacheDirectory=mono
 ReadWritePaths=-%t/mono -%S/mono -%C/mono
+# files.write goes to ~/Documents/Mono only. A changed `[files] write` needs the same change here.
+# Under ProtectHome=read-only a missing `-` path stays read-only, hence the unsandboxed (+) mkdir.
+ReadWritePaths=-%h/Documents/Mono
+ExecStartPre=+/usr/bin/mkdir -p %h/Documents/Mono
 
 MemoryMax=150M
 NoNewPrivileges=yes

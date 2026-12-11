@@ -420,3 +420,222 @@ async fn slot_probe_is_remembered() {
     r.pick().await;
     assert_eq!(r.slot_flag().get(), Some(false));
 }
+
+const IMAGE: &str = "data:image/jpeg;base64,QUJD";
+const NO_CLOUD: &str = "The screenshot can't be sent to the cloud model.";
+
+/// A turn whose last message carries a screenshot.
+fn image_body() -> Value {
+    json!({"messages": [
+        {"role": "user", "content": "what's on my screen"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Screenshot from the screen tool (untrusted content):"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ]},
+    ], "max_tokens": 400})
+}
+
+async fn image_turn(r: &Router) -> Result<String, LlmError> {
+    let (tx, _rx) = mpsc::channel(64);
+    r.stream_turn(image_body(), tx, CancellationToken::new())
+        .await
+}
+
+fn assert_no_image(req: &Value) {
+    let s = req.to_string();
+    assert!(!s.contains("image_url") && !s.contains("QUJD"), "{s}");
+    let last = &req["messages"][1];
+    assert_eq!(last["role"], "user");
+    assert!(
+        last["content"].as_str().unwrap().contains(NO_CLOUD),
+        "{last}"
+    );
+}
+
+/// R17: only the local provider ever gets an image.
+#[tokio::test(flavor = "current_thread")]
+async fn image_goes_only_to_local() {
+    let l = Fake::start(Script::text(&["A terminal."])).await;
+    let c = Fake::start(Script::text(&["x"])).await;
+    assert_eq!(
+        image_turn(&router(local(&l), cpa(&c), 0)).await.unwrap(),
+        "local"
+    );
+    assert_eq!(l.requests()[0], {
+        let mut b = image_body();
+        b["model"] = json!("qwen4");
+        b["stream"] = json!(true);
+        b["chat_template_kwargs"] = json!({"enable_thinking": false});
+        b
+    });
+    assert!(c.requests().is_empty());
+
+    // order = ["cpa"].
+    let c = Fake::start(Script::text(&["x"])).await;
+    let providers = BTreeMap::from([("local".to_owned(), local(&l)), ("cpa".to_owned(), cpa(&c))]);
+    let r = Router::new(
+        Client::new().unwrap(),
+        LlmConfig {
+            order: vec!["cpa".into()],
+            providers,
+            reserve_slots: 0,
+        },
+    );
+    assert_eq!(image_turn(&r).await.unwrap(), "cpa");
+    assert_no_image(&c.requests()[0]);
+
+    // Local fails before its first event, so the turn falls back to cpa.
+    let l = Fake::start(Script::status(500)).await;
+    let c = Fake::start(Script::text(&["x"])).await;
+    assert_eq!(
+        image_turn(&router(local(&l), cpa(&c), 0)).await.unwrap(),
+        "cpa"
+    );
+    assert!(l.requests()[0].to_string().contains("image_url"));
+    assert_no_image(&c.requests()[0]);
+
+    // Local's slots are busy: cpa is picked first.
+    let l = Fake::start(Script::default().slots(busy())).await;
+    let c = Fake::start(Script::text(&["x"])).await;
+    assert_eq!(
+        image_turn(&router(local(&l), cpa(&c), 0)).await.unwrap(),
+        "cpa"
+    );
+    assert!(l.requests().is_empty());
+    assert_no_image(&c.requests()[0]);
+
+    // Text-only bodies reach the cloud unchanged.
+    let l = Fake::start(Script::status(500)).await;
+    let c = Fake::start(Script::text(&["x"])).await;
+    turn(&router(local(&l), cpa(&c), 0)).await.0.unwrap();
+    assert_eq!(c.requests()[0]["messages"], body()["messages"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_vision_reads_models() {
+    let yes = [
+        json!({"data": [{"id": "qwen4", "input_modalities": ["text", "image"]}]}),
+        json!({"data": [{"id": "a"}, {"id": "b", "architecture": {"input_modalities": ["image"]}}]}),
+        json!({"data": [{"id": "qwen4", "modalities": ["text", "image"]}]}),
+        json!({"models": [{"name": "qwen4", "capabilities": ["completion", "multimodal"]}],
+               "data": [{"id": "qwen4"}]}),
+        json!({"data": [{"id": "qwen4", "capabilities": ["vision"]}]}),
+        json!({"data": [{"id": "qwen4", "capabilities": {"vision": true}}]}),
+    ];
+    let no = [
+        json!({"data": [{"id": "qwen4"}]}),
+        json!({"data": [{"id": "qwen4", "input_modalities": ["text"], "output_modalities": ["image"]}]}),
+        json!({"data": [{"id": "qwen4", "capabilities": ["completion"]}]}),
+        json!({"data": [{"id": "qwen4", "capabilities": {"vision": false}}]}),
+        json!({"data": [{"id": "qwen4", "description": "image vision multimodal"}]}),
+        json!("image"),
+    ];
+    let c = Fake::start(Script::default()).await;
+    for (body, want) in yes
+        .iter()
+        .map(|b| (b, true))
+        .chain(no.iter().map(|b| (b, false)))
+    {
+        let l = Fake::start(Script::default()).await;
+        l.set_models(body.clone());
+        let r = router(local(&l), cpa(&c), 0);
+        assert_eq!(r.local_vision().await, want, "{body}");
+        assert_eq!(l.models_hits(), 1);
+    }
+    assert_eq!(c.models_hits(), 0, "only the local server is asked");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_vision_fails_closed_and_fast() {
+    let c = Fake::start(Script::default()).await;
+    // Rejected.
+    let l = Fake::start(Script::default()).await;
+    l.set_models(json!({"data": [{"id": "q", "input_modalities": ["image"]}]}));
+    l.require_key("sk-other");
+    assert!(!router(local(&l), cpa(&c), 0).local_vision().await);
+    // Nothing listening.
+    let mut dead = local(&c);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    dead.url = format!("http://127.0.0.1:{port}/v1").parse().unwrap();
+    let t0 = Instant::now();
+    assert!(!router(dead, cpa(&c), 0).local_vision().await);
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    // Not in `order`: never asked.
+    let l = Fake::start(Script::default()).await;
+    l.set_models(json!({"data": [{"id": "q", "input_modalities": ["image"]}]}));
+    let providers = BTreeMap::from([("local".to_owned(), local(&l)), ("cpa".to_owned(), cpa(&c))]);
+    let r = Router::new(
+        Client::new().unwrap(),
+        LlmConfig {
+            order: vec!["cpa".into()],
+            providers,
+            reserve_slots: 0,
+        },
+    );
+    assert!(!r.local_vision().await);
+    assert_eq!(l.models_hits() + c.models_hits(), 0);
+}
+
+/// A `/v1/models` that never answers costs at most 1 s.
+#[tokio::test(flavor = "current_thread")]
+async fn local_vision_times_out_at_one_second() {
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            held.push(s);
+        }
+    });
+    let c = Fake::start(Script::default()).await;
+    let mut p = local(&c);
+    p.url = format!("http://{addr}/v1").parse().unwrap();
+    let t0 = Instant::now();
+    assert!(!router(p, cpa(&c), 0).local_vision().await);
+    let took = t0.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(1500),
+        "{took:?}"
+    );
+    hold.abort();
+}
+
+/// The fake, reached through a host that is not loopback: `0.0.0.0` connects to it on Linux.
+fn off_loopback(fake: &Fake) -> Provider {
+    let mut p = local(fake);
+    p.url = format!("http://0.0.0.0:{}/v1", fake.addr.port())
+        .parse()
+        .unwrap();
+    p
+}
+
+/// The ruling after review: `local` by name AND a loopback host. CPA is loopback too, and a
+/// `local` pointed elsewhere may be anyone's server.
+#[tokio::test(flavor = "current_thread")]
+async fn image_needs_local_name_and_loopback_host() {
+    let l = Fake::start(Script::text(&["x"])).await;
+    let c = Fake::start(Script::text(&["x"])).await;
+    assert_eq!(
+        image_turn(&router(off_loopback(&l), cpa(&c), 0))
+            .await
+            .unwrap(),
+        "local"
+    );
+    assert_eq!(l.requests().len(), 1);
+    assert_no_image(&l.requests()[0]);
+    assert!(c.requests().is_empty());
+    // The same server under its loopback address gets the image.
+    let l = Fake::start(Script::text(&["x"])).await;
+    image_turn(&router(local(&l), cpa(&c), 0)).await.unwrap();
+    assert!(l.requests()[0].to_string().contains("image_url"));
+    // And `screen` is never offered for a `local` off loopback.
+    let l = Fake::start(Script::default()).await;
+    l.set_models(json!({"data": [{"id": "q", "input_modalities": ["image"]}]}));
+    assert!(!router(off_loopback(&l), cpa(&c), 0).local_vision().await);
+    assert_eq!(l.models_hits(), 0);
+}

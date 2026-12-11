@@ -6,13 +6,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use mono::agent::AgentCtx;
-use mono::config::{Config, Paths};
+use mono::config::{Config, Paths, ScreenMode};
 use mono::handler::ConversationManager;
+use mono::hypr::Hypr;
 use mono::llm::{Client, Router};
-use mono::server::serve;
+use mono::server::{lock, serve};
 use mono::state::State;
 use mono::tools::{
-    CmdOutput, CommandRunner, EchoConfirm, FakeRunner, RealRunner, Registry, ToolCtx,
+    Apps, CmdOutput, CommandRunner, EchoAct, EchoConfirm, EchoPage, EchoScreen, FakeRunner,
+    Features, RealRunner, Registry, ToolCtx,
 };
 
 const USAGE: &str = "usage: monod [--version | --help]\n\
@@ -47,14 +49,27 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    let agent = match agent(&config, &paths) {
+    // The lock first: a second instance must exit before it touches anything of the first's.
+    let lock = match lock(&paths) {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    // Screenshots and a browser unit a crashed run left behind, whether or not `screen` is
+    // offered now; this process owns no browser yet.
+    mono::tools::sweep_screenshots(&paths);
+    for w in config.test_warnings(env_on("MONO_TEST_TOOLS")) {
+        tracing::warn!("{w}");
+    }
+    let run = runner();
+    mono::tools::stop_leftover_browser(run.as_ref()).await;
+    let agent = match agent(&config, &paths, run).await {
         Ok(a) => Rc::new(a),
         Err(e) => return fail(&e),
     };
     let state = Rc::new(State::new(config, paths).with_slot_flag(agent.router.slot_flag()));
     let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();
-    let result = local.run_until(serve(state, manager.clone())).await;
+    let result = local.run_until(serve(lock, state, manager.clone())).await;
     local.run_until(manager.shutdown(DRAIN)).await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -62,13 +77,34 @@ async fn main() -> ExitCode {
     }
 }
 
-fn agent(config: &Config, paths: &Paths) -> Result<AgentCtx, mono::llm::LlmError> {
+/// Builds the agent. Optional tools are decided here, once, so the schemas stay byte-identical
+/// for the daemon's life (ruling #37).
+async fn agent(
+    config: &Config,
+    paths: &Paths,
+    run: Rc<dyn CommandRunner>,
+) -> Result<AgentCtx, mono::llm::LlmError> {
     let router = Router::new(Client::new()?, config.llm.clone());
-    let mut tools = Registry::default_v1();
+    let screen = match config.screen.enabled {
+        ScreenMode::On => true,
+        ScreenMode::Off => false,
+        ScreenMode::Auto => router.local_vision().await,
+    };
+    tracing::info!(screen, "optional tools");
+    let mut tools = Registry::v1_with(Apps::from_env(), Features { screen });
     if env_on("MONO_TEST_TOOLS") {
         tools.register(Box::new(EchoConfirm));
+        tools.register(Box::new(EchoAct));
+        tools.register(Box::new(EchoPage));
+        tools.register(Box::new(EchoScreen));
     }
-    let tool_ctx = ToolCtx::new(runner(), Rc::new(config.clone()), Rc::new(paths.clone()))?;
+    let hypr = config
+        .test
+        .hypr_socket
+        .clone()
+        .map_or_else(Hypr::from_env, Hypr::at);
+    let tool_ctx =
+        ToolCtx::new(run, Rc::new(config.clone()), Rc::new(paths.clone()))?.with_hypr(hypr);
     Ok(AgentCtx::new(router, tools, tool_ctx, config))
 }
 

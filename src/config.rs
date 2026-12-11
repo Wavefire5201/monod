@@ -78,6 +78,10 @@ pub struct Config {
     pub search: Search,
     /// Memory store.
     pub memory: MemoryConfig,
+    /// The agent browser.
+    pub browser: Browser,
+    /// The `screen` tool.
+    pub screen: Screen,
     /// Test-only overrides; undocumented.
     pub test: TestOverrides,
 }
@@ -94,6 +98,14 @@ pub struct TestOverrides {
     pub open_meteo: Option<Url>,
     /// Open-Meteo geocoding base URL.
     pub geocoding: Option<Url>,
+    /// `DuckDuckGo` HTML search base URL.
+    pub ddg: Option<Url>,
+    /// Wikimedia Commons API base URL.
+    pub commons: Option<Url>,
+    /// Hyprland request socket.
+    pub hypr_socket: Option<PathBuf>,
+    /// Lets fetches reach private and local addresses (fake servers on loopback).
+    pub allow_private_fetch: Option<bool>,
 }
 
 impl TestOverrides {
@@ -102,6 +114,35 @@ impl TestOverrides {
     pub fn secs(secs: Option<f64>, default: Duration) -> Duration {
         secs.and_then(|s| Duration::try_from_secs_f64(s).ok())
             .unwrap_or(default)
+    }
+
+    /// The keys that are set, in declaration order.
+    #[must_use]
+    pub fn set_keys(&self) -> Vec<&'static str> {
+        // Destructured so a new key can't be left out.
+        let Self {
+            confirm_timeout,
+            turn_timeout,
+            open_meteo,
+            geocoding,
+            ddg,
+            commons,
+            hypr_socket,
+            allow_private_fetch,
+        } = self;
+        [
+            ("confirm_timeout", confirm_timeout.is_some()),
+            ("turn_timeout", turn_timeout.is_some()),
+            ("open_meteo", open_meteo.is_some()),
+            ("geocoding", geocoding.is_some()),
+            ("ddg", ddg.is_some()),
+            ("commons", commons.is_some()),
+            ("hypr_socket", hypr_socket.is_some()),
+            ("allow_private_fetch", allow_private_fetch.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(k, set)| set.then_some(k))
+        .collect()
     }
 }
 
@@ -234,8 +275,10 @@ impl<'de> Deserialize<'de> for Profile {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Files {
-    /// Directories file tools may touch.
+    /// Directories file tools may read.
     pub allow: Vec<PathBuf>,
+    /// Directories `files.write` may create or append in; created on demand.
+    pub write: Vec<PathBuf>,
 }
 
 /// `[search]`.
@@ -245,6 +288,68 @@ pub struct Search {
     /// `SearXNG` base URL; empty or absent means `DuckDuckGo` HTML.
     #[serde(deserialize_with = "empty_url_is_none")]
     pub searxng_url: Option<Url>,
+}
+
+/// `[browser]`: the agent profile's headless Brave and the `agent-browser` CLI driving it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Browser {
+    /// The `agent-browser` program.
+    pub agent_browser: String,
+    /// The browser started for the agent profile.
+    pub engine: PathBuf,
+    /// Its CDP port on `127.0.0.1`.
+    pub cdp_port: u16,
+    /// Idle time after which the session closes (`"5m"`, `"90s"`).
+    #[serde(deserialize_with = "duration")]
+    pub idle: Duration,
+    /// Show the browser window instead of running headless.
+    pub headed: bool,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            agent_browser: "agent-browser".into(),
+            engine: PathBuf::from("/usr/bin/brave"),
+            cdp_port: 9333,
+            idle: Duration::from_secs(300),
+            headed: false,
+        }
+    }
+}
+
+/// `[screen]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Screen {
+    /// Whether the `screen` tool is offered.
+    pub enabled: ScreenMode,
+}
+
+/// `[screen] enabled`: `"auto"`, `true` or `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    /// Offered when the local model reports image input at startup.
+    #[default]
+    Auto,
+    /// Always offered.
+    On,
+    /// Never offered.
+    Off,
+}
+
+impl<'de> Deserialize<'de> for ScreenMode {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match toml::Value::deserialize(d)? {
+            toml::Value::Boolean(true) => Ok(Self::On),
+            toml::Value::Boolean(false) => Ok(Self::Off),
+            toml::Value::String(s) if s == "auto" => Ok(Self::Auto),
+            _ => Err(de::Error::custom(
+                "screen.enabled must be \"auto\", true or false",
+            )),
+        }
+    }
 }
 
 /// `[memory]`.
@@ -300,6 +405,7 @@ impl Default for Files {
                 .iter()
                 .map(|d| PathBuf::from(format!("~/{d}")))
                 .collect(),
+            write: vec![PathBuf::from("~/Documents/Mono")],
         }
     }
 }
@@ -351,6 +457,10 @@ fn timeout_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::E
     duration_str::parse(&s)
         .map(Some)
         .map_err(|e| de::Error::custom(format!("first_token_timeout: {e}")))
+}
+
+fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    duration_str::parse(&String::deserialize(d)?).map_err(de::Error::custom)
 }
 
 impl ProviderRaw {
@@ -434,16 +544,19 @@ impl<'de> Deserialize<'de> for LlmConfig {
     }
 }
 
-/// Parsing of `300ms` / `2.5s` strings.
+/// Parsing of `300ms` / `2.5s` / `5m` strings.
 mod duration_str {
     use std::time::Duration;
 
     pub fn parse(s: &str) -> Result<Duration, String> {
-        let bad = || format!("invalid duration {s:?} (use e.g. \"300ms\" or \"2.5s\")");
+        let bad = || format!("invalid duration {s:?} (use e.g. \"300ms\", \"2.5s\" or \"5m\")");
         let t = s.trim();
-        let (num, scale) = match t.strip_suffix("ms") {
-            Some(n) => (n, 1e-3),
-            None => (t.strip_suffix('s').ok_or_else(bad)?, 1.0),
+        let (num, scale) = if let Some(n) = t.strip_suffix("ms") {
+            (n, 1e-3)
+        } else if let Some(n) = t.strip_suffix('m') {
+            (n, 60.0)
+        } else {
+            (t.strip_suffix('s').ok_or_else(bad)?, 1.0)
         };
         let n: f64 = num.trim().parse().map_err(|_| bad())?;
         Duration::try_from_secs_f64(n * scale).map_err(|_| bad())
@@ -451,6 +564,24 @@ mod duration_str {
 }
 
 impl Config {
+    /// What a real run should warn about: `[test]` keys in the config, and test tools
+    /// (`MONO_TEST_TOOLS=1`) when `test_tools`.
+    #[must_use]
+    pub fn test_warnings(&self, test_tools: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let keys = self.test.set_keys();
+        if !keys.is_empty() {
+            out.push(format!(
+                "config [test] sets {}: test-only overrides are active",
+                keys.join(", ")
+            ));
+        }
+        if test_tools {
+            out.push("MONO_TEST_TOOLS=1: test tools are registered".into());
+        }
+        out
+    }
+
     /// Loads a config file. `None` or a missing file gives defaults; `~` is expanded.
     ///
     /// # Errors
@@ -475,7 +606,7 @@ impl Config {
                 p.key_file = Some(expand(f, home.as_deref())?);
             }
         }
-        for a in &mut cfg.files.allow {
+        for a in cfg.files.allow.iter_mut().chain(&mut cfg.files.write) {
             *a = expand(a, home.as_deref())?;
         }
         let loc = &mut cfg.location;
@@ -658,6 +789,45 @@ mod tests {
     }
 
     #[test]
+    fn test_settings_are_warned_about() {
+        let c = load_str("[test]\nddg = \"http://127.0.0.1:1\"\nturn_timeout = 1\n").unwrap();
+        assert_eq!(c.test.set_keys(), ["turn_timeout", "ddg"]);
+        assert_eq!(
+            c.test_warnings(false),
+            ["config [test] sets turn_timeout, ddg: test-only overrides are active"]
+        );
+        let plain = Config::default();
+        assert!(plain.test.set_keys().is_empty());
+        assert!(plain.test_warnings(false).is_empty());
+        assert_eq!(
+            plain.test_warnings(true),
+            ["MONO_TEST_TOOLS=1: test tools are registered"]
+        );
+        assert_eq!(c.test_warnings(true).len(), 2);
+    }
+
+    #[test]
+    fn test_overrides_parse() {
+        let c = load_str(
+            "[test]\nddg = \"http://127.0.0.1:1\"\ncommons = \"http://127.0.0.1:2\"\n\
+             hypr_socket = \"/tmp/x\"\nallow_private_fetch = true\n",
+        )
+        .unwrap();
+        let t = &c.test;
+        assert_eq!(t.ddg.as_ref().map(Url::as_str), Some("http://127.0.0.1:1/"));
+        assert_eq!(
+            t.commons.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1:2/")
+        );
+        assert_eq!(t.hypr_socket.as_deref(), Some(Path::new("/tmp/x")));
+        assert_eq!(t.allow_private_fetch, Some(true));
+        let none = Config::load(None).unwrap().test;
+        assert!(none.ddg.is_none() && none.hypr_socket.is_none());
+        assert!(none.allow_private_fetch.is_none());
+        assert!(load_str("[test]\nddg_url = \"http://127.0.0.1:1\"\n").is_err());
+    }
+
+    #[test]
     fn profile_defaults_and_extras() {
         let c = Config::load(None).unwrap();
         assert_eq!(c.profile, Profile::default());
@@ -734,6 +904,54 @@ mod tests {
         assert!(c.llm.providers["local"].slots);
         assert!(!c.llm.providers["cpa"].slots);
         assert_eq!(c.memory.embedder, "potion-base-8M");
+    }
+
+    #[test]
+    fn browser_defaults_and_overrides() {
+        let b = Config::load(None).unwrap().browser;
+        assert_eq!(b.agent_browser, "agent-browser");
+        assert_eq!(b.engine, Path::new("/usr/bin/brave"));
+        assert_eq!(b.cdp_port, 9333);
+        assert_eq!(b.idle, Duration::from_secs(300));
+        assert!(!b.headed);
+        let c = load_str(
+            "[browser]\nagent_browser = \"/opt/ab\"\nengine = \"/opt/brave\"\ncdp_port = 9444\n\
+             idle = \"90s\"\nheaded = true\n",
+        )
+        .unwrap();
+        let b = c.browser;
+        assert_eq!(
+            (b.agent_browser.as_str(), b.engine.as_path(), b.cdp_port),
+            ("/opt/ab", Path::new("/opt/brave"), 9444)
+        );
+        assert_eq!(b.idle, Duration::from_secs(90));
+        assert!(b.headed);
+        let c = load_str("[browser]\nidle = \"2.5m\"\n").unwrap();
+        assert_eq!(c.browser.idle, Duration::from_secs(150));
+        assert!(load_str("[browser]\nidle = \"soon\"\n").is_err());
+        assert!(load_str("[browser]\ncdp_port = 70000\n").is_err());
+        assert!(load_str("[browser]\nnope = 1\n").is_err());
+    }
+
+    #[test]
+    fn screen_enabled_parses() {
+        assert_eq!(Config::load(None).unwrap().screen.enabled, ScreenMode::Auto);
+        for (text, want) in [
+            ("\"auto\"", ScreenMode::Auto),
+            ("true", ScreenMode::On),
+            ("false", ScreenMode::Off),
+        ] {
+            let c = load_str(&format!("[screen]\nenabled = {text}\n")).unwrap();
+            assert_eq!(c.screen.enabled, want, "{text}");
+        }
+        for bad in ["\"yes\"", "1", "[screen]\nnope = 1"] {
+            let text = if bad.starts_with('[') {
+                bad.to_owned()
+            } else {
+                format!("[screen]\nenabled = {bad}\n")
+            };
+            assert!(load_str(&text).is_err(), "{text}");
+        }
     }
 
     #[test]
@@ -839,6 +1057,7 @@ model = \"other\"
 key_file = \"~/k\"
 [files]
 allow = [\"~/a\"]
+write = [\"~/w\"]
 ",
         )
         .unwrap();
@@ -848,6 +1067,7 @@ allow = [\"~/a\"]
             Some(Path::new(&format!("{home}/k")))
         );
         assert_eq!(c.files.allow, [PathBuf::from(format!("{home}/a"))]);
+        assert_eq!(c.files.write, [PathBuf::from(format!("{home}/w"))]);
     }
 
     #[test]
@@ -859,7 +1079,15 @@ allow = [\"~/a\"]
         .unwrap();
         assert_eq!(c.location.name.as_deref(), Some("Lisbon"));
         assert_eq!(c.files.allow.len(), 6);
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            c.files.write,
+            [PathBuf::from(format!("{home}/Documents/Mono"))]
+        );
+        assert_eq!(Files::default().write, [PathBuf::from("~/Documents/Mono")]);
         assert!(c.search.searxng_url.is_none());
+        assert_eq!(c.browser, Browser::default());
+        assert_eq!(c.screen, Screen::default());
     }
 
     #[test]

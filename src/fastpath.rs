@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 
 use crate::config::Clock;
+use crate::safety::web_url;
 use crate::tools::AppIndex;
 
 /// What a fast-path match asks for.
@@ -46,6 +47,16 @@ const NAME_WORDS: usize = 4;
 const LABEL_WORDS: usize = 3;
 /// Timer ceiling, the tool's own.
 const MAX_SECONDS: u32 = 86_400;
+/// Longest spoken site, in characters.
+const SITE_MAX: usize = 100;
+/// Top-level domains "go to" and "open" take as a site; any other last label (a file
+/// extension, an odd domain) goes to the model, which can still call `browser.open`.
+const TLDS: &[&str] = &[
+    "com", "org", "net", "io", "dev", "app", "ai", "co", "gg", "tv", "me", "edu", "gov", "info",
+    "xyz", "uk", "us", "ca", "de", "fr", "jp", "au", "nl", "eu", "wiki", "news", "blog",
+];
+/// Words before "dot" that make it part of a sentence, not an address.
+const NOT_HOSTS: &[&str] = &["the", "my", "a", "an", "this"];
 
 /// Parses `text`; `None` means the agent loop handles it. Times are spoken in 24-hour style.
 #[must_use]
@@ -86,9 +97,16 @@ pub fn parse_with(
     if let Some(c) = timer(Cur(words)) {
         return Some(c);
     }
-    let name = app_name(words)?;
-    let app = apps.confident(&name)?;
-    Some(tool("apps", json!({"action": "launch", "name": app.name})))
+    // An app named like a site ("draw.io", "node.js") wins over the site.
+    let app = app_name(words).and_then(|name| apps.confident(&name));
+    if let Some(app) = app {
+        return Some(tool("apps", json!({"action": "launch", "name": app.name})));
+    }
+    let host = site(text)?;
+    Some(tool(
+        "browser",
+        json!({"action": "open", "url": format!("https://{host}")}),
+    ))
 }
 
 /// Whether `text` is an open/launch/start request, so the caller loads the app index.
@@ -97,6 +115,66 @@ pub fn wants_apps(text: &str) -> bool {
     let norm = normalise(text);
     let all: Vec<&str> = norm.split_whitespace().collect();
     app_name(trim_filler(&all)).is_some()
+}
+
+/// The host of "go to <site>" or "open <site>": a dotted name ("example.com", or spoken
+/// "example dot com") whose last label is one of [`TLDS`]. Words like "bed", "settings" or
+/// "the door" have no dot, so they never match.
+fn site(text: &str) -> Option<String> {
+    let flat: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '\u{2019}'))
+        .map(|c| match c {
+            '.' | '-' => c,
+            c if c.is_alphanumeric() => c.to_lowercase().next().unwrap_or(c),
+            _ => ' ',
+        })
+        .collect();
+    let mut spoken: Vec<String> = Vec::new();
+    let mut parts = flat
+        .split_whitespace()
+        .map(|w| w.trim_matches(['.', '-']))
+        .filter(|w| !w.is_empty())
+        .peekable();
+    while let Some(w) = parts.next() {
+        let joins = |prev: Option<&String>| {
+            w == "dot" && prev.is_some_and(|p| !NOT_HOSTS.contains(&p.as_str()))
+        };
+        if joins(spoken.last())
+            && let Some(next) = parts.next_if(|n| *n != "dot")
+            && let Some(prev) = spoken.last_mut()
+        {
+            prev.push('.');
+            prev.push_str(next);
+        } else {
+            spoken.push(w.to_owned());
+        }
+    }
+    let words: Vec<&str> = spoken.iter().map(String::as_str).collect();
+    let mut c = Cur(trim_filler(&words));
+    (c.eat_seq(&["go", "to"]) || c.eat("open")).then_some(())?;
+    let [host] = c.0 else {
+        return None;
+    };
+    is_site(host).then(|| (*host).to_owned())
+}
+
+/// Whether `host` is a dotted name a browser can go to.
+fn is_site(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let Some(last) = labels.last() else {
+        return false;
+    };
+    host.len() <= SITE_MAX
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+        && TLDS.contains(last)
+        && web_url(&format!("https://{host}")).is_ok()
 }
 
 fn tool(tool: &'static str, args: Value) -> FastCall {

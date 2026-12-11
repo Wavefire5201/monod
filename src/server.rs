@@ -99,13 +99,17 @@ pub struct Bound {
     _lock: File,
 }
 
-/// Create the runtime dir (0700), take an exclusive lock on `mono.lock`, replace any socket file
-/// (stale by definition once we hold the lock), then bind and chmod 0600.
+/// The exclusive lock on `mono.lock`: whoever holds it owns the socket path and the runtime
+/// dir's leftovers.
+pub struct Lock(File);
+
+/// Create the runtime dir (0700) and take an exclusive lock on `mono.lock`. Startup cleanup
+/// runs only after this, so a second instance touches nothing of the first's.
 ///
 /// # Errors
 /// [`ServerError::AlreadyRunning`] when another process holds the lock; [`ServerError::Io`]
-/// otherwise. Must be called inside a tokio runtime.
-pub fn bind(paths: &Paths) -> Result<Bound, ServerError> {
+/// otherwise.
+pub fn lock(paths: &Paths) -> Result<Lock, ServerError> {
     let dir = &paths.runtime;
     std::fs::create_dir_all(dir).map_err(io_err("creating runtime dir"))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
@@ -119,12 +123,26 @@ pub fn bind(paths: &Paths) -> Result<Bound, ServerError> {
         .open(dir.join("mono.lock"))
         .map_err(io_err("opening lock file"))?;
     match lock.try_lock() {
-        Ok(()) => {}
+        Ok(()) => Ok(Lock(lock)),
         Err(TryLockError::WouldBlock) => {
-            return Err(ServerError::AlreadyRunning(path.display().to_string()));
+            Err(ServerError::AlreadyRunning(path.display().to_string()))
         }
-        Err(TryLockError::Error(e)) => return Err(io_err("locking")(e)),
+        Err(TryLockError::Error(e)) => Err(io_err("locking")(e)),
     }
+}
+
+/// [`lock`], then replace any socket file (stale by definition once we hold the lock), bind
+/// and chmod 0600.
+///
+/// # Errors
+/// As [`lock`]; [`ServerError::Io`] for the socket. Must be called inside a tokio runtime.
+pub fn bind(paths: &Paths) -> Result<Bound, ServerError> {
+    bind_locked(paths, lock(paths)?)
+}
+
+/// Binds the socket under a lock already held.
+fn bind_locked(paths: &Paths, Lock(lock): Lock) -> Result<Bound, ServerError> {
+    let path = paths.runtime.join("mono.sock");
     match std::fs::remove_file(&path) {
         Ok(()) => debug!("removed stale socket"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -150,18 +168,24 @@ pub fn peer_allowed(peer_uid: u32, own_uid: u32) -> bool {
     peer_uid == own_uid
 }
 
-/// Accept clients until SIGTERM or SIGINT, then remove the socket.
+/// Binds the socket under `lock` (from [`lock`]) and accepts clients until SIGTERM or SIGINT,
+/// then removes the socket.
 ///
 /// Needs a `tokio::task::LocalSet` (clients run via `spawn_local`).
 ///
 /// # Errors
 /// Bind, signal or accept setup failures.
-pub async fn serve(state: Rc<State>, handler: Rc<dyn Handler>) -> Result<(), ServerError> {
-    let Bound { listener, _lock } = bind(&state.paths)?;
-    let sock_path = state.paths.runtime.join("mono.sock");
-    let uid = own_uid().map_err(io_err("reading own uid"))?;
+pub async fn serve(
+    lock: Lock,
+    state: Rc<State>,
+    handler: Rc<dyn Handler>,
+) -> Result<(), ServerError> {
+    // Signals first: once the socket exists, a SIGTERM must remove it.
     let mut term = signal(SignalKind::terminate()).map_err(io_err("signal"))?;
     let mut int = signal(SignalKind::interrupt()).map_err(io_err("signal"))?;
+    let Bound { listener, _lock } = bind_locked(&state.paths, lock)?;
+    let sock_path = state.paths.runtime.join("mono.sock");
+    let uid = own_uid().map_err(io_err("reading own uid"))?;
     info!(socket = %sock_path.display(), "listening");
 
     let mut next_id = 0u64;

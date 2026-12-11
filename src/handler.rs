@@ -88,8 +88,8 @@ impl ConversationManager {
         }
     }
 
-    /// Cancels every turn, then waits up to `wait` for act and confirm-tier calls already
-    /// running to finish. Call before dropping the `LocalSet`.
+    /// Cancels every turn, waits up to `wait` for act and confirm-tier calls already running
+    /// to finish, then shuts every tool down. Call before dropping the `LocalSet`.
     pub async fn shutdown(&self, wait: Duration) {
         for c in self.inner.borrow_mut().convs.values_mut() {
             c.cancel_turn();
@@ -103,6 +103,7 @@ impl ConversationManager {
                 "actions still running at shutdown"
             );
         }
+        self.agent.tools.shutdown(&self.agent.tool_ctx).await;
     }
 
     fn ask(&self, client: ClientId, conv: String, text: String, out: mpsc::Sender<ServerMsg>) {
@@ -285,6 +286,7 @@ impl Handler for ConversationManager {
                 if let Some(mut c) = self.inner.borrow_mut().convs.remove(&conv) {
                     c.cancel_turn();
                 }
+                self.agent.tools.end_conversation();
             }
             other => self.basic.on_msg(client, other, out),
         }
@@ -303,6 +305,71 @@ impl Handler for ConversationManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::Inflight;
+    use crate::config::{Config, Paths};
+    use crate::llm::{Client, Router};
+    use crate::tools::testing::ShutdownProbe;
+    use crate::tools::{FakeRunner, Registry, test_ctx};
+
+    #[tokio::test]
+    async fn shutdown_runs_all() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let config = Config::default();
+        let tools = Registry::new(vec![Box::new(ShutdownProbe {
+            log: log.clone(),
+            name: "browser",
+            fail: false,
+            hang: false,
+        })]);
+        let router = Router::new(Client::new().unwrap(), config.llm.clone());
+        let ctx = test_ctx(Rc::new(FakeRunner::new()));
+        let agent = Rc::new(AgentCtx::new(router, tools, ctx, &config));
+        let paths = Paths {
+            config: "/c".into(),
+            state: "/s".into(),
+            cache: "/k".into(),
+            runtime: "/r".into(),
+        };
+        let mgr = ConversationManager::new(Rc::new(State::new(config, paths)), agent.clone());
+        let busy = Inflight::enter(&agent.inflight);
+        let l = log.clone();
+        let drain = async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            l.borrow_mut().push("drained");
+            drop(busy);
+        };
+        tokio::join!(mgr.shutdown(Duration::from_secs(5)), drain);
+        assert_eq!(*log.borrow(), ["drained", "browser"]);
+        // A drain that times out still shuts the tools down.
+        let _stuck = Inflight::enter(&agent.inflight);
+        mgr.shutdown(Duration::from_millis(10)).await;
+        assert_eq!(*log.borrow(), ["drained", "browser", "browser"]);
+    }
+
+    #[tokio::test]
+    async fn end_tells_the_tools() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let config = Config::default();
+        let tools = Registry::new(vec![Box::new(ShutdownProbe {
+            log: log.clone(),
+            name: "browser",
+            fail: false,
+            hang: false,
+        })]);
+        let router = Router::new(Client::new().unwrap(), config.llm.clone());
+        let ctx = test_ctx(Rc::new(FakeRunner::new()));
+        let agent = Rc::new(AgentCtx::new(router, tools, ctx, &config));
+        let paths = Paths {
+            config: "/c".into(),
+            state: "/s".into(),
+            cache: "/k".into(),
+            runtime: "/r".into(),
+        };
+        let mgr = ConversationManager::new(Rc::new(State::new(config, paths)), agent);
+        let (tx, _rx) = mpsc::channel(4);
+        mgr.on_msg(ClientId(1), ClientMsg::End { conv: "c1".into() }, tx);
+        assert_eq!(*log.borrow(), ["end"]);
+    }
 
     fn msg() -> ServerMsg {
         ServerMsg::Error {

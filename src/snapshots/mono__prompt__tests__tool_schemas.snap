@@ -9,7 +9,6 @@ expression: pretty
       "name": "media",
       "parameters": {
         "additionalProperties": false,
-        "description": "Flat arguments as the model sends them.",
         "properties": {
           "action": {
             "description": "What to control: the media player or the volume.",
@@ -68,11 +67,10 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Open an installed desktop app by name, list the apps the user opens most, or find installed apps by kind (browser, music).",
+      "description": "Open an installed desktop app by name (to switch to an open one, use windows), list the apps the user opens most, or find installed apps by kind (browser, music).",
       "name": "apps",
       "parameters": {
         "additionalProperties": false,
-        "description": "Flat arguments as the model sends them.",
         "properties": {
           "action": {
             "description": "Whether to open an app or list the usual ones.",
@@ -101,29 +99,324 @@ expression: pretty
   },
   {
     "function": {
-      "description": "Current weather and a short forecast for the user's location or a named place.",
-      "name": "weather",
+      "description": "List, focus (switch to), move, fullscreen, float or close open windows.",
+      "name": "windows",
       "parameters": {
         "additionalProperties": false,
-        "description": "Flat arguments as the model sends them.",
         "properties": {
           "action": {
-            "description": "now: current conditions; forecast: the coming days.",
             "enum": [
-              "now",
-              "forecast"
+              "list",
+              "focus",
+              "move_to_workspace",
+              "fullscreen",
+              "float",
+              "close"
             ],
             "type": "string"
           },
-          "days": {
-            "description": "For action=forecast: number of days (default 3).",
+          "window": {
+            "description": "App or title words; omit for the focused window.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "For move_to_workspace: 1 to 10.",
             "format": "uint8",
-            "maximum": 7,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "open/search: show a site or search in the user's browser, only when asked to open, go to or show it; nothing comes back (use web_fetch to read or summarise). read: load a page in a hidden browser, by url or the page last opened, with no open first. click/type: act on its elements by ref (type needs no click).",
+      "name": "browser",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "open",
+              "search",
+              "read",
+              "click",
+              "type",
+              "scroll",
+              "back",
+              "tabs"
+            ],
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "description": "Search words.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Page element, like e5.",
+            "type": "string"
+          },
+          "submit": {
+            "description": "Press Enter after typing.",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "Text to type.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "url": {
+            "description": "Web address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Search the web.",
+      "name": "web_search",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "search"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "description": "Search words.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Get a page's text back to read out or summarise, as in \"read me example.com\".",
+      "name": "web_fetch",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "read"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "The page's address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Show a picture or play a video or stream on screen from one of url, path or query (searched online), or close it.",
+      "name": "display",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "show_image",
+              "play_video",
+              "close"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "File in the user's folders.",
+            "type": "string"
+          },
+          "query": {
+            "description": "What to search for.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Web address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Find, read, create or open files in the user's folders. Save a new note with write.",
+      "name": "files",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "find",
+              "read",
+              "write",
+              "open"
+            ],
+            "type": "string"
+          },
+          "append": {
+            "description": "For write: add to the end of an existing file.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "A path from find, or a name for write.",
+            "type": "string"
+          },
+          "query": {
+            "description": "For find: words of the file name.",
+            "type": "string"
+          },
+          "text": {
+            "description": "For write, up to 20000 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Read or set the clipboard.",
+      "name": "clipboard",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "get",
+              "set"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "For set, up to 2000 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Show a desktop notification.",
+      "name": "notify",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "send"
+            ],
+            "type": "string"
+          },
+          "body": {
+            "description": "Up to 300 characters.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Up to 80 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "body"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Search the launcher, set do not disturb, change the brightness.",
+      "name": "desktop",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "launcher_search",
+              "dnd",
+              "brightness"
+            ],
+            "type": "string"
+          },
+          "direction": {
+            "description": "For brightness.",
+            "enum": [
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "on": {
+            "description": "For dnd: true turns it on.",
+            "type": "boolean"
+          },
+          "step": {
+            "description": "Brightness percent, 1 to 50; default 10.",
+            "format": "uint8",
+            "maximum": 50,
             "minimum": 1,
             "type": "integer"
           },
-          "place": {
-            "description": "City or place name; omit for the user's own location.",
+          "text": {
+            "description": "Launcher text, up to 100 characters.",
             "type": "string"
           }
         },
@@ -141,7 +434,6 @@ expression: pretty
       "name": "timer",
       "parameters": {
         "additionalProperties": false,
-        "description": "Flat arguments as the model sends them.",
         "properties": {
           "action": {
             "description": "set: start one; list: pending timers; cancel: stop one.",
@@ -186,11 +478,45 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Current weather and a short forecast for the user's location or a named place.",
+      "name": "weather",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "now: current conditions; forecast: the coming days.",
+            "enum": [
+              "now",
+              "forecast"
+            ],
+            "type": "string"
+          },
+          "days": {
+            "description": "For action=forecast: number of days (default 3).",
+            "format": "uint8",
+            "maximum": 7,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "place": {
+            "description": "City or place name; omit for the user's own location.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "This computer's memory, disk space, GPU, processor load and uptime.",
       "name": "system",
       "parameters": {
         "additionalProperties": false,
-        "description": "Flat arguments as the model sends them.",
         "properties": {
           "action": {
             "description": "Always status.",
@@ -209,6 +535,32 @@ expression: pretty
               "cpu",
               "uptime"
             ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Look at the focused screen.",
+      "name": "screen",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "describe"
+            ],
+            "type": "string"
+          },
+          "question": {
+            "description": "What to look for, up to 200 characters.",
             "type": "string"
           }
         },

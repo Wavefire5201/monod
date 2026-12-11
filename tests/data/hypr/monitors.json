@@ -1,0 +1,4 @@
+[{"id":0,"name":"DP-1","description":"Placeholder monitor","make":"X","model":"Y","serial":"0",
+  "width":2560,"height":1440,"physicalWidth":700,"physicalHeight":400,"refreshRate":164.99,
+  "x":0,"y":0,"activeWorkspace":{"id":5,"name":"5"},"scale":1,"transform":0,"focused":true,
+  "dpmsStatus":true,"vrr":false,"disabled":false}]

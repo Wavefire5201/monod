@@ -9,10 +9,18 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
+use url::Host;
+
 use super::{Client, Event, LlmError};
 use crate::config::{LlmConfig, Provider};
 
 const SLOTS_TIMEOUT: Duration = Duration::from_millis(300);
+/// Limit for the startup `/models` probe.
+const VISION_TIMEOUT: Duration = Duration::from_secs(1);
+/// The provider on this machine: the only one a screenshot may reach (R17).
+pub const LOCAL: &str = "local";
+/// What a non-local provider gets in place of an image.
+const NO_CLOUD: &str = "The screenshot can't be sent to the cloud model.";
 /// First attempt plus one retry.
 const MAX_ATTEMPTS: usize = 2;
 
@@ -41,6 +49,41 @@ impl Router {
     #[must_use]
     pub fn slot_flag(&self) -> Rc<Cell<Option<bool>>> {
         self.slot_free.clone()
+    }
+
+    /// Whether the local model takes images, per its `/models` within 1 s; false on any error,
+    /// and when `local` is not in `order` or not on loopback (a screenshot could never reach it).
+    pub async fn local_vision(&self) -> bool {
+        if !self.cfg.order.iter().any(|n| n == LOCAL) {
+            return false;
+        }
+        let Some(p) = self
+            .cfg
+            .providers
+            .get(LOCAL)
+            .filter(|p| sees_images(LOCAL, p))
+        else {
+            return false;
+        };
+        let Ok(key) = p.key() else {
+            return false;
+        };
+        let mut url = p.url.clone();
+        let path = format!("{}/models", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        url.set_query(None);
+        let fetch = async {
+            let mut req = self.client.http().get(url);
+            if let Some(k) = &key {
+                req = req.bearer_auth(k.expose());
+            }
+            let resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.json::<Value>().await.ok()
+        };
+        matches!(timeout(VISION_TIMEOUT, fetch).await, Ok(Some(v)) if takes_images(&v))
     }
 
     /// The first provider in `order` that is usable now: a `slots` provider
@@ -80,7 +123,12 @@ impl Router {
                 break;
             };
             let last_try = n + 1 == MAX_ATTEMPTS || !self.has_provider_after(from);
-            match self.attempt(p, body.clone(), &tx, &cancel, last_try).await {
+            let sent = if sees_images(&name, p) {
+                body.clone()
+            } else {
+                without_images(&body)
+            };
+            match self.attempt(p, sent, &tx, &cancel, last_try).await {
                 Ok(()) => return Ok(name),
                 Err(Failure::Fatal(e)) => return Err(e),
                 Err(Failure::Retry(e)) => {
@@ -196,6 +244,68 @@ impl Router {
     }
 }
 
+/// Whether provider `name` may get images: it is [`LOCAL`] and its URL host is a loopback IP
+/// literal. Both: CPA is on loopback too, and a `local` elsewhere is someone else's server.
+fn sees_images(name: &str, p: &Provider) -> bool {
+    name == LOCAL
+        && match p.url.host() {
+            Some(Host::Ipv4(a)) => a.is_loopback(),
+            Some(Host::Ipv6(a)) => a.is_loopback(),
+            _ => false,
+        }
+}
+
+/// `body` with every multi-part message content flattened to text, each non-text part (an
+/// image) replaced by [`NO_CLOUD`]: what any provider but [`LOCAL`] is sent.
+fn without_images(body: &Value) -> Value {
+    let mut body = body.clone();
+    let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return body;
+    };
+    for m in msgs {
+        let Some(parts) = m.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut lines: Vec<&str> = Vec::with_capacity(parts.len());
+        for part in parts {
+            let line = match (part.get("type").and_then(Value::as_str), part.get("text")) {
+                (Some("text"), Some(Value::String(t))) => t.as_str(),
+                _ => NO_CLOUD,
+            };
+            if !(line == NO_CLOUD && lines.last() == Some(&NO_CLOUD)) {
+                lines.push(line);
+            }
+        }
+        m["content"] = Value::String(lines.join("\n"));
+    }
+    body
+}
+
+/// Whether a `/models` reply says some model takes images: an `input_modalities` or
+/// `modalities` list holding `"image"`, or `capabilities` holding `"vision"` or
+/// `"multimodal"` (as a list, or as `true` keys), anywhere in it.
+fn takes_images(v: &Value) -> bool {
+    let has = |x: &Value, want: &[&str]| match x {
+        Value::Array(a) => a
+            .iter()
+            .any(|s| s.as_str().is_some_and(|s| want.contains(&s))),
+        Value::Object(o) => want.iter().any(|w| o.get(*w) == Some(&Value::Bool(true))),
+        _ => false,
+    };
+    match v {
+        Value::Object(m) => m.iter().any(|(k, x)| {
+            let here = match k.as_str() {
+                "input_modalities" | "modalities" => has(x, &["image"]),
+                "capabilities" => has(x, &["vision", "multimodal"]),
+                _ => false,
+            };
+            here || takes_images(x)
+        }),
+        Value::Array(a) => a.iter().any(takes_images),
+        _ => false,
+    }
+}
+
 enum Failure {
     /// Return as is.
     Fatal(LlmError),
@@ -212,5 +322,35 @@ async fn forward(
         biased;
         () = cancel.cancelled() => Err(Failure::Fatal(LlmError::Cancelled)),
         r = tx.send(ev) => r.map_err(|_| Failure::Fatal(LlmError::Cancelled)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn only_local_on_loopback_sees_images() {
+        let base = Config::default().llm.providers[LOCAL].clone();
+        let at = |u: &str| Provider {
+            url: u.parse().unwrap(),
+            ..base.clone()
+        };
+        for (name, url, want) in [
+            ("local", "http://127.0.0.1:8095/v1", true),
+            ("local", "http://127.8.9.10:1/v1", true),
+            ("local", "http://[::1]:8095/v1", true),
+            ("cpa", "http://127.0.0.1:8317/v1", false),
+            ("Local", "http://127.0.0.1:8095/v1", false),
+            ("local", "http://0.0.0.0:8095/v1", false),
+            ("local", "http://192.168.1.5:8095/v1", false),
+            ("local", "http://[::ffff:192.168.1.5]:8095/v1", false),
+            ("local", "https://example.com/v1", false),
+            // A name could resolve anywhere.
+            ("local", "http://localhost:8095/v1", false),
+        ] {
+            assert_eq!(sees_images(name, &at(url)), want, "{name} {url}");
+        }
     }
 }

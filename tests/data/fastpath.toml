@@ -783,11 +783,11 @@ expect = "agent"
 
 [[case]]
 text = "go to youtube.com"
-expect = "agent"
+expect = { tool = "browser", args = { action = "open", url = "https://youtube.com" } }
 
 [[case]]
 text = "open example.com"
-expect = "agent"
+expect = { tool = "browser", args = { action = "open", url = "https://example.com" } }
 
 [[case]]
 text = "launch me into space"
@@ -1106,3 +1106,189 @@ expect = "agent"
 [[case]]
 text = "how much memory is there in a goldfish brain"
 expect = "agent"
+
+# Browser: go to / open a domain
+
+[[case]]
+text = "go to example.com"
+expect = { tool = "browser", args = { action = "open", url = "https://example.com" } }
+
+[[case]]
+text = "open github.com"
+expect = { tool = "browser", args = { action = "open", url = "https://github.com" } }
+
+[[case]]
+text = "go to news.ycombinator.com"
+expect = { tool = "browser", args = { action = "open", url = "https://news.ycombinator.com" } }
+
+[[case]]
+text = "Go to Example.COM."
+expect = { tool = "browser", args = { action = "open", url = "https://example.com" } }
+
+[[case]]
+text = "please go to github.com"
+expect = { tool = "browser", args = { action = "open", url = "https://github.com" } }
+
+[[case]]
+text = "can you open github.com please"
+expect = { tool = "browser", args = { action = "open", url = "https://github.com" } }
+
+[[case]]
+text = "hey mono go to wikipedia.org"
+expect = { tool = "browser", args = { action = "open", url = "https://wikipedia.org" } }
+
+[[case]]
+text = "open github dot com"
+expect = { tool = "browser", args = { action = "open", url = "https://github.com" } }
+
+[[case]]
+text = "go to example dot com"
+expect = { tool = "browser", args = { action = "open", url = "https://example.com" } }
+
+[[case]]
+text = "go to docs.rs"
+expect = "agent"
+
+[[case]]
+text = "open youtube.com"
+expect = { tool = "browser", args = { action = "open", url = "https://youtube.com" } }
+
+[[case]]
+text = "go to my-site.dev"
+expect = { tool = "browser", args = { action = "open", url = "https://my-site.dev" } }
+
+[[case]]
+text = "open news.ycombinator.com"
+expect = { tool = "browser", args = { action = "open", url = "https://news.ycombinator.com" } }
+
+[[case]]
+text = "go to example.com thanks"
+expect = { tool = "browser", args = { action = "open", url = "https://example.com" } }
+
+[[case]]
+text = "mono open reddit.com"
+expect = { tool = "browser", args = { action = "open", url = "https://reddit.com" } }
+
+[[case]]
+text = "go to bbc dot co dot uk"
+expect = { tool = "browser", args = { action = "open", url = "https://bbc.co.uk" } }
+
+[[case]]
+text = "go to bed"
+expect = "agent"
+
+[[case]]
+text = "open the door"
+expect = "agent"
+
+[[case]]
+text = "go to sleep mode"
+expect = "agent"
+
+[[case]]
+text = "open settings"
+expect = "agent"
+
+[[case]]
+text = "go to workspace 3"
+expect = "agent"
+
+[[case]]
+text = "go to the bbc.co.uk"
+expect = "agent"
+
+[[case]]
+text = "open the example.com"
+expect = "agent"
+
+[[case]]
+text = "go to example.com and search for cats"
+expect = "agent"
+
+[[case]]
+text = "open example.c0m"
+expect = "agent"
+
+[[case]]
+text = "go to localhost"
+expect = "agent"
+
+[[case]]
+text = "open 192.168.1.1"
+expect = "agent"
+
+[[case]]
+text = "go to example.com/login"
+expect = "agent"
+
+[[case]]
+text = "open notes.txt"
+expect = "agent"
+
+[[case]]
+text = "open readme.pdf"
+expect = "agent"
+
+[[case]]
+text = "go to the dot com"
+expect = "agent"
+
+[[case]]
+text = "go to dot com"
+expect = "agent"
+
+[[case]]
+text = "launch github.com"
+expect = "agent"
+
+[[case]]
+text = "go to a.b"
+expect = "agent"
+
+[[case]]
+text = "go to"
+expect = "agent"
+
+[[case]]
+text = "open readme.md"
+expect = "agent"
+
+[[case]]
+text = "open style.css"
+expect = "agent"
+
+[[case]]
+text = "open index.html"
+expect = "agent"
+
+[[case]]
+text = "open script.js"
+expect = "agent"
+
+[[case]]
+text = "settings.please"
+expect = "agent"
+
+[[case]]
+text = "go to example.museum"
+expect = "agent"
+
+[[case]]
+text = "open main.py"
+expect = "agent"
+
+[[case]]
+text = "go to example.co.uk"
+expect = { tool = "browser", args = { action = "open", url = "https://example.co.uk" } }
+
+[[case]]
+text = "open gov.uk"
+expect = { tool = "browser", args = { action = "open", url = "https://gov.uk" } }
+
+[[case]]
+text = "go to mit.edu"
+expect = { tool = "browser", args = { action = "open", url = "https://mit.edu" } }
+
+[[case]]
+text = "open twitch.tv"
+expect = { tool = "browser", args = { action = "open", url = "https://twitch.tv" } }

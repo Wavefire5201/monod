@@ -12,11 +12,68 @@ and other clients speak JSON lines to it over a unix socket.
 - `agent`: the model/tool round loop.
 - `llm`: streaming OpenAI-compatible client (`sse`) and the router that picks a provider.
 - `prompt`: fixed system prompt and tool schemas, plus a per-turn context block.
-- `tools`: `Tool` trait, registry, command runner and the tools themselves (`media`, `apps`,
-  `weather`, `timer`).
-- `safety`: action tiers `Read | Act | Confirm | Never`; every tool action declares one.
+- `hypr`: the Hyprland socket (`$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`), one request per
+  connection: `j/clients`, `j/monitors`, `/dispatch`. `Hypr::none()` in every in-process context;
+  only `monod` reads the environment.
+- `net`: public-address HTTP. Resolves names itself, refuses loopback, private, link-local, CGNAT,
+  ULA and unspecified answers at every hop, pins the connection to the checked addresses, and caps
+  bodies on the wire without decompressing.
+- `tools`: `Tool` trait, registry, command runner and the 15 tools (see below), plus `detach`
+  (GUI children through `systemd-run --user`) and `html_text`.
+- `safety`: action tiers `Read | Act | Confirm | Never`; every tool action declares one. Also
+  taint, URL and path guards.
 - `config`, `secret`, `state`, `text`, `telemetry`: config and XDG paths, secret strings that never
   print, shared daemon state, text sanitising, logging.
+
+## Tools and tiers
+
+Registration order is prompt order: `media`, `apps`, `windows`, `browser`, `web_search`,
+`web_fetch`, `display`, `files`, `clipboard`, `notify`, `desktop`, `timer`, `weather`, `system`,
+`screen`. The prompt is about 700 tokens and the schemas about 2,050 (budgets 1,200 and 2,300;
+`memory` in M3 takes the rest of 2,500), and tests hold both, plus a cap per tool.
+
+Base tiers: `read` and `act` run at once, `confirm` asks. `windows.close`, `browser.type` and
+`files.write` are always confirm; `browser.click` is confirm for a submit-like element or a ref
+the last snapshot doesn't know. See the README for the table.
+
+`desktop` is always registered, even without monoline (it then says monoline isn't running), so
+the schemas stay byte-stable. This deviates from spec 16, which leaves it "out of the enum"
+(R5). `screen` is the exception: decided once at startup, last in the order, so its absence
+changes only the tail.
+
+## Taint
+
+Bulk outside text (`browser.read`, the page `browser.click`, `type`, `scroll` and `back` end on,
+`web_fetch`, `web_search`, `files.read`, `clipboard.get`, `screen.describe`) is wrapped in `<untrusted source="..." kind="content">` (`<`, `>` and `"`
+escaped, so it can't close the wrapper) and taints the conversation. Short metadata (window
+titles, media titles, the `apps.list` names, browser tab titles) is wrapped but doesn't taint. Taint is recomputed each turn from
+the history and lasts while the tainting result is in it, even truncated to 1,500 characters;
+`end` clears it. `end` also makes the agent browser forget its page, refs and last opened
+address, so a new conversation reads a page before it can act on one.
+
+While tainted, `effective_tier` raises these `act` and `read` calls to `confirm`, each question
+naming the effect: `browser.open`, `search`, `click`, `type`, `browser.read` and `web_fetch.read`
+of a URL not seen earlier in the conversation (the user's words and outside text vouch for a
+URL; the model's own tool arguments don't), `display.show_image` and `play_video` with a
+`url`, `clipboard.set`, `notify.send`, `files.open`. A `display` `query`, `apps.launch`, media,
+windows (but `close`), timers, weather, `system` and `desktop` keep their base tier. No tool sends data to an
+arbitrary URL except through a promoted action.
+
+Tests: `promotion_table` (`src/safety.rs`) pins this over all 15 tools, and
+`confirm_questions_are_one_sentence` (`src/tools/mod.rs`) checks every asking action's question
+with hostile titles and names.
+
+## Files and display
+
+`files.open` hands a file to `xdg-open` only when it passes the allowlist and dot rules, is not
+executable or exec-capable (magic bytes, markers, playlists), and `xdg-mime query filetype`
+names one of 34 exact MIME types (images, audio, video, PDF, text, office documents); anything else is
+refused. `files.write` creates or appends text under `[files] write` only.
+
+`display` runs `imv` or `mpv` as a transient unit (`StopPropagatedFrom=mono.service`, so it
+closes when the daemon stops or restarts) with the app id `mono-display`, one at a time; a window rule floats and centres that class (README). imv shell-expands its window title,
+so mono passes no `-w`: no text a page, search or file chose reaches a viewer's argv beyond the
+absolute target path.
 
 ## Socket and protocol
 
@@ -60,4 +117,153 @@ A client disconnecting cancels its turn and aborts the model stream, which frees
 
 Commands are spawned argv-only (never through a shell) with timeouts. Timers and launched apps are
 handed to the systemd user manager as transient units, so they outlive the daemon and stay out of
-its cgroup. `monod` opens no network listener.
+its cgroup. Each unit gets a fixed `--description=mono <kind>` (`clipboard`, `open`, `display`,
+`app`, `browser`): systemd's default description is the whole command line, which would put URLs
+and paths in the journal's "Started …" line. `clipboard.set` passes its text on stdin from a 0600
+file in `$XDG_RUNTIME_DIR/mono` (`-p StandardInput=file:…`, removed once `systemd-run` returns),
+never in argv. `monod` opens no network listener, with one exception: while the agent browser runs,
+its filtering proxy listens on an ephemeral `127.0.0.1` port (see Browser).
+
+## Screen
+
+`screen.describe` is registered only when, at startup, the local model's `/v1/models` reports
+image input (`[screen] enabled = "auto"`), and the schemas stay fixed after that. Before `grim`
+runs, the focused monitor must be on (DPMS), no `hyprlock` may be in `/proc`, and
+`monoline ipc lock isLocked` must print `false`. The JPEG goes to `$XDG_RUNTIME_DIR/mono/screen-<n>.jpg`
+(tmpfs, 0700) and is deleted right after it is read. Startup also removes any left behind.
+
+Pixels never leave the machine (R17: screenshots stay local). Only the provider named `local` whose URL host is a loopback IP
+gets the image; any other provider, including a fallback mid-turn, gets "The screenshot can't
+be sent to the cloud model." in its place, and history never holds an image. The local model's
+own reply about the screen is ordinary conversation history, though, so its words can reach a
+cloud provider on a later turn that falls back.
+
+## Browser
+
+`browser.open` and `browser.search` hand the URL to the everyday browser with `xdg-open` and read
+nothing back. The other actions drive a separate agent profile: a headless Brave that `monod`
+starts on demand, driven by the [agent-browser](https://github.com/vercel-labs/agent-browser) CLI
+over CDP. `monod` itself writes no CDP code.
+
+- **Binary:** `agent-browser` on `PATH` (the user manager's `PATH` includes `~/.local/bin`);
+  config `[browser] agent_browser`. Version 0.45.0.
+- **Engine:** Brave can't run in monod's sandbox (`MemoryDenyWriteExecute` breaks V8), so it runs
+  as its own transient unit:
+
+  ```
+  systemd-run --user --collect --quiet --expand-environment=no -p Type=exec
+    --description="mono browser" --unit=mono-browser -p StopPropagatedFrom=mono.service
+    -p MemoryMax=1500M -p RuntimeMaxSec=4h -E DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+    -- /usr/bin/brave --headless=new --user-data-dir=$XDG_STATE_HOME/mono/browser-profile
+    --remote-debugging-address=127.0.0.1 --remote-debugging-port=<cdp_port>
+    --no-first-run --no-default-browser-check --disable-extensions
+    --proxy-server=http://127.0.0.1:<proxy_port> --proxy-bypass-list=<-loopback> about:blank
+  ```
+
+  Default `cdp_port = 9333`; `[browser] headed = true` drops `--headless=new`. Brave's session bus
+  is cut on purpose: with it, Chromium moves its whole process tree into a new
+  `app-org.chromium.Chromium-<pid>.scope` over D-Bus, outside `mono-browser.service`, so
+  `MemoryMax` stops applying (the probe saw `memory.max = max`). Without it every Brave process
+  stays in the unit. `systemctl --user stop mono-browser` ends the whole tree either way.
+- **Session:** the first `read` checks `systemctl --user is-active mono-browser`. A unit this
+  `monod` started is reused. One it didn't start (left by a crashed run) is stopped first, since
+  its Brave points at a proxy port that no longer exists; `monod` also stops any `mono-browser`
+  at startup, once it holds the socket lock, and `StopPropagatedFrom=mono.service` stops it (never restarts it) with the daemon. If the CDP port still answers, the
+  session refuses ("the browser port is busy") rather than attach to a browser that isn't ours.
+  It also refuses below 4 GB `MemAvailable`. Then it starts the proxy, prepares the profile,
+  starts the unit and waits up to 5 s for the port. Five idle minutes (`[browser] idle`) after
+  the last call it runs `agent-browser close` and stops the unit. Daemon shutdown does the same.
+  The session is recorded, with its idle task running, before the unit starts. So a turn
+  cancelled mid-start still ends it: a drop guard moves the idle deadline to now. A failed
+  `systemctl stop` keeps the session, which is retried one idle period later or on the next stop.
+  `RuntimeMaxSec=4h` is the backstop for a unit every path missed.
+- **Profile settings:** before every start, monod merges its keys into the profile's `Local State`
+  (`brave.p3a.enabled`, `brave.stats.reporting_enabled`, `user_experience_metrics.reporting_enabled`
+  all false) and `Default/Preferences` (`webrtc.ip_handling_policy = "disable_non_proxied_udp"`,
+  plus `nonproxied_udp_enabled` and `multiple_routes_enabled` false). Other keys stay. Only a
+  regular file is read, and the result is written to a new, fsynced temp file renamed into place, so a
+  symlink there is replaced, never followed.
+- **CLI calls** carry their environment and working directory as an argv prefix:
+  `["env", "-C", "$XDG_RUNTIME_DIR/mono/agent-browser",
+  "AGENT_BROWSER_SOCKET_DIR=$XDG_RUNTIME_DIR/mono/agent-browser",
+  "AGENT_BROWSER_IDLE_TIMEOUT_MS=<max(idle + 60 s, 300 s)>", "AGENT_BROWSER_NO_VERSION_CHECK=1", "agent-browser",
+  "--cdp", "<port>", …]`, run with a 1 MiB output cap. The socket dir is mode 0700, and as the
+  working directory it keeps the CLI from picking up an `agent-browser.json` from monod's
+  `$HOME`. `AGENT_BROWSER_NO_VERSION_CHECK=1` stops the daemon's per-start HTTPS fetch of
+  `chromereleases.googleblog.com` (an outdated-Chrome check). `AI_GATEWAY_API_KEY` stays unset.
+  Results go to stdout; stderr carries notices such as `[agent-browser] launched browser`. A
+  failed navigation exits 1 (`✗ Navigation failed: net::…`).
+- **Daemon:** the first CLI call starts a background daemon (same binary), which the later calls
+  reuse through `default.sock` in the socket dir. It detaches its stdio to `/dev/null`, so a
+  caller reading the CLI's stdout to EOF doesn't wait for it. It runs inside monod's cgroup and
+  sandbox: it works there, needs no writes outside the socket dir, and measures 12-16 MB PSS
+  (budget 40 MB). It exits after `AGENT_BROWSER_IDLE_TIMEOUT_MS` idle, attached sessions included,
+  but leaves Brave running. `agent-browser close` over `--cdp` ends the daemon and leaves the
+  browser and its tab up. Its pid is in `default.pid`. Whenever that names a daemon other than
+  the one last seen, or none, monod sends `stream disable` before the next command.
+- **Snapshot JSON:** `snapshot -c --json` prints
+  `{"success":true,"data":{"snapshot":"…","refs":{"e1":{"role":"link","name":"…"}},"origin":"…",
+  "removedRefs":[],"lifecycle":{…}}}`. Parse only `snapshot` and `refs`, and ignore unknown keys.
+- **Listeners:** besides Brave's CDP port, the daemon opens a WebSocket stream server on
+  `127.0.0.1:<random>` at every start, and `stream disable` closes it (checked live: it stays
+  closed across later commands). Both are loopback-only, and either lets any local process drive
+  the agent profile, so it must never hold logins.
+- **Brave's own traffic:** Task 3 saw the headless profile talk to Brave's P3A/STAR collectors,
+  the updater and usage-ping endpoints. With the profile settings above, a one-minute R15 probe
+  session asked the proxy only for `go-updater.brave.com` (11 times), `variations.brave.com`,
+  `dict.brave.com` and `static.ads.brave.com`. `ss -tunp` on the unit showed no connection except
+  to the proxy and the CDP client. This traffic now goes through the proxy like everything else.
+
+**Loopback and private addresses (ruling #40, R15).** Brave applies Local Network Access in
+headless mode, but only to subresources. Task 3 found that page JavaScript setting
+`location.href`, a form POST, a link click and a public 302 redirect all reached a loopback
+listener. Neither a PAC script (Chromium never consults PAC for loopback) nor an
+`agent-browser network route` (it misses names that resolve to 127.0.0.1 and is lost on every
+daemon restart) fixed that.
+
+So every request Brave makes goes through `monod`'s proxy (`src/tools/browser/proxy.rs`), on
+an ephemeral `127.0.0.1` port that lives for the session. It takes `CONNECT host:port` (https and
+web sockets) and absolute-URI `http://` requests. For each one it resolves the host through the
+same resolver and rule as `web_fetch` (`net::check_url`) and refuses with a 403 when any answer
+is loopback, private, link-local, CGNAT, ULA or unspecified, names that resolve there included.
+Otherwise it connects only to the checked addresses, so a second DNS answer can't differ, and
+pipes bytes. The proxy gets no `allow_hosts` exemption (a configured `SearXNG` is reachable by
+`web_search`, not by page script).
+
+Plain http is one request per client connection:
+- The request goes upstream with `Host` rewritten to the URI's authority, `Proxy-*`,
+  `Connection` and `Keep-Alive` dropped, and `Connection: close` added.
+- Its body is forwarded only by `Content-Length` (a chunked request gets a 411).
+- Interim replies (1xx but 101, such as 103 Early Hints) pass on with hop-by-hop headers
+  dropped, at most 8.
+- The final reply's hop-by-hop headers are replaced by `Connection: close` and
+  `Proxy-Connection: close`.
+- After the reply body (by `Content-Length`, or to the upstream's EOF) the client is closed.
+
+So a second request on the connection never reaches the upstream, even one that answers
+keep-alive.
+
+At most 32 connections, a 10 s head timeout, a 60 s idle timeout and 256 KiB `SO_RCVBUF` and
+`SO_SNDBUF` on both sockets apply. A navigation that fails after the proxy refused something is reported as "I can't open
+local or private addresses." `--proxy-bypass-list=<-loopback>` removes Chromium's implicit
+loopback bypass.
+
+The R15 probe (Brave 1.101.63, headless, the unit above with a logging proxy) sent every case to
+the proxy and none to the target listener:
+- direct opens of `127.0.0.1`, `localhost`, `[::1]`, decimal `2130706433`, `localtest.me` and
+  `127.0.0.1.nip.io`
+- page-JS `location.href` to `127.0.0.1`, `[::1]` and `localtest.me`
+- form POST, link click, and a public 302 (`postman-echo.com/redirect-to`) to loopback
+- `fetch`, `<img>`, `<iframe>`, and a `WebSocket` (sent as `CONNECT 127.0.0.1:port`)
+
+WebRTC was the exception, since STUN is UDP and doesn't go through an HTTP proxy. A page's
+`RTCPeerConnection` with `stun:127.0.0.1:<port>` sent binding requests straight to a loopback UDP
+listener, and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` didn't stop that. The
+`webrtc.ip_handling_policy` profile pref did: no ICE candidates, no datagrams. The
+post-navigation URL check after `read`, `click` and `back` stays as a second layer.
+
+Remaining risk:
+- During a session, any local process can use the proxy as a forward proxy to public addresses.
+- A refused navigation still shows Brave's error page, and the tab list keeps the refused URL as
+  the tab's address.
+- `allow_private_fetch` (tests only) exempts the proxy too.

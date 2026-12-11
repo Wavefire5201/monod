@@ -17,9 +17,20 @@ embedder = "potion-base-8M"             # or "embeddinggemma-300m"
 
 [files]
 allow = ["~/Downloads", "~/Documents", "~/Pictures", "~/Videos", "~/Music", "~/Desktop"]
+write = ["~/Documents/Mono"]            # the only place mono creates or appends files
 
 [search]
 searxng_url = ""                        # empty: DuckDuckGo HTML
+
+[browser]
+agent_browser = "agent-browser"
+engine = "/usr/bin/brave"               # the agent profile's browser, its own unit
+cdp_port = 9333                         # 127.0.0.1 only
+idle = "5m"                             # closes after this long unused
+headed = false                          # true shows its window
+
+[screen]
+enabled = "auto"                        # true / false; auto: only if the local model takes images
 
 [profile]
 home = "Lisbon"                         # also the weather location when [location] is unset
