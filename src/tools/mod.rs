@@ -4,6 +4,7 @@ mod apps;
 mod desktop_entry;
 mod detach;
 mod media;
+mod notify;
 mod runner;
 mod system;
 pub(crate) mod testing;
@@ -415,6 +416,7 @@ impl Registry {
             Box::new(media::Media),
             Box::new(apps.clone()),
             Box::new(windows::Windows),
+            Box::new(notify::Notify),
             Box::new(weather::Weather::default()),
             Box::new(timer::Timer::from_env()),
             Box::new(system::System::default()),
@@ -725,7 +727,11 @@ mod tests {
             let t = r.get(tool).unwrap();
             let none = json!({});
             assert_eq!(t.tier_for(action, &none), t.tier(action), "{tool}.{action}");
-            assert_eq!(t.promotion(action, &none), Promotion::No, "{tool}.{action}");
+            // Tools added after M1 may promote; the M1 tools never do.
+            let m1 = ["media", "apps", "windows", "weather", "timer", "system"].contains(&tool);
+            if m1 {
+                assert_eq!(t.promotion(action, &none), Promotion::No, "{tool}.{action}");
+            }
         }
         let o = ToolOutput::default();
         assert!(!o.bulk && o.image.is_none());
@@ -779,8 +785,8 @@ mod tests {
         assert_eq!(*log.borrow(), ["stuck", "next"]);
     }
 
-    /// Every registered confirm-tier action asks one sentence ending in `?`. Task 19 extends
-    /// the sample arguments for the M2 tools.
+    /// Every registered confirm-tier action, and every action taint promotes to confirm, asks
+    /// one sentence ending in `?`. Task 19 extends the sample arguments for the M2 tools.
     #[test]
     fn confirm_questions_are_one_sentence() {
         let mut r = Registry::default_v1();
@@ -789,11 +795,21 @@ mod tests {
         for (tool, action) in r.all_actions() {
             let t = r.get(tool).unwrap();
             // What `prepare` would resolve, with a title full of sentence marks.
-            let args = json!({"action": action, "text": "hi", RESOLVED: {
+            let hostile = "Inbox? (3) Mr. Smith!\nNew \"mail\" .. ok\u{7}";
+            // The echo tool's question is its raw text by design.
+            let text = if tool == "echo_confirm" {
+                "hi"
+            } else {
+                hostile
+            };
+            let args = json!({"action": action, "text": text, "body": hostile,
+                "title": hostile, RESOLVED: {
                 "address": "0x2", "class": "Spotify",
                 "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"",
             }});
-            if t.tier_for(action, &args) != Some(Tier::Confirm) {
+            let asks = t.tier_for(action, &args) == Some(Tier::Confirm)
+                || t.promotion(action, &args) != Promotion::No;
+            if !asks {
                 continue;
             }
             let q = t.confirm_question(&args);
@@ -809,6 +825,10 @@ mod tests {
         assert!(
             checked.contains(&"windows.close".to_owned()),
             "windows.close not checked: {checked:?}"
+        );
+        assert!(
+            checked.contains(&"notify.send".to_owned()),
+            "notify.send not checked: {checked:?}"
         );
     }
 

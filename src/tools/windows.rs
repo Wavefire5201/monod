@@ -164,17 +164,20 @@ fn best<'a>(clients: &'a [HClient], query: &str) -> Option<&'a HClient> {
 }
 
 /// `s` as one quotable phrase: no quotes, sentence marks or line breaks, at most `max` chars.
-fn phrase(s: &str, max: usize) -> String {
-    let flat: String = s
+pub(super) fn phrase(s: &str, max: usize) -> String {
+    let mut flat: String = s
         .chars()
         .map(|c| if matches!(c, '"' | '?' | '!') { ' ' } else { c })
         .collect();
-    clean(&flat.replace(". ", " "))
-        .chars()
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    // Clean, then drop sentence ends, until stable: "a.. b" and "a.\nb" both need a second pass.
+    let flat = loop {
+        flat = clean(&flat);
+        if !flat.contains(". ") {
+            break flat;
+        }
+        flat = flat.replace(". ", " ");
+    };
+    flat.chars().take(max).collect::<String>().trim().to_owned()
 }
 
 /// The `list` text: up to [`LIST_MAX`] `class — title (workspace N)` lines, most recent first
@@ -884,6 +887,16 @@ mod tests {
             Windows.label(&json!({"action": "close"})),
             "Closing a window"
         );
+    }
+
+    #[test]
+    fn phrase_leaves_no_sentence_end() {
+        for s in ["a.. b", "a.\nb", "Mr. Smith? \"x\"! y", ". . a"] {
+            let p = phrase(s, 60);
+            assert!(!p.contains(". ") && !p.contains('"'), "{s:?} -> {p:?}");
+            assert!(!p.contains(['?', '!', '\n']), "{s:?} -> {p:?}");
+        }
+        assert_eq!(phrase(&"ab ".repeat(40), 10), "ab ab ab a");
     }
 
     #[test]

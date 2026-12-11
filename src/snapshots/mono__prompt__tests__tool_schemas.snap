@@ -137,6 +137,37 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Show a desktop notification.",
+      "name": "notify",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "send"
+            ],
+            "type": "string"
+          },
+          "body": {
+            "description": "Up to 300 characters.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Up to 80 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "body"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Current weather and a short forecast for the user's location or a named place.",
       "name": "weather",
       "parameters": {
