@@ -18,8 +18,10 @@ and other clients speak JSON lines to it over a unix socket.
 - `net`: public-address HTTP. Resolves names itself, refuses loopback, private, link-local, CGNAT,
   ULA and unspecified answers at every hop, pins the connection to the checked addresses, and caps
   bodies on the wire without decompressing.
-- `tools`: `Tool` trait, registry, command runner and the 15 tools (see below), plus `detach`
+- `tools`: `Tool` trait, registry, command runner and the 16 tools (see below), plus `detach`
   (GUI children through `systemd-run --user`) and `html_text`.
+- `memory`: long-term memory (see Memory): the SQLite store, recall, embeddings, the
+  background writer, the Hermes import and the `monoctl memory` commands.
 - `safety`: action tiers `Read | Act | Confirm | Never`; every tool action declares one. Also
   taint, URL and path guards.
 - `config`, `secret`, `state`, `text`, `telemetry`: config and XDG paths, secret strings that never
@@ -29,8 +31,8 @@ and other clients speak JSON lines to it over a unix socket.
 
 Registration order is prompt order: `media`, `apps`, `windows`, `browser`, `web_search`,
 `web_fetch`, `display`, `files`, `clipboard`, `notify`, `desktop`, `timer`, `weather`, `system`,
-`screen`. The prompt is about 700 tokens and the schemas about 2,050 (budgets 1,200 and 2,300;
-`memory` in M3 takes the rest of 2,500), and tests hold both, plus a cap per tool.
+`memory`, `screen`. The prompt is about 790 tokens and the schemas about 2,300 (budgets 1,200 and
+2,500), and tests hold both, plus a cap per tool.
 
 Base tiers: `read` and `act` run at once, `confirm` asks. `windows.close`, `browser.type` and
 `files.write` are always confirm; `browser.click` is confirm for a submit-like element or a ref
@@ -59,7 +61,10 @@ URL; the model's own tool arguments don't), `display.show_image` and `play_video
 windows (but `close`), timers, weather, `system` and `desktop` keep their base tier. No tool sends data to an
 arbitrary URL except through a promoted action.
 
-Tests: `promotion_table` (`src/safety.rs`) pins this over all 15 tools, and
+Recalled memories count as the user's own words (see Memory): they neither taint nor vouch
+for a URL, since only the user's words this turn and wrapped tool results vouch.
+
+Tests: `promotion_table` (`src/safety.rs`) pins this over all 16 tools, and
 `confirm_questions_are_one_sentence` (`src/tools/mod.rs`) checks every asking action's question
 with hostile titles and names.
 
@@ -97,9 +102,11 @@ Each line is one JSON object with `"v": 1` and a `"type"`.
    with no model involved. Near misses fall through. The turn is stored in history in the same
    shape as an agent turn (a tool call, its result, the reply), so the model never learns to
    claim actions without calling a tool.
-3. Otherwise the agent loop builds the request: the fixed system prompt and tool schemas, the
-   bounded history, and a context block (time, place) on the last user message. Keeping everything
-   per-turn at the end leaves the prefix byte-identical, so the model server's prompt cache holds.
+3. Otherwise memory recall runs (at most 150 ms; past that the turn goes on without memories)
+   and the agent loop builds the request: the fixed system prompt and tool schemas, the bounded
+   history, and a context block (time, place, recalled `memories:`) on the last user message.
+   Keeping everything per-turn at the end leaves the prefix byte-identical, so the model
+   server's prompt cache holds. History keeps the user's words without the recalled memories.
 4. The router checks the local server's free slots, streams from it, and retries once on the next
    provider if no token (text, reasoning or a tool-call fragment) arrives in time; the last
    provider waits up to the turn timeout. Reply text streams out as `delta`.
@@ -112,6 +119,94 @@ Each line is one JSON object with `"v": 1` and a `"type"`.
    `error`.
 
 A client disconnecting cancels its turn and aborts the model stream, which frees the slot.
+
+`end`, eviction (the least recently used of 32 conversations) and shutdown queue the
+conversation for the memory writer, unless only the fast path served it.
+
+## Memory
+
+**Store.** One SQLite file, `$XDG_STATE_HOME/mono/memory.db` (0600; the directory 0700, which
+monod enforces and the unit's `StateDirectoryMode` keeps), schema v1 tracked by `user_version`:
+`facts` with an external-content FTS5 index, `facts_vec` (256 f32 per row; KNN is a dot-product
+scan in Rust, since `forbid(unsafe_code)` rules out loading `sqlite-vec`), `entities`,
+`fact_entities`, `relations`, `episodes`, `profile` and `pending_writes`. Facts are never edited
+in place: a changed fact is a new row, and the old one gets `valid_to` and `superseded_by`. If the
+file can't be opened, memory is off, monod keeps running, every tick retries and `status` and
+`monoctl doctor` say why.
+
+**Threads.** The runtime has two blocking threads, shared with M2's parses, DNS and file work.
+Recall uses its own read-only connection, runs one at a time and gives up after 150 ms (the turn
+goes on without memories and `recall_ms` reports the wait). Every other job (remember, embed,
+forget, backfill, the writer's apply) takes the write connection's lock, so memory never holds
+more than one pool thread of each kind. A lock is awaited on the main thread, never on a pool
+thread. The embedder loads on a one-shot thread of its own.
+
+**Recall** (no model call): FTS5 BM25 top 20 and vector top 20 (cosine floor 0.30) fused by
+reciprocal rank, plus the facts of entities the query names (exact or fuzzy, one relation hop).
+Only valid facts, unless the query is about the past; a small recency boost. Top 8 facts within
+400 tokens, each with its date, go into the context block of the last user message. They are
+stripped from history, and the system prompt never changes: DB profile rows reach no turn's
+prompt (N1), only the config's home, units and clock do. The writer's own input is the
+exception: it carries the stored profile, so it goes to whichever provider writes (CPA with the
+standing order).
+
+**Embeddings.** `potion-base-8M` (Model2Vec, 256-d, about 30 MB) under
+`$XDG_CACHE_HOME/mono/models`, fetched by `monoctl memory fetch-model` (pinned size and SHA-256).
+It loads on the first recall that needs it, only with `MemAvailable` above 1 GB, and recall is
+keyword-only until it is there. It unloads after 10 idle minutes; a 60 s tick unloads it and
+backfills missing vectors 64 at a time. The unit fixes glibc's mmap threshold: otherwise the
+first unload raises it, a reload's buffers come from the heap and RSS stays at the peak. The
+model's limit is paraphrase: the recall eval finds about 60% of paraphrased questions (9 of 14)
+against 100% of keyword ones, and a bigger model would not fit the 80 MB budget.
+
+**Writer.** `end`, eviction and shutdown turn a conversation into a job in `pending_writes`, in
+the database, so a restart or crash loses nothing. Conversations only the fast path served are
+skipped. The transcript holds only the user's words (after the context block) and plain assistant
+text; from the first bulk result (page, file, screen) on, assistant lines are dropped. One
+`save_memory` call (`tool_choice: required`) per job sees today's date, the profile, up to 20
+related known facts and the transcript. The output is validated whole: unknown fields, a
+`supersedes` id it wasn't shown, over 12 items, secret-looking text or the user's own name drop
+the item or fail the attempt, never half-apply. A new fact whose vector is within dot product
+0.92 of a valid one is a duplicate. The apply and "done" are one transaction, and the
+transcript is cleared on success.
+
+Routing walks `llm.order` only: a local provider with a busy slot is waited for up to 10
+minutes, a refused or failing one is skipped at once, and a turn arriving while the writer uses
+the local slot cancels the call (it is retried, not counted). Bad output and other 4xx replies
+count as attempts; the job is dead after 5 and its transcript cleared. Transport errors (refused,
+408, 429, 5xx, timeouts) and a database another process holds past the 2 s busy timeout don't
+count: they back off from 60 s, doubling up to 1 hour, and the job is dead after 24 hours of
+them. A job whose call was cut off three times by a crash counts one attempt, so a write that
+kills monod can't loop forever.
+
+**Forget** (R4) hard-deletes: the fact and every version it superseded lose their text and
+vector and stay as id tombstones, their entity links and relations go, episodes of the same
+conversation lose their summary, and entities left with no facts are dropped. Then the FTS index
+is optimized, `secure_delete` is on, and the WAL is truncated so the text leaves every file; a
+reader holding the WAL can delay that to a later checkpoint. Backups and exports made earlier
+keep it. While a write queued before the forget is unfinished, the tombstone keeps the SHA-256
+of its normalized text (which confirms a guess of a short fact), so that write skips the fact,
+with its relations, the entities only it named and its episode summary; a write queued after it
+(the user said it again) may add it. The hash is erased in the transaction that finishes or gives
+up the last such write (and by the memory tick), or at once when there is none. Forget does not
+erase: transcripts still queued, until the writer handles them; episodes of other
+conversations; profile values; entities still linked to other facts.
+
+**Trust.** Recalled memories are treated as the user's own words (N3): they don't taint the
+turn. They also don't vouch for URLs, since `Taint` takes only the user's words this turn and
+wrapped tool results. The residual risk: a poisoned fact recalled into an untainted turn can
+steer a Read-tier call that sends data out, such as a `web_search` query or a `web_fetch` of a
+URL the user named, with words the fact chose. Read-tier calls run without asking, so nothing
+stops that turn. It is the same class as a hostile window title in M2. The writer never sees
+tool output, so a page can't plant a fact through it directly.
+
+**Import.** `monoctl memory import-hermes` reads a copy of Hermes Agent's `USER.md` and
+`MEMORY.md` (entries split on a line holding only `§`) and queues each entry through the same
+writer, keyed by a hash of its content, so a re-run adds nothing. Before queueing, sentences
+that name the user ("name is Sam", "goes by Sam", "Sam is the user") are dropped, and every other
+whole-word mention of that name in the entry becomes "the user", so the name never goes to a
+provider. A name the entry uses without stating it as the user's ("Sam likes tea" alone) is not
+recognized and is sent as written.
 
 ## Processes
 

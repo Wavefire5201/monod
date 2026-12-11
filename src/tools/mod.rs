@@ -10,6 +10,7 @@ pub(crate) mod display;
 mod files;
 mod html_text;
 mod media;
+mod memory;
 mod notify;
 mod runner;
 mod screen;
@@ -37,6 +38,7 @@ pub use testing::{EchoAct, EchoConfirm, EchoPage, EchoScreen};
 
 use crate::config::{Config, Paths};
 use crate::hypr::Hypr;
+use crate::memory::Memory;
 use crate::protocol::DisplayKind;
 use crate::safety::Promotion;
 
@@ -297,6 +299,7 @@ fn system_resolve(host: &str) -> ResolveFuture {
 }
 
 /// Everything a tool call may touch.
+#[derive(Clone)]
 pub struct ToolCtx {
     /// Command runner.
     pub run: Rc<dyn CommandRunner>,
@@ -314,6 +317,8 @@ pub struct ToolCtx {
     pub clock: Rc<dyn Fn() -> jiff::Zoned>,
     /// Hyprland socket; [`Hypr::none`] unless the daemon sets it (ruling #22).
     pub hypr: Rc<Hypr>,
+    /// The conversation of an act or confirm-tier call; `None` elsewhere.
+    pub conv: Option<String>,
 }
 
 impl ToolCtx {
@@ -335,6 +340,7 @@ impl ToolCtx {
             net: NetPolicy::default(),
             clock: Rc::new(jiff::Zoned::now),
             hypr: Rc::new(Hypr::none()),
+            conv: None,
         })
     }
 
@@ -429,17 +435,22 @@ impl Registry {
         Self { tools, apps: None }
     }
 
-    /// The v1 tool set with every optional tool; each tool task adds its tool here. monod
-    /// uses [`Self::v1_with`] instead, to leave out what the machine can't do.
+    /// The v1 tool set with every optional tool, over an empty in-memory [`Memory`]; each tool
+    /// task adds its tool here. monod uses [`Self::v1_with`] instead, to give memory its
+    /// database and leave out what the machine can't do.
     #[must_use]
     pub fn default_v1() -> Self {
-        Self::v1_with(Apps::from_env(), Features { screen: true })
+        Self::v1_with(
+            Apps::from_env(),
+            Rc::new(Memory::in_memory()),
+            Features { screen: true },
+        )
     }
 
-    /// The v1 tool set over `apps`, plus the optional tools `features` turns on, last; the
-    /// fast path shares the apps index.
+    /// The v1 tool set over `apps` and `memory`, plus the optional tools `features` turns on,
+    /// last; the fast path shares the apps index.
     #[must_use]
-    pub fn v1_with(apps: Apps, features: Features) -> Self {
+    pub fn v1_with(apps: Apps, memory: Rc<Memory>, features: Features) -> Self {
         let mut r = Self::new(vec![
             Box::new(media::Media),
             Box::new(apps.clone()),
@@ -455,6 +466,7 @@ impl Registry {
             Box::new(timer::Timer::from_env()),
             Box::new(weather::Weather::default()),
             Box::new(system::System::default()),
+            Box::new(memory::MemoryTool::new(memory)),
         ]);
         if features.screen {
             r.register(Box::new(screen::Screen::default()));
@@ -656,10 +668,11 @@ mod tests {
                 "timer",
                 "weather",
                 "system",
+                "memory",
                 "screen"
             ]
         );
-        assert_eq!(r.schemas().len(), 15);
+        assert_eq!(r.schemas().len(), 16);
     }
 
     #[test]
@@ -667,7 +680,7 @@ mod tests {
         let all = Registry::default_v1();
         let tools: std::collections::BTreeSet<_> =
             all.all_actions().iter().map(|(t, _)| *t).collect();
-        assert_eq!(tools.len(), 15, "{tools:?}");
+        assert_eq!(tools.len(), 16, "{tools:?}");
         for (tool, action) in Registry::default_v1().all_actions() {
             let t = Registry::default_v1()
                 .get(tool)
@@ -714,10 +727,11 @@ mod tests {
         let names =
             |r: &Registry| -> Vec<&'static str> { r.capabilities().iter().map(|c| c.0).collect() };
         let apps = || Apps::new(Vec::new(), None);
-        let off = Registry::v1_with(apps(), Features { screen: false });
+        let mem = || Rc::new(Memory::in_memory());
+        let off = Registry::v1_with(apps(), mem(), Features { screen: false });
         assert!(off.get("screen").is_none());
         assert_eq!(Features::default(), Features { screen: false });
-        let on = Registry::v1_with(apps(), Features { screen: true });
+        let on = Registry::v1_with(apps(), mem(), Features { screen: true });
         assert_eq!(names(&on).last(), Some(&"screen"));
         assert_eq!(names(&on)[..names(&on).len() - 1], names(&off)[..]);
         assert_eq!(names(&Registry::default_v1()), names(&on));
@@ -909,6 +923,7 @@ mod tests {
                 "address": "0x2", "class": "Spotify",
                 "title": "Inbox? (3) Mr. Smith!\nNew \"mail\"", "path": file,
                 "role": "button", "name": hostile, "host": "evil.org",
+                "facts": [hostile, hostile],
             }});
             let asks = t.tier_for(action, &args) == Some(Tier::Confirm)
                 || t.promotion(action, &args) != Promotion::No;
@@ -940,6 +955,15 @@ mod tests {
             if (tool, action) == ("browser", "click") {
                 assert_eq!(q, "Click \"Inbox (3) Mr Smith New mail ok\" on evil.org?");
             }
+            if (tool, action) == ("memory", "forget") {
+                assert_eq!(
+                    q,
+                    "Forget 2 things: \"Inbox (3) Mr Smith New mail ok\" and \"Inbox (3) Mr Smith New mail ok\"?"
+                );
+            }
+            if (tool, action) == ("memory", "remember") {
+                assert_eq!(q, "Remember \"Inbox (3) Mr Smith New mail ok\"?");
+            }
             if (tool, action) == ("browser", "type") {
                 assert_eq!(
                     q,
@@ -968,6 +992,8 @@ mod tests {
                 "echo_confirm.run",
                 "files.open",
                 "files.write",
+                "memory.forget",
+                "memory.remember",
                 "notify.send",
                 "web_fetch.read",
                 "windows.close",

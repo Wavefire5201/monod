@@ -170,9 +170,10 @@ static ONE: Semaphore = Semaphore::const_new(1);
 
 /// The right to parse; held until the parse ends, even past a dropped turn.
 struct Turn {
-    _permit: SemaphorePermit<'static>,
+    // Fields drop in order: the gauge leaves before the permit lets the next parse in.
     #[cfg(test)]
     _inside: gauge::Inside,
+    _permit: SemaphorePermit<'static>,
 }
 
 impl Turn {

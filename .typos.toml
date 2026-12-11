@@ -4,3 +4,5 @@ extend-exclude = ["Cargo.lock", ".superpowers/"]
 [default.extend-words]
 # O_WRONLY, the open(2) flag.
 WRONLY = "WRONLY"
+# Inês without the accent, a placeholder name in evals/recall.toml.
+Ines = "Ines"

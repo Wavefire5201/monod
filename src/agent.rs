@@ -16,12 +16,13 @@ use crate::conversation::commit;
 use crate::fastpath::{self, FastCall};
 use crate::hypr::{Hypr, HyprError};
 use crate::llm::{Event, LlmError, Router, ToolCall};
+use crate::memory::Memory;
 use crate::prompt::{context_block, system_prompt, user_message};
 use crate::protocol::{ServedBy, ServerMsg, Timings};
 use crate::safety::{
     BULK_KIND, Promotion, Taint, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, effective_tier, fast_allowed,
 };
-use crate::text::{plain, single_line};
+use crate::text::{join_and, plain, single_line};
 use crate::tools::{AppIndex, Registry, Tier, ToolCtx, ToolError, ToolOutput, strip_resolved};
 
 /// Model rounds per turn.
@@ -134,6 +135,8 @@ pub struct AgentCtx {
     pub turn_timeout: Duration,
     /// Running act and confirm-tier calls.
     pub inflight: Rc<Inflight>,
+    /// Long-term memory, recalled into every agent turn.
+    pub memory: Rc<Memory>,
     /// Last synthetic tool-call id given to a fast-path turn.
     fast_ids: Cell<u64>,
 }
@@ -175,8 +178,16 @@ impl AgentCtx {
             confirm_timeout: TestOverrides::secs(t.confirm_timeout, CONFIRM_TIMEOUT),
             turn_timeout: TestOverrides::secs(t.turn_timeout, TURN_TIMEOUT),
             inflight: Rc::default(),
+            memory: Rc::new(Memory::disabled()),
             fast_ids: Cell::new(0),
         }
+    }
+
+    /// Recalls from `memory` in every agent turn.
+    #[must_use]
+    pub fn with_memory(mut self, memory: Rc<Memory>) -> Self {
+        self.memory = memory;
+        self
     }
 }
 
@@ -212,6 +223,8 @@ pub async fn run_turn(
         spoken: String::new(),
         did: Vec::new(),
         taint: Taint::default(),
+        recall: None,
+        stored_first: None,
     };
     // Cancel is checked first on every poll, so nothing is sent once it fired.
     let res = tokio::select! {
@@ -221,17 +234,22 @@ pub async fn run_turn(
             r.unwrap_or(Err(TurnError::Timeout))
         }
     };
-    let (msgs, provider) = res?;
+    let (mut msgs, provider) = res?;
+    // History keeps the user message without recalled memories (ruling N8).
+    if let (Some(first), Some(m)) = (run.stored_first.take(), msgs.first_mut()) {
+        *m = first;
+    }
     commit(history, msgs);
     let total = started.elapsed();
     let fast = provider == FAST;
     let timings = Timings {
         fast_ms: if fast { ms(total) } else { 0 },
-        recall_ms: 0,
+        recall_ms: run.recall.map(ms),
         first_token_ms: run.first_token.map(ms),
         total_ms: ms(total),
         rounds: run.rounds,
-        overhead_ms: ms(total.saturating_sub(run.model + run.tool)),
+        // Recall has its own budget and is reported apart.
+        overhead_ms: ms(total.saturating_sub(run.model + run.tool + run.recall.unwrap_or_default())),
     };
     Ok(TurnReport {
         text: plain(&run.spoken).trim().to_owned(),
@@ -417,15 +435,6 @@ fn error_content(e: ToolError) -> String {
     format!("error: {e}")
 }
 
-/// "a", "a and b", "a, b and c".
-fn join_and(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
 fn lower_first(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or_else(String::new, |f| {
@@ -502,6 +511,10 @@ struct Run<'a> {
     did: Vec<String>,
     /// Outside text in context, from history and this turn's results.
     taint: Taint,
+    /// Time waiting for memory recall; `None` when none ran.
+    recall: Option<Duration>,
+    /// The user message for history when the one sent carries recalled memories.
+    stored_first: Option<Value>,
 }
 
 impl Run<'_> {
@@ -530,6 +543,22 @@ impl Run<'_> {
             }
             msgs.push(json!({"role": "assistant", "content": reply}));
             return Ok((msgs, FAST.to_owned()));
+        }
+        // Only turns that reach the model recall, and only its copy carries the memories.
+        let recalled = ctx.memory.recall(text, &now).await;
+        self.recall = recalled.ms.map(|ms| Duration::from_millis(u64::from(ms)));
+        if !recalled.lines.is_empty()
+            && let Some(first) = msgs.first_mut()
+        {
+            let block = context_block(
+                &now,
+                clock,
+                ctx.location.as_deref(),
+                window,
+                &recalled.lines,
+            );
+            let with = json!({"role": "user", "content": user_message(&block, text)});
+            self.stored_first = Some(std::mem::replace(first, with));
         }
         let mut provider = String::new();
         for round in 1..=MAX_ROUNDS {
@@ -978,11 +1007,15 @@ impl Run<'_> {
         let ctx = self.ctx.clone();
         let guard = Inflight::enter(&ctx.inflight);
         let name = name.to_owned();
+        let tool_ctx = ToolCtx {
+            conv: Some(self.conv.to_owned()),
+            ..ctx.tool_ctx.clone()
+        };
         let t0 = Instant::now();
         let task = tokio::task::spawn_local(async move {
             let _guard = guard;
             match ctx.tools.get(&name) {
-                Some(t) => t.call(args, &ctx.tool_ctx).await,
+                Some(t) => t.call(args, &tool_ctx).await,
                 None => Err(ToolError::Unavailable(name)),
             }
         });

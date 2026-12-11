@@ -159,7 +159,7 @@ impl Taint {
 }
 
 /// The user's own words in a stored user message, without the context block.
-fn user_words(c: &str) -> &str {
+pub(crate) fn user_words(c: &str) -> &str {
     if c.starts_with("<context>") {
         c.split_once("</context>\n").map_or("", |(_, w)| w)
     } else {
@@ -176,7 +176,7 @@ fn wrapped_text(c: &str) -> Option<&str> {
 }
 
 /// The source attribute of a bulk wrapper at the start of `c`, still entity-escaped.
-fn bulk_source(c: &str) -> Option<&str> {
+pub(crate) fn bulk_source(c: &str) -> Option<&str> {
     let rest = c.strip_prefix(UNTRUSTED_OPEN)?;
     let (src, rest) = rest.split_once('"')?;
     rest.starts_with(&format!("{BULK_KIND}>")).then_some(src)
@@ -969,7 +969,7 @@ mod taint_tests {
         );
     }
 
-    /// Spec 12.2 under taint, over every action of the 15-tool set: the promoted calls become
+    /// Spec 12.2 under taint, over every action of the 16-tool set: the promoted calls become
     /// Confirm; every other call keeps the tier it has without taint.
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -1010,6 +1010,11 @@ mod taint_tests {
                 json!({"action": "write", "path": "a.txt", "text": "t"}),
             ),
             ("windows", json!({"action": "close", "name": "x"})),
+            (
+                "memory",
+                json!({"action": "remember", "text": "The user likes tea."}),
+            ),
+            ("memory", json!({"action": "forget", "query": "tea"})),
         ];
         let mut named = Vec::new();
         for (tool, args) in &promoted {
@@ -1113,6 +1118,12 @@ mod taint_tests {
             ("weather", json!({"action": "forecast"}), Tier::Read),
             ("system", json!({"action": "status"}), Tier::Read),
             ("screen", json!({"action": "describe"}), Tier::Read),
+            // Recalled memories are the user's own words (ruling N3).
+            (
+                "memory",
+                json!({"action": "recall", "query": "tea"}),
+                Tier::Read,
+            ),
         ];
         for (tool, args, base) in &kept {
             let (t, c) = call(tool, args.clone());

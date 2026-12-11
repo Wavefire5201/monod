@@ -548,6 +548,47 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Long-term memory. remember: store one fact the user asked you to keep, written in third person ('The user's sister is Mei.'). recall: look up what you know about something. forget: remove facts matching a query.",
+      "name": "memory",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "remember",
+              "recall",
+              "forget"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "preference",
+              "fact",
+              "event",
+              "instruction"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "description": "For recall and forget: what it is about.",
+            "type": "string"
+          },
+          "text": {
+            "description": "For remember: the fact.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Look at the focused screen.",
       "name": "screen",
       "parameters": {

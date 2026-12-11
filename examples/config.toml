@@ -13,7 +13,7 @@ model = "gpt-5.6-luna"
 key_file = "~/.config/mono/cpa.key"     # or key_env = "CLIPROXY_API_KEY"
 
 [memory]
-embedder = "potion-base-8M"             # or "embeddinggemma-300m"
+embedder = "potion-base-8M"             # the only one for now; `monoctl memory fetch-model`
 
 [files]
 allow = ["~/Downloads", "~/Documents", "~/Pictures", "~/Videos", "~/Music", "~/Desktop"]

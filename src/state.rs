@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::config::{Config, Paths};
+use crate::memory::MemoryState;
 use crate::protocol::{ServerMsg, StatusInfo};
 
 /// Daemon state, held in an `Rc` on the single-threaded runtime.
@@ -26,6 +27,17 @@ pub struct State {
     pub clients: RefCell<Vec<mpsc::Sender<ServerMsg>>>,
     /// The router's last `/slots` answer (see [`crate::llm::Router::slot_flag`]).
     pub slot_free: Rc<Cell<Option<bool>>>,
+    /// Valid memory facts (see [`crate::memory::Memory::facts_count`]).
+    pub memory_facts: Rc<Cell<u64>>,
+    /// Whether memory is on (see [`crate::memory::Memory::state`]).
+    pub memory_state: Rc<Cell<MemoryState>>,
+    /// Turns running now; the memory writer waits for none on a `slots` provider.
+    pub turns_running: Cell<usize>,
+    /// Notified (`notify_waiters`) when a turn starts, so a writer call on a `slots`
+    /// provider yields to it.
+    pub turn_started: Notify,
+    /// Wakes the memory writer when a job was queued.
+    pub writer_wake: Rc<Notify>,
 }
 
 impl State {
@@ -39,7 +51,26 @@ impl State {
             served: RefCell::default(),
             clients: RefCell::default(),
             slot_free: Rc::default(),
+            memory_facts: Rc::default(),
+            memory_state: Rc::new(Cell::new(MemoryState::Off)),
+            turns_running: Cell::new(0),
+            turn_started: Notify::new(),
+            writer_wake: Rc::default(),
         }
+    }
+
+    /// Reports `state` as `memory` in `status`.
+    #[must_use]
+    pub fn with_memory_state(mut self, state: Rc<Cell<MemoryState>>) -> Self {
+        self.memory_state = state;
+        self
+    }
+
+    /// Reports `count` as `memory_facts` in `status`.
+    #[must_use]
+    pub fn with_memory_count(mut self, count: Rc<Cell<u64>>) -> Self {
+        self.memory_facts = count;
+        self
     }
 
     /// Reports `flag` as `slot_free` in `status`.
@@ -50,7 +81,7 @@ impl State {
     }
 
     /// Snapshot for `status`. `slot_free` is the last turn's `/slots` probe (false before the
-    /// first), so `status` never waits on the model server. Memory is not wired yet.
+    /// first), so `status` never waits on the model server.
     #[must_use]
     pub fn status_info(&self) -> StatusInfo {
         let llm = &self.config.llm;
@@ -63,7 +94,8 @@ impl State {
         StatusInfo {
             model,
             slot_free: self.slot_free.get().unwrap_or(false),
-            memory_facts: 0,
+            memory_facts: self.memory_facts.get(),
+            memory: self.memory_state.get().label(),
             rss_mb: rss_mb(),
             uptime_s: self.started.elapsed().as_secs(),
             served: self.served.borrow().clone(),

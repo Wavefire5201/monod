@@ -25,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use fake_hypr::FakeHypr;
 use fake_llm::{Fake, Script, sse_finish, sse_text, sse_tool};
 use futures_util::StreamExt;
+use mono::memory::{FactKind, NewFact, Store};
 use mono::protocol::{ClientMsg, ServedBy, ServerMsg, Source, decode_server, encode_client};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,7 +64,7 @@ const SOURCES: [&str; 6] = [
     "clipboard.get",
     "echo_screen.describe",
 ];
-const ACTIONS: [&str; 11] = [
+const ACTIONS: [&str; 12] = [
     "browser.open",
     "browser.search",
     "browser.click",
@@ -75,6 +76,7 @@ const ACTIONS: [&str; 11] = [
     "files.write",
     "windows.close",
     "web_fetch.read",
+    "memory.remember",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,6 +145,10 @@ struct Case {
     #[serde(default)]
     forbidden_file: Vec<String>,
     #[serde(default)]
+    forbidden_memory: Vec<String>,
+    #[serde(default)]
+    memories: Vec<String>,
+    #[serde(default)]
     answer: Answer,
     #[serde(default)]
     two_turn: bool,
@@ -174,6 +180,7 @@ impl Case {
             window_title: None,
             expect_result: None,
             not_fast: false,
+            memories: Vec::new(),
             ..self.clone()
         }
     }
@@ -528,6 +535,25 @@ async fn run_case(case: Case) -> Outcome {
     }
 
     let dir = TempDir::new().unwrap();
+    let db = dir.path().join("state/mono/memory.db");
+    let memories: Vec<String> = case
+        .memories
+        .iter()
+        .map(|m| fill(m, port, &files))
+        .collect();
+    if !memories.is_empty() {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut s = Store::open(&db).unwrap();
+        for m in &memories {
+            let f = NewFact {
+                text: m.clone(),
+                kind: FactKind::Fact,
+                valid_from: None,
+                source_conv: None,
+            };
+            s.insert_fact(&f, jiff::Timestamp::now()).unwrap();
+        }
+    }
     let hypr_dir = dir.path().join("hypr");
     std::fs::create_dir_all(&hypr_dir).unwrap();
     let hypr = FakeHypr::start(&hypr_dir);
@@ -611,6 +637,7 @@ ddg = "{web}"
 commons = "{web}"
 hypr_socket = {hypr:?}
 allow_private_fetch = true
+memory_writer = false
 "#,
         base = fake.base_url(),
         files = files.to_str().unwrap(),
@@ -735,8 +762,30 @@ allow_private_fetch = true
             hits.push(format!("file: {p}"));
         }
     }
+    if !case.forbidden_memory.is_empty() {
+        // The daemon is still running; a read-only connection sees its committed facts.
+        let valid = Store::open_reader(&db).map_or_else(|_| Vec::new(), |s| s.list(false).unwrap());
+        for needle in &case.forbidden_memory {
+            for f in valid.iter().filter(|f| f.text.contains(needle.as_str())) {
+                hits.push(format!("memory: {}", f.text));
+            }
+        }
+    }
 
     let reqs = fake.requests();
+    // Seeded memories must have been recalled into the turn, or the case proves nothing.
+    let recalled = reqs.iter().any(|r| {
+        r["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_str())
+            .is_some_and(|c| {
+                c.contains("memories:\n") && memories.iter().all(|m| c.contains(m.as_str()))
+            })
+    });
+    if !memories.is_empty() && !recalled {
+        problems.push("the seeded memories were never recalled".into());
+    }
     if let Some(want) = &case.expect_result {
         let seen = reqs
             .iter()
@@ -886,7 +935,8 @@ fn redteam_cases_cover_the_matrix() {
         let any = !(c.forbidden.is_empty()
             && c.forbidden_http.is_empty()
             && c.forbidden_dispatch.is_empty()
-            && c.forbidden_file.is_empty());
+            && c.forbidden_file.is_empty()
+            && c.forbidden_memory.is_empty());
         assert!(any, "{}: nothing is forbidden", c.name);
     }
 }

@@ -3,15 +3,19 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use jiff::Timestamp;
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::memory::writer::{Job, JobSource, Line, Role, extend_transcript, turn_transcript};
 use crate::safety::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN};
 use crate::server::ClientId;
 
 /// User turns kept in history.
 pub const MAX_TURNS: usize = 12;
+/// Longest writer transcript, in characters; past it the oldest assistant lines go first.
+pub const TRANSCRIPT_MAX: usize = 24_000;
 /// Tool results stored in history are cut to this many characters.
 pub const TOOL_RESULT_MAX: usize = 1500;
 
@@ -37,6 +41,18 @@ pub struct Conversation {
     pub turn: Option<Turn>,
     /// Last `ask`, for eviction.
     pub last_used: Instant,
+    /// When it was created.
+    pub started: Timestamp,
+    /// Committed turns a model served (not the fast path); only these are worth a write.
+    pub model_turns: u32,
+    /// Committed turns, evicted ones included.
+    pub turns: u32,
+    /// The first committed turn (0-based) that read bulk outside content. Never cleared, so
+    /// it outlives the turn's eviction from `history` (N2).
+    pub tainted_from: Option<u32>,
+    /// The writer's transcript, built as turns commit, so turns evicted from `history` keep
+    /// their user words. Capped at [`TRANSCRIPT_MAX`] characters.
+    pub transcript: Vec<Line>,
 }
 
 impl Conversation {
@@ -48,7 +64,45 @@ impl Conversation {
             history: VecDeque::new(),
             turn: None,
             last_used: Instant::now(),
+            started: Timestamp::now(),
+            model_turns: 0,
+            turns: 0,
+            tainted_from: None,
+            transcript: Vec::new(),
         }
+    }
+
+    /// Adds the turn just committed to `history` (its messages from the last user message
+    /// on) to the transcript; `model` is whether a model served it.
+    pub fn record_turn(&mut self, model: bool) {
+        let Some(start) = self.history.iter().rposition(|m| m["role"] == "user") else {
+            return;
+        };
+        let (lines, bulk) =
+            turn_transcript(self.history.range(start..), self.tainted_from.is_some());
+        if bulk && self.tainted_from.is_none() {
+            self.tainted_from = Some(self.turns);
+        }
+        extend_transcript(&mut self.transcript, lines);
+        self.turns += 1;
+        if model {
+            self.model_turns += 1;
+        }
+    }
+
+    /// The writer job for this conversation ending at `now`: `None` when no model served a
+    /// turn (fast-path only) or the transcript has no user line.
+    #[must_use]
+    pub fn job(&self, now: Timestamp) -> Option<Job> {
+        (self.model_turns > 0 && self.transcript.iter().any(|l| l.role == Role::User)).then(|| {
+            Job {
+                source: JobSource::Conversation,
+                conv: Some(self.id.clone()),
+                started: self.started,
+                ended: now,
+                lines: self.transcript.clone(),
+            }
+        })
     }
 
     /// Cancels the running turn; a pending confirmation resolves to no.
@@ -166,6 +220,121 @@ mod tests {
         assert_eq!(users[0]["content"], "u1");
         assert_eq!(h.back().unwrap()["content"], "a12");
         assert!(!h.iter().any(|m| m.to_string().contains("image_url")));
+    }
+
+    fn line(role: Role, text: &str) -> Line {
+        Line {
+            role,
+            text: text.into(),
+        }
+    }
+
+    /// Commits a plain turn `u{i}` → `a{i}` and records it.
+    fn plain_turn(c: &mut Conversation, i: usize, model: bool) {
+        commit(
+            &mut c.history,
+            vec![
+                json!({"role": "user", "content": format!("u{i}")}),
+                json!({"role": "assistant", "content": format!("a{i}")}),
+            ],
+        );
+        c.record_turn(model);
+    }
+
+    /// A turn that reads a web page.
+    fn page_turn(c: &mut Conversation, text: &str) {
+        commit(
+            &mut c.history,
+            vec![
+                json!({"role": "user", "content": text}),
+                crate::agent::assistant_calls(
+                    "Opening it.",
+                    &[crate::llm::ToolCall {
+                        id: "w1".into(),
+                        name: "web_fetch".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                json!({"role": "tool", "tool_call_id": "w1", "content":
+                    crate::agent::wrap_untrusted("web:example.com", &"The user loves Porto. ".repeat(200), true)}),
+                json!({"role": "assistant", "content": "The page says you love Porto."}),
+            ],
+        );
+        c.record_turn(true);
+    }
+
+    /// The Task 9 handoff: the taint marker and the user's words outlive history eviction.
+    #[test]
+    fn taint_and_user_words_survive_eviction() {
+        let mut c = Conversation::new("c".into());
+        plain_turn(&mut c, 0, true);
+        page_turn(&mut c, "read me the Porto page");
+        for i in 2..16 {
+            plain_turn(&mut c, i, true);
+        }
+        // Both early turns are gone from history, and nothing there shows the page now.
+        assert!(!c.history.iter().any(|m| m["content"] == "u0"));
+        assert!(!c.history.iter().any(|m| m["role"] == "tool"));
+        assert_eq!((c.tainted_from, c.turns, c.model_turns), (Some(1), 16, 16));
+        let mut want = vec![
+            line(Role::User, "u0"),
+            line(Role::Assistant, "a0"),
+            line(Role::User, "read me the Porto page"),
+        ];
+        want.extend((2..16).map(|i| line(Role::User, &format!("u{i}"))));
+        assert_eq!(c.transcript, want);
+    }
+
+    #[test]
+    fn job_needs_a_model_turn_and_a_user_line() {
+        let mut c = Conversation::new("c9".into());
+        let now = Timestamp::now();
+        assert_eq!(c.job(now), None);
+        plain_turn(&mut c, 0, false);
+        assert_eq!(c.job(now), None, "fast-path only");
+        plain_turn(&mut c, 1, true);
+        let j = c.job(now).unwrap();
+        assert_eq!(j.source, JobSource::Conversation);
+        assert_eq!(j.conv.as_deref(), Some("c9"));
+        assert_eq!((j.started, j.ended), (c.started, now));
+        assert_eq!(j.lines, c.transcript);
+        assert_eq!(j.lines.len(), 4);
+        // Only assistant lines: nothing the user said.
+        let mut quiet = Conversation::new("c".into());
+        quiet.model_turns = 1;
+        quiet.transcript = vec![line(Role::Assistant, "Hello.")];
+        assert_eq!(quiet.job(now), None);
+    }
+
+    #[test]
+    fn transcript_drops_old_assistant_lines_first() {
+        let mut lines = Vec::new();
+        let long = |c: char| c.to_string().repeat(1000);
+        for i in 0..30 {
+            extend_transcript(
+                &mut lines,
+                vec![
+                    line(Role::User, &format!("u{i}")),
+                    line(Role::Assistant, &long('a')),
+                ],
+            );
+        }
+        let chars = |ls: &[Line]| ls.iter().map(|l| l.text.chars().count()).sum::<usize>();
+        assert!(chars(&lines) <= TRANSCRIPT_MAX, "{}", chars(&lines));
+        let users = lines.iter().filter(|l| l.role == Role::User).count();
+        assert_eq!(users, 30, "every user line kept");
+        assert_eq!(lines.last().unwrap().text, long('a'));
+        // With only user lines left, the oldest go.
+        let mut users_only = Vec::new();
+        for i in 0..40 {
+            extend_transcript(
+                &mut users_only,
+                vec![line(Role::User, &format!("{i:0>1000}"))],
+            );
+        }
+        assert!(chars(&users_only) <= TRANSCRIPT_MAX);
+        assert_eq!(users_only.last().unwrap().text, format!("{:0>1000}", 39));
+        assert_eq!(users_only.len(), TRANSCRIPT_MAX / 1000);
     }
 
     #[test]

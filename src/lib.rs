@@ -14,6 +14,7 @@ pub mod hypr;
 #[path = "../tests/support/fake_hypr.rs"]
 mod hypr_fake;
 pub mod llm;
+pub mod memory;
 pub mod net;
 pub mod prompt;
 pub mod protocol;

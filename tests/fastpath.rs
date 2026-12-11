@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use mono::config::{Clock, Config, Paths};
 use mono::fastpath::{FastCall, parse_with};
+use mono::memory::Memory;
 use mono::tools::{AppIndex, Apps, FakeRunner, Features, Registry, ToolCtx, ToolError};
 use serde::Deserialize;
 use serde_json::Value;
@@ -140,7 +141,11 @@ fn fast_under_5ms() {
 
 #[tokio::test]
 async fn tool_cases_validate_in_the_real_tools() {
-    let registry = Registry::v1_with(Apps::new(apps_dirs(), None), Features::default());
+    let registry = Registry::v1_with(
+        Apps::new(apps_dirs(), None),
+        Rc::new(Memory::in_memory()),
+        Features::default(),
+    );
     let paths = Paths {
         config: "/c".into(),
         state: "/s".into(),

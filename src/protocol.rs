@@ -62,8 +62,8 @@ pub enum DisplayKind {
 pub struct Timings {
     /// Fast-path attempt.
     pub fast_ms: u32,
-    /// Memory recall.
-    pub recall_ms: u32,
+    /// Memory recall; `null` when none ran (fast path, memory off, a recall still running).
+    pub recall_ms: Option<u32>,
     /// Request sent to first token, if any.
     pub first_token_ms: Option<u32>,
     /// Whole turn.
@@ -83,6 +83,8 @@ pub struct StatusInfo {
     pub slot_free: bool,
     /// Stored memory facts.
     pub memory_facts: u64,
+    /// `"on"`, `"off"` or `"disabled: <error kind>"`.
+    pub memory: String,
     /// Resident memory in MB.
     pub rss_mb: u32,
     /// Seconds since start.
@@ -326,7 +328,7 @@ mod tests {
     fn timings() -> Timings {
         Timings {
             fast_ms: 1,
-            recall_ms: 2,
+            recall_ms: Some(2),
             first_token_ms: Some(3),
             total_ms: 4,
             rounds: 2,
@@ -396,11 +398,12 @@ mod tests {
                     model: "qwen4".into(),
                     slot_free: true,
                     memory_facts: 9,
+                    memory: "on".into(),
                     rss_mb: 20,
                     uptime_s: 60,
                     served: BTreeMap::from([("fast".to_string(), 2)]),
                 }),
-                r#"{"v":1,"type":"status","model":"qwen4","slot_free":true,"memory_facts":9,"rss_mb":20,"uptime_s":60,"served":{"fast":2}}"#,
+                r#"{"v":1,"type":"status","model":"qwen4","slot_free":true,"memory_facts":9,"memory":"on","rss_mb":20,"uptime_s":60,"served":{"fast":2}}"#,
             ),
             (
                 ServerMsg::Announce { text: "tea".into() },
@@ -423,11 +426,14 @@ mod tests {
             served_by: ServedBy::Fast,
             timings: Timings {
                 first_token_ms: None,
+                recall_ms: None,
                 ..timings()
             },
         });
         assert!(
-            line.contains(r#""served_by":"fast""#) && line.contains(r#""first_token_ms":null"#)
+            line.contains(r#""served_by":"fast""#)
+                && line.contains(r#""first_token_ms":null"#)
+                && line.contains(r#""recall_ms":null"#)
         );
         assert!(
             encode(&ServerMsg::Display {

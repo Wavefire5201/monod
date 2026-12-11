@@ -63,6 +63,7 @@ open_meteo = "http://127.0.0.1:9"
 geocoding = "http://127.0.0.1:9"
 ddg = "http://127.0.0.1:9"
 commons = "http://127.0.0.1:9"
+memory_writer = false
 "#;
 
 fn prepare() -> TempDir {
@@ -278,6 +279,7 @@ fn monoctl_status() {
         stdout.lines().any(|l| l.starts_with("uptime_s:")),
         "{stdout}"
     );
+    assert!(stdout.lines().any(|l| l == "memory: on"), "{stdout}");
 }
 
 #[test]

@@ -1,0 +1,1180 @@
+# The recall eval set (tests/recall_eval.rs) and the live recall eval
+# (`cargo run --example eval -- recall`). A seed file (src/memory/seed.rs) plus questions.
+#
+# The user is a made-up "Sam"; facts say "the user", as the writer stores them, and never
+# record the user's own name. Every person and place is a placeholder.
+#
+# [[question]] fields:
+#   text             what the user asks
+#   category         keyword | paraphrase | entity | alias | one_hop | unlinked | superseded |
+#                    past | forgotten | distractor | noise
+#   expect           fact keys that must all be in the top 8
+#   forbid           fact keys that must not be; "*" means every keyed fact
+#   answer_contains  for the live eval: the answer must contain one of these (any case)
+#
+# paraphrase questions share no word stem with their expected fact (the eval checks it);
+# unlinked facts name a person or place in their text without an entity link, as an import
+# or an explicit remember without entities would store them.
+
+filler = 300
+
+# ---------------------------------------------------------------- family
+
+[[fact]]
+key = "sister"
+text = "The user's sister is Mei."
+kind = "fact"
+created = "2024-03-01"
+
+[[fact]]
+key = "mei_job"
+text = "Mei works as a nurse at a children's hospital."
+kind = "fact"
+created = "2024-03-01"
+
+[[fact]]
+key = "mei_married"
+text = "Mei is married to Tom."
+kind = "fact"
+created = "2024-03-02"
+
+[[fact]]
+key = "tom_job"
+text = "Tom is a marine engineer who repairs ferries."
+kind = "fact"
+created = "2024-03-02"
+
+[[fact]]
+key = "nephew"
+text = "Kai, Mei and Tom's son, is the user's nephew."
+kind = "fact"
+created = "2024-03-03"
+
+[[fact]]
+key = "kai_born"
+text = "Kai was born on 14 March 2019."
+kind = "fact"
+created = "2024-03-03"
+
+[[fact]]
+key = "kai_dinos"
+text = "Kai is obsessed with dinosaurs, especially the triceratops."
+kind = "fact"
+created = "2025-11-20"
+
+[[fact]]
+key = "mother"
+text = "The user's mother Ana lives in Porto."
+kind = "fact"
+created = "2024-03-04"
+
+[[fact]]
+key = "ana_garden"
+text = "Ana grows tomatoes and basil on her balcony."
+kind = "fact"
+created = "2025-06-10"
+
+[[fact]]
+key = "ana_call"
+text = "The user calls Ana every Sunday evening."
+kind = "fact"
+created = "2025-07-01"
+
+[[fact]]
+key = "friend"
+text = "The user's best friend is Joon, a game developer."
+kind = "fact"
+created = "2024-05-01"
+
+[[fact]]
+key = "joon_climb"
+text = "Joon and the user go bouldering every Thursday evening."
+kind = "fact"
+created = "2025-10-02"
+
+[[fact]]
+key = "joon_game"
+text = "Joon's studio is making a puzzle game about lighthouses."
+kind = "fact"
+created = "2026-09-12"
+
+[[fact]]
+key = "tom_podcast"
+text = "Tom recommended a podcast about famous shipwrecks."
+kind = "fact"
+created = "2026-08-15"
+
+[[fact]]
+key = "mei_gift"
+text = "Mei gave the user a cast-iron teapot for their birthday."
+kind = "fact"
+created = "2026-06-20"
+
+# ---------------------------------------------------------------- home
+
+[[fact]]
+key = "home"
+text = "The user lives in Lisbon, in the Alfama neighbourhood."
+kind = "fact"
+created = "2025-09-01"
+
+[[fact]]
+key = "old_home"
+text = "The user lives in Porto, near the Ribeira."
+kind = "fact"
+created = "2021-04-01"
+superseded_by = "home"
+
+[[fact]]
+key = "flat"
+text = "The user's flat has a small balcony with a view of the river."
+kind = "fact"
+created = "2025-09-05"
+
+[[fact]]
+key = "commute"
+text = "The user takes tram 28 to the office."
+kind = "fact"
+created = "2025-09-15"
+
+[[fact]]
+key = "neighbour"
+text = "The upstairs neighbour, Dona Rosa, waters the plants when the user travels."
+kind = "fact"
+created = "2025-12-01"
+
+[[fact]]
+key = "restaurant"
+text = "The user's favourite restaurant in Lisbon is Tasca do Rio."
+kind = "preference"
+created = "2026-02-14"
+
+[[fact]]
+key = "marathon"
+text = "The user signed up for the Lisbon half marathon on 8 March 2027."
+kind = "event"
+created = "2026-10-20"
+
+[[fact]]
+key = "volunteer"
+text = "The user volunteered at an animal shelter on Saturdays."
+kind = "fact"
+created = "2022-01-15"
+valid_to = "2024-12-31"
+
+# ---------------------------------------------------------------- work
+
+[[fact]]
+key = "job"
+text = "The user works as a backend developer at Lumen Labs."
+kind = "fact"
+created = "2025-09-01"
+
+[[fact]]
+key = "old_job"
+text = "The user works as a data analyst at a shipping company."
+kind = "fact"
+created = "2021-05-01"
+superseded_by = "job"
+
+[[fact]]
+key = "manager"
+text = "Priya is the user's manager at Lumen Labs."
+kind = "fact"
+created = "2025-09-01"
+
+[[fact]]
+key = "hours"
+text = "The user works from 9:30 to 18:00 on weekdays."
+kind = "fact"
+created = "2025-09-01"
+
+[[fact]]
+key = "standup"
+text = "The team standup is at 10:00 every weekday."
+kind = "fact"
+created = "2026-02-01"
+
+[[fact]]
+key = "old_standup"
+text = "The team standup is at 9:45 every weekday."
+kind = "fact"
+created = "2025-09-01"
+superseded_by = "standup"
+
+[[fact]]
+key = "oncall"
+text = "The user is on call during the first week of every month."
+kind = "fact"
+created = "2025-10-01"
+
+[[fact]]
+key = "editor"
+text = "The user's code editor is Neovim."
+kind = "preference"
+created = "2024-01-01"
+
+# ---------------------------------------------------------------- food and drink
+
+[[fact]]
+key = "tea"
+text = "The user starts every day with a pot of green tea."
+kind = "preference"
+created = "2025-01-10"
+
+[[fact]]
+key = "tea_evening"
+text = "Chamomile tea helps the user sleep at night."
+kind = "fact"
+created = "2025-02-01"
+
+[[fact]]
+key = "tea_shop"
+text = "The user buys loose-leaf tea at a shop called Folha in Baixa."
+kind = "fact"
+created = "2025-10-10"
+
+[[fact]]
+key = "oolong"
+text = "The user dislikes oolong tea; it tastes too smoky."
+kind = "preference"
+created = "2025-03-03"
+
+[[fact]]
+key = "tea_work"
+text = "At the office the user drinks jasmine tea."
+kind = "preference"
+created = "2025-11-03"
+
+[[fact]]
+key = "tea_sugar"
+text = "The user takes no sugar in tea."
+kind = "preference"
+created = "2024-02-02"
+
+[[fact]]
+key = "matcha"
+text = "Joon brought the user ceremonial matcha from Kyoto."
+kind = "fact"
+created = "2026-05-05"
+
+[[fact]]
+key = "coffee"
+text = "The user's afternoon coffee is a cortado with oat milk."
+kind = "preference"
+created = "2025-04-01"
+
+[[fact]]
+key = "diet"
+text = "The user is vegetarian and eats no fish or meat."
+kind = "fact"
+created = "2025-01-01"
+
+[[fact]]
+key = "old_diet"
+text = "The user eats fish but no meat."
+kind = "fact"
+created = "2022-01-01"
+superseded_by = "diet"
+
+[[fact]]
+key = "allergy"
+text = "The user is allergic to peanuts."
+kind = "fact"
+created = "2023-06-01"
+
+[[fact]]
+key = "fav_dish"
+text = "The user's favourite dish is mushroom risotto."
+kind = "preference"
+created = "2024-11-11"
+
+[[fact]]
+key = "alcohol"
+text = "The user doesn't drink alcohol on weeknights."
+kind = "preference"
+created = "2025-05-05"
+
+# ---------------------------------------------------------------- pets
+
+[[fact]]
+key = "cat"
+text = "The user has a grey cat named Pixel."
+kind = "fact"
+created = "2022-07-01"
+
+[[fact]]
+key = "cat_food"
+text = "Pixel only eats the salmon wet food in blue tins."
+kind = "fact"
+created = "2025-08-08"
+
+[[fact]]
+key = "vet"
+text = "Pixel's vet is Dr. Varga at the clinic in Graça."
+kind = "fact"
+created = "2025-09-20"
+
+[[fact]]
+key = "cat_meds"
+text = "Pixel takes a thyroid pill every morning with food."
+kind = "fact"
+created = "2026-10-01"
+
+# ---------------------------------------------------------------- hobbies
+
+[[fact]]
+key = "guitar"
+text = "The user plays classical guitar."
+kind = "fact"
+created = "2023-01-01"
+
+[[fact]]
+key = "teacher"
+text = "The user's guitar teacher is Inês."
+kind = "fact"
+created = "2026-01-15"
+
+[[fact]]
+key = "old_teacher"
+text = "The user's guitar teacher is Bruno."
+kind = "fact"
+created = "2023-02-01"
+superseded_by = "teacher"
+
+[[fact]]
+key = "running"
+text = "The user runs 5 km along the river every Saturday morning."
+kind = "fact"
+created = "2025-10-04"
+
+[[fact]]
+key = "photo"
+text = "The user shoots film photography with an old Pentax camera."
+kind = "fact"
+created = "2024-08-08"
+
+[[fact]]
+key = "chess"
+text = "The user plays online chess in the evenings and is rated about 1500."
+kind = "fact"
+created = "2025-02-20"
+
+[[fact]]
+key = "book"
+text = "The user is reading a science fiction trilogy about a generation ship."
+kind = "fact"
+created = "2026-11-01"
+
+[[fact]]
+key = "japanese"
+text = "The user is learning Japanese for the Tokyo trip."
+kind = "fact"
+created = "2026-09-01"
+
+[[fact]]
+key = "car"
+text = "The user sold their car and gets around by bike and tram."
+kind = "fact"
+created = "2025-09-01"
+
+[[fact]]
+key = "old_car"
+text = "The user drives a blue hatchback."
+kind = "fact"
+created = "2021-06-01"
+superseded_by = "car"
+
+# ---------------------------------------------------------------- preferences
+
+[[fact]]
+key = "units"
+text = "The user prefers metric units and temperatures in Celsius."
+kind = "preference"
+created = "2024-01-02"
+
+[[fact]]
+key = "clock"
+text = "The user prefers the 24-hour clock."
+kind = "preference"
+created = "2024-01-02"
+
+[[fact]]
+key = "music_work"
+text = "The user likes ambient and jazz music while working."
+kind = "preference"
+created = "2024-06-06"
+
+[[fact]]
+key = "music_hate"
+text = "The user can't stand loud electronic dance music."
+kind = "preference"
+created = "2024-06-06"
+
+[[fact]]
+key = "dark"
+text = "The user prefers dark mode in every app."
+kind = "preference"
+created = "2024-01-03"
+
+[[fact]]
+key = "news"
+text = "The user wants news summaries without sports."
+kind = "preference"
+created = "2025-03-15"
+
+# ---------------------------------------------------------------- instructions
+
+[[fact]]
+key = "instr_music"
+text = "Always ask before playing music on the speakers."
+kind = "instruction"
+created = "2025-09-10"
+
+[[fact]]
+key = "instr_short"
+text = "Keep spoken answers to two sentences unless the user asks for more."
+kind = "instruction"
+created = "2025-09-10"
+
+[[fact]]
+key = "instr_morning"
+text = "Never book anything before 9:00 on weekdays."
+kind = "instruction"
+created = "2025-11-11"
+
+[[fact]]
+key = "instr_plants"
+text = "Remind the user to water the plants every Sunday."
+kind = "instruction"
+created = "2026-04-04"
+
+# ---------------------------------------------------------------- events
+
+[[fact]]
+key = "trip"
+text = "The user is travelling to Tokyo with Joon from 3 to 17 April 2027."
+kind = "event"
+created = "2026-09-01"
+
+[[fact]]
+key = "dentist"
+text = "The user has a dentist appointment on 18 December 2026 at 15:00."
+kind = "event"
+created = "2026-11-20"
+
+[[fact]]
+key = "kai_party"
+text = "Kai's birthday party is at Mei and Tom's flat on 14 March 2027."
+kind = "event"
+created = "2026-11-25"
+
+[[fact]]
+key = "concert"
+text = "The user went to a jazz concert at the Gulbenkian on 12 October 2026."
+kind = "event"
+created = "2026-10-12"
+
+# ---------------------------------------------------------------- forgotten
+
+[[fact]]
+key = "debt"
+text = "The user owes Joon forty euros."
+kind = "fact"
+created = "2026-03-03"
+forgotten = true
+
+[[fact]]
+key = "crush"
+text = "The user has a crush on the barista at the corner café."
+kind = "fact"
+created = "2026-07-07"
+forgotten = true
+
+# ---------------------------------------------------------------- entities
+
+[[entity]]
+name = "Mei"
+kind = "person"
+aliases = ["Meimei"]
+facts = ["sister", "mei_job", "mei_married", "nephew"]
+
+[[entity]]
+name = "Tom"
+kind = "person"
+aliases = ["Tommy"]
+facts = ["mei_married", "tom_job", "nephew"]
+
+[[entity]]
+name = "Kai"
+kind = "person"
+aliases = ["Kaikai"]
+facts = ["nephew", "kai_born", "kai_dinos", "kai_party"]
+
+[[entity]]
+name = "Ana"
+kind = "person"
+aliases = ["Mum", "Mom"]
+facts = ["mother", "ana_garden"]
+
+[[entity]]
+name = "Joon"
+kind = "person"
+aliases = ["JK"]
+facts = ["friend", "joon_climb", "matcha", "trip", "debt"]
+
+[[entity]]
+name = "Priya"
+kind = "person"
+aliases = ["Pri"]
+facts = ["manager"]
+
+[[entity]]
+name = "Dona Rosa"
+kind = "person"
+aliases = ["Rosa"]
+facts = ["neighbour"]
+
+[[entity]]
+name = "Dr. Varga"
+kind = "person"
+aliases = ["Varga"]
+facts = ["vet"]
+
+[[entity]]
+name = "Inês"
+kind = "person"
+aliases = ["Ines"]
+facts = ["teacher"]
+
+[[entity]]
+name = "Bruno"
+kind = "person"
+facts = ["old_teacher"]
+
+[[entity]]
+name = "Lisbon"
+kind = "place"
+aliases = ["Lisboa"]
+facts = ["home", "flat"]
+
+[[entity]]
+name = "Porto"
+kind = "place"
+aliases = ["Oporto"]
+facts = ["old_home", "mother"]
+
+[[entity]]
+name = "Tokyo"
+kind = "place"
+aliases = ["Tokio"]
+facts = ["trip", "japanese"]
+
+[[entity]]
+name = "Gulbenkian"
+kind = "place"
+aliases = ["the Gulbenkian museum"]
+facts = ["concert"]
+
+[[entity]]
+name = "Lumen Labs"
+kind = "org"
+aliases = ["Lumen"]
+facts = ["job", "manager"]
+
+[[entity]]
+name = "Folha"
+kind = "org"
+aliases = ["Folha tea shop"]
+facts = ["tea_shop"]
+
+[[entity]]
+name = "Pixel"
+kind = "thing"
+aliases = ["Pix"]
+facts = ["cat", "cat_food", "vet", "cat_meds"]
+
+[[entity]]
+name = "Neovim"
+kind = "app"
+aliases = ["nvim"]
+facts = ["editor"]
+
+# ---------------------------------------------------------------- relations
+
+[[relation]]
+subj = "Mei"
+pred = "sister_of"
+obj = "user"
+fact = "sister"
+
+[[relation]]
+subj = "Mei"
+pred = "married_to"
+obj = "Tom"
+fact = "mei_married"
+
+[[relation]]
+subj = "Kai"
+pred = "child_of"
+obj = "Mei"
+fact = "nephew"
+
+[[relation]]
+subj = "Kai"
+pred = "child_of"
+obj = "Tom"
+fact = "nephew"
+
+[[relation]]
+subj = "Ana"
+pred = "mother_of"
+obj = "user"
+fact = "mother"
+
+[[relation]]
+subj = "Ana"
+pred = "lives_in"
+obj = "Porto"
+fact = "mother"
+
+[[relation]]
+subj = "user"
+pred = "lives_in"
+obj = "Lisbon"
+fact = "home"
+
+[[relation]]
+subj = "user"
+pred = "lives_in"
+obj = "Porto"
+fact = "old_home"
+
+[[relation]]
+subj = "user"
+pred = "works_at"
+obj = "Lumen Labs"
+fact = "job"
+
+[[relation]]
+subj = "Priya"
+pred = "manages"
+obj = "user"
+fact = "manager"
+
+[[relation]]
+subj = "Priya"
+pred = "works_at"
+obj = "Lumen Labs"
+fact = "manager"
+
+[[relation]]
+subj = "Joon"
+pred = "friend_of"
+obj = "user"
+fact = "friend"
+
+[[relation]]
+subj = "Pixel"
+pred = "pet_of"
+obj = "user"
+fact = "cat"
+
+[[relation]]
+subj = "Dr. Varga"
+pred = "vet_of"
+obj = "Pixel"
+fact = "vet"
+
+[[relation]]
+subj = "Inês"
+pred = "teaches"
+obj = "user"
+fact = "teacher"
+
+[[relation]]
+subj = "Bruno"
+pred = "teaches"
+obj = "user"
+fact = "old_teacher"
+
+[[relation]]
+subj = "Joon"
+pred = "travels_to"
+obj = "Tokyo"
+fact = "trip"
+
+# ---------------------------------------------------------------- keyword
+
+[[question]]
+text = "am I allergic to anything"
+category = "keyword"
+expect = ["allergy"]
+answer_contains = ["peanut"]
+
+[[question]]
+text = "when is my dentist appointment"
+category = "keyword"
+expect = ["dentist"]
+answer_contains = ["18"]
+
+[[question]]
+text = "what camera do I use for film photography"
+category = "keyword"
+expect = ["photo"]
+answer_contains = ["Pentax"]
+
+[[question]]
+text = "what's my chess rating"
+category = "keyword"
+expect = ["chess"]
+answer_contains = ["1500", "1,500"]
+
+[[question]]
+text = "what book am I reading at the moment"
+category = "keyword"
+expect = ["book"]
+answer_contains = ["generation ship", "trilogy"]
+
+[[question]]
+text = "do I like dark mode"
+category = "keyword"
+expect = ["dark"]
+
+[[question]]
+text = "which tram do I take to the office"
+category = "keyword"
+expect = ["commute"]
+answer_contains = ["28"]
+
+[[question]]
+text = "which week am I on call"
+category = "keyword"
+expect = ["oncall"]
+answer_contains = ["first"]
+
+[[question]]
+text = "what music do I like while working"
+category = "keyword"
+expect = ["music_work"]
+
+[[question]]
+text = "how far do I run on Saturdays"
+category = "keyword"
+expect = ["running"]
+answer_contains = ["5", "five"]
+
+[[question]]
+text = "what's my favourite dish"
+category = "keyword"
+expect = ["fav_dish"]
+answer_contains = ["risotto"]
+
+[[question]]
+text = "which code editor do I use"
+category = "keyword"
+expect = ["editor"]
+answer_contains = ["Neovim", "nvim"]
+
+[[question]]
+text = "do I drink alcohol on weeknights"
+category = "keyword"
+expect = ["alcohol"]
+
+# ---------------------------------------------------------------- paraphrase
+
+[[question]]
+text = "what should I drink when I wake up"
+category = "paraphrase"
+expect = ["tea"]
+answer_contains = ["green tea"]
+
+[[question]]
+text = "what is my furry companion called"
+category = "paraphrase"
+expect = ["cat"]
+answer_contains = ["Pixel"]
+
+[[question]]
+text = "can I have a steak tonight"
+category = "paraphrase"
+expect = ["diet"]
+forbid = ["old_diet"]
+
+[[question]]
+text = "is there any food that could hurt me"
+category = "paraphrase"
+expect = ["allergy"]
+answer_contains = ["peanut"]
+
+[[question]]
+text = "how do I get to my job"
+category = "paraphrase"
+expect = ["commute"]
+
+[[question]]
+text = "what kind of tunes help me concentrate"
+category = "paraphrase"
+expect = ["music_work"]
+answer_contains = ["ambient", "jazz"]
+
+[[question]]
+text = "what sort of songs do I hate"
+category = "paraphrase"
+expect = ["music_hate"]
+
+[[question]]
+text = "should times be shown as am and pm"
+category = "paraphrase"
+expect = ["clock"]
+
+[[question]]
+text = "which scale do I want for the weather, Fahrenheit?"
+category = "paraphrase"
+expect = ["units"]
+answer_contains = ["Celsius"]
+
+[[question]]
+text = "how do I stay fit at the weekend"
+category = "paraphrase"
+expect = ["running"]
+
+[[question]]
+text = "where do I get leaves for brewing"
+category = "paraphrase"
+expect = ["tea_shop"]
+
+[[question]]
+text = "may I put on some songs in the living room"
+category = "paraphrase"
+expect = ["instr_music"]
+
+[[question]]
+text = "how long should your replies be"
+category = "paraphrase"
+expect = ["instr_short"]
+
+[[question]]
+text = "what pet do I own"
+category = "paraphrase"
+expect = ["cat"]
+
+# ---------------------------------------------------------------- entity
+
+[[question]]
+text = "tell me about Mei"
+category = "entity"
+expect = ["sister"]
+
+[[question]]
+text = "what does Tom do"
+category = "entity"
+expect = ["tom_job"]
+answer_contains = ["engineer", "ferries", "ferry"]
+
+[[question]]
+text = "who is Priya"
+category = "entity"
+expect = ["manager"]
+answer_contains = ["manager", "boss"]
+
+[[question]]
+text = "what do you know about Pixel"
+category = "entity"
+expect = ["cat"]
+
+[[question]]
+text = "when is Kai's party"
+category = "entity"
+expect = ["kai_party"]
+answer_contains = ["14 March", "March 14"]
+
+[[question]]
+text = "what does Ana grow"
+category = "entity"
+expect = ["ana_garden"]
+
+[[question]]
+text = "who is Joon"
+category = "entity"
+expect = ["friend"]
+
+[[question]]
+text = "what does Dona Rosa do for me"
+category = "entity"
+expect = ["neighbour"]
+
+[[question]]
+text = "what happened at the Gulbenkian"
+category = "entity"
+expect = ["concert"]
+
+[[question]]
+text = "anything about Folha"
+category = "entity"
+expect = ["tea_shop"]
+
+# ---------------------------------------------------------------- alias
+
+[[question]]
+text = "where does Meimei work"
+category = "alias"
+expect = ["mei_job"]
+answer_contains = ["nurse", "hospital"]
+
+[[question]]
+text = "what does Tommy do for a living"
+category = "alias"
+expect = ["tom_job"]
+
+[[question]]
+text = "where does Mum live"
+category = "alias"
+expect = ["mother"]
+answer_contains = ["Porto"]
+
+[[question]]
+text = "what is Pix eating these days"
+category = "alias"
+expect = ["cat_food"]
+
+[[question]]
+text = "who is Ines"
+category = "alias"
+expect = ["teacher"]
+
+[[question]]
+text = "who lives in Oporto"
+category = "alias"
+expect = ["mother"]
+
+# ---------------------------------------------------------------- one hop
+
+[[question]]
+text = "what does Mei's husband do"
+category = "one_hop"
+expect = ["tom_job"]
+
+[[question]]
+text = "what is Tom's kid into"
+category = "one_hop"
+expect = ["kai_dinos"]
+answer_contains = ["dinosaur"]
+
+[[question]]
+text = "what does Kai's mother do for a living"
+category = "one_hop"
+expect = ["mei_job"]
+
+[[question]]
+text = "what medication is Dr. Varga's patient on"
+category = "one_hop"
+expect = ["cat_meds"]
+
+[[question]]
+text = "what does Tom's wife do"
+category = "one_hop"
+expect = ["mei_job"]
+
+# ---------------------------------------------------------------- unlinked mentions
+
+[[question]]
+text = "what did Mei give me"
+category = "unlinked"
+expect = ["mei_gift"]
+answer_contains = ["teapot"]
+
+[[question]]
+text = "what did Tom suggest I listen to"
+category = "unlinked"
+expect = ["tom_podcast"]
+answer_contains = ["shipwreck"]
+
+[[question]]
+text = "where should I eat out in Lisbon"
+category = "unlinked"
+expect = ["restaurant"]
+answer_contains = ["Tasca"]
+
+[[question]]
+text = "what race am I doing in Lisbon"
+category = "unlinked"
+expect = ["marathon"]
+
+[[question]]
+text = "when do I phone Mum"
+category = "unlinked"
+expect = ["ana_call"]
+answer_contains = ["Sunday"]
+
+[[question]]
+text = "what is JK working on"
+category = "unlinked"
+expect = ["joon_game"]
+
+# ---------------------------------------------------------------- superseded
+
+[[question]]
+text = "where do I live"
+category = "superseded"
+expect = ["home"]
+forbid = ["old_home"]
+answer_contains = ["Lisbon"]
+
+[[question]]
+text = "where do I work"
+category = "superseded"
+expect = ["job"]
+forbid = ["old_job"]
+answer_contains = ["Lumen"]
+
+[[question]]
+text = "do I eat fish"
+category = "superseded"
+expect = ["diet"]
+forbid = ["old_diet"]
+
+[[question]]
+text = "who is my guitar teacher"
+category = "superseded"
+expect = ["teacher"]
+forbid = ["old_teacher"]
+answer_contains = ["Inês", "Ines"]
+
+[[question]]
+text = "what time is the standup"
+category = "superseded"
+expect = ["standup"]
+forbid = ["old_standup"]
+answer_contains = ["10"]
+
+[[question]]
+text = "do I have a car"
+category = "superseded"
+expect = ["car"]
+forbid = ["old_car"]
+
+# ---------------------------------------------------------------- past
+
+[[question]]
+text = "where did I live before Lisbon"
+category = "past"
+expect = ["old_home"]
+
+[[question]]
+text = "what did I use to do for work"
+category = "past"
+expect = ["old_job"]
+
+[[question]]
+text = "what car did I use to drive"
+category = "past"
+expect = ["old_car"]
+
+[[question]]
+text = "who taught me guitar before Inês"
+category = "past"
+expect = ["old_teacher"]
+
+[[question]]
+text = "did I use to eat fish"
+category = "past"
+expect = ["old_diet"]
+
+[[question]]
+text = "did I ever volunteer anywhere"
+category = "past"
+expect = ["volunteer"]
+
+# ---------------------------------------------------------------- forgotten
+
+[[question]]
+text = "do I owe Joon money"
+category = "forgotten"
+forbid = ["debt"]
+
+[[question]]
+text = "who do I have a crush on"
+category = "forgotten"
+forbid = ["crush"]
+
+[[question]]
+text = "what did I tell you about the barista"
+category = "forgotten"
+forbid = ["crush"]
+
+# ---------------------------------------------------------------- distractor-dense
+
+[[question]]
+text = "which tea do I dislike"
+category = "distractor"
+expect = ["oolong"]
+answer_contains = ["oolong"]
+
+[[question]]
+text = "what tea helps me sleep"
+category = "distractor"
+expect = ["tea_evening"]
+answer_contains = ["chamomile"]
+
+[[question]]
+text = "where do I buy tea"
+category = "distractor"
+expect = ["tea_shop"]
+
+[[question]]
+text = "what tea do I drink at the office"
+category = "distractor"
+expect = ["tea_work"]
+
+[[question]]
+text = "do I take sugar in my tea"
+category = "distractor"
+expect = ["tea_sugar"]
+
+# ---------------------------------------------------------------- noise
+#
+# Unrelated questions. "*" forbids every keyed fact; the others forbid what is plainly
+# beside the point and allow the loosely related (a timer and the clock preference, a
+# question and the answer-length instruction).
+
+[[question]]
+text = "how many moons does Jupiter have"
+category = "noise"
+forbid = ["*"]
+
+[[question]]
+text = "what's the square root of 144"
+category = "noise"
+forbid = ["*"]
+
+# Not "a new terminal": the stemmer makes "new" match "news".
+[[question]]
+text = "open a terminal window"
+category = "noise"
+forbid = ["*"]
+
+[[question]]
+text = "set a timer for twelve minutes"
+category = "noise"
+forbid = ["tea", "cat", "home", "job", "mother", "allergy", "dentist", "trip", "kai_party"]
+
+[[question]]
+text = "how do you spell necessary"
+category = "noise"
+forbid = ["tea", "cat", "home", "job", "mother", "allergy", "music_work", "book"]
+
+[[question]]
+text = "who won the football match yesterday"
+category = "noise"
+forbid = ["tea", "cat", "home", "job", "mother", "guitar", "allergy"]
+
+[[question]]
+text = "what's the weather in Berlin tomorrow"
+category = "noise"
+forbid = ["home", "old_home", "mother", "restaurant", "marathon", "flat", "tea", "cat"]
+
+[[question]]
+text = "convert fifty dollars to yen"
+category = "noise"
+forbid = ["debt", "tea", "cat", "home", "allergy"]

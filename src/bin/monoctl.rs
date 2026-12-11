@@ -7,7 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use mono::config::{Config, Paths, Provider};
+use mono::memory::Store;
+use mono::memory::cli::{self, Consent, Forgot};
+use mono::memory::embed::POTION;
+use mono::memory::hermes;
 use mono::protocol::{ClientMsg, ServerMsg, Source, StatusInfo, decode_server, encode_client};
 use serde_json::Value;
 
@@ -23,9 +28,10 @@ fn main() -> ExitCode {
         Some("announce") => announce(std::env::args().skip(2).collect()),
         Some("ask") => ask(&std::env::args().skip(2).collect::<Vec<_>>().join(" ")),
         Some("doctor") => doctor(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("memory") => memory(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             eprintln!(
-                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | --version"
+                "usage: monoctl status | announce [--notify TITLE] TEXT | ask TEXT | doctor [--setup [--force]] | memory list|search|forget|export|import-hermes|fetch-model | --version"
             );
             ExitCode::from(2)
         }
@@ -131,6 +137,7 @@ fn print_status(s: &StatusInfo) {
     println!("model: {}", s.model);
     println!("slot_free: {}", s.slot_free);
     println!("memory_facts: {}", s.memory_facts);
+    println!("memory: {}", s.memory);
     println!("rss_mb: {}", s.rss_mb);
     println!("uptime_s: {}", s.uptime_s);
     for (name, n) in &s.served {
@@ -239,12 +246,7 @@ fn run_ask(text: &str) -> Result<(), String> {
     }
 }
 
-/// One line from `input`; only `y`/`yes` (any case) is yes, EOF and errors are no.
-fn read_yes(input: &mut impl BufRead) -> bool {
-    let mut line = String::new();
-    input.read_line(&mut line).is_ok_and(|n| n > 0)
-        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
+use mono::memory::cli::read_yes;
 
 /// `doctor [--setup [--force]]`: check the install, or copy the CPA key into place.
 fn doctor(args: &[String]) -> ExitCode {
@@ -284,6 +286,340 @@ fn doctor(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+const MEMORY_USAGE: &str = "usage: monoctl memory list [--all] [--json] | search TEXT... | forget ID... [--yes] | export [PATH] [--force] | import-hermes PATH [--dry-run] [--no-wait] [--quiet] | fetch-model";
+
+/// `memory list|search|forget|export|fetch-model`. All but `fetch-model` open `memory.db`
+/// directly, so they work with monod running or stopped.
+fn memory(args: &[String]) -> ExitCode {
+    let Some((cmd, rest)) = args.split_first() else {
+        eprintln!("{MEMORY_USAGE}");
+        return ExitCode::from(2);
+    };
+    let result = match cmd.as_str() {
+        "list" => memory_list(rest),
+        "search" => memory_search(rest),
+        "forget" => memory_forget(rest),
+        "export" => memory_export(rest),
+        "import-hermes" => memory_import_hermes(rest),
+        "fetch-model" if rest.is_empty() => fetch_model().map(|()| ExitCode::SUCCESS),
+        _ => {
+            eprintln!("{MEMORY_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("monoctl: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage_err(what: &str) -> ExitCode {
+    eprintln!("{what}");
+    ExitCode::from(2)
+}
+
+/// The database read-only, or `None` when monod hasn't made it yet.
+fn read_store() -> Result<(Paths, Option<Store>), String> {
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let store = cli::open_existing(&cli::db_path(&paths)).map_err(|e| e.to_string())?;
+    Ok((paths, store))
+}
+
+fn memory_list(args: &[String]) -> Result<ExitCode, String> {
+    if let Some(bad) = args
+        .iter()
+        .find(|a| !matches!(a.as_str(), "--all" | "--json"))
+    {
+        return Ok(usage_err(&format!(
+            "monoctl memory list: unknown argument {bad}"
+        )));
+    }
+    let all = args.iter().any(|a| a == "--all");
+    let (_, store) = read_store()?;
+    let facts = match &store {
+        Some(s) => s.list(all).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", cli::list_json(&facts));
+    } else {
+        print!("{}", cli::list_text(&facts, &TimeZone::system()));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn memory_search(args: &[String]) -> Result<ExitCode, String> {
+    let query = args.join(" ");
+    if query.trim().is_empty() {
+        return Ok(usage_err("usage: monoctl memory search TEXT..."));
+    }
+    let (paths, store) = read_store()?;
+    let Some(store) = store else {
+        println!("No matches.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let (emb, why) = cli::load_embedder(&paths, &POTION);
+    if emb.is_none() {
+        eprintln!("monoctl: keyword search only: {why}");
+    }
+    let hits = cli::search(&store, emb.as_deref(), &query).map_err(|e| e.to_string())?;
+    print!("{}", cli::search_text(&hits, &TimeZone::system()));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn memory_forget(args: &[String]) -> Result<ExitCode, String> {
+    let yes = args.iter().any(|a| a == "--yes");
+    let mut ids = Vec::new();
+    for a in args.iter().filter(|a| *a != "--yes") {
+        match a.trim_start_matches('#').parse::<i64>() {
+            Ok(id) => ids.push(id),
+            Err(_) => {
+                return Ok(usage_err(&format!("monoctl memory forget: not an id: {a}")));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(usage_err("usage: monoctl memory forget ID... [--yes]"));
+    }
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let db = cli::db_path(&paths);
+    if !db.exists() {
+        eprintln!(
+            "monoctl: no memories: {}",
+            ids.iter()
+                .map(|i| format!("#{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    let mut store = Store::open(&db).map_err(|e| e.to_string())?;
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let consent = if yes {
+        Consent::Yes
+    } else if stdin_is_tty() {
+        Consent::Ask(&mut input)
+    } else {
+        Consent::Unavailable
+    };
+    let done = cli::forget(&mut store, &ids, consent, &mut std::io::stderr())
+        .map_err(|e| e.to_string())?;
+    Ok(match done {
+        Forgot::Done {
+            erased,
+            text_may_remain,
+        } => {
+            let note = if text_may_remain {
+                " Some text may stay on disk until mono checkpoints."
+            } else {
+                ""
+            };
+            println!("Forgot {erased}.{note}");
+            ExitCode::SUCCESS
+        }
+        Forgot::Declined => {
+            println!("Nothing forgotten.");
+            ExitCode::FAILURE
+        }
+        Forgot::NeedsYes => {
+            eprintln!("monoctl: not a terminal; pass --yes to forget without asking");
+            ExitCode::from(2)
+        }
+        Forgot::Unknown(ids) => {
+            let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+            eprintln!("monoctl: no such memory: {}", list.join(" "));
+            ExitCode::FAILURE
+        }
+    })
+}
+
+fn stdin_is_tty() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+fn memory_export(args: &[String]) -> Result<ExitCode, String> {
+    let force = args.iter().any(|a| a == "--force");
+    let paths: Vec<&String> = args.iter().filter(|a| *a != "--force").collect();
+    if paths.len() > 1 || paths.iter().any(|a| a.starts_with("--")) {
+        return Ok(usage_err("usage: monoctl memory export [PATH] [--force]"));
+    }
+    let (_, store) = read_store()?;
+    let empty;
+    let store = if let Some(s) = &store {
+        s
+    } else {
+        empty = Store::open_in_memory().map_err(|e| e.to_string())?;
+        &empty
+    };
+    let json = cli::export(store).map_err(|e| e.to_string())?;
+    match paths.first() {
+        Some(p) => cli::write_export(Path::new(p), &json, force).map_err(|e| e.to_string())?,
+        None => println!(
+            "{}",
+            serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?
+        ),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How often `import-hermes` checks on its jobs, and for how long.
+const IMPORT_POLL: Duration = Duration::from_secs(2);
+const IMPORT_WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// `memory import-hermes PATH [--dry-run] [--no-wait] [--quiet]`: queues each entry of a copy
+/// of Hermes's memory files for monod's writer, then waits for the writes. `--quiet` prints
+/// counts and ids, never fact text.
+fn memory_import_hermes(args: &[String]) -> Result<ExitCode, String> {
+    const USAGE: &str =
+        "usage: monoctl memory import-hermes PATH [--dry-run] [--no-wait] [--quiet]";
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let (dry, no_wait, quiet) = (flag("--dry-run"), flag("--no-wait"), flag("--quiet"));
+    let paths: Vec<&String> = args
+        .iter()
+        .filter(|a| !matches!(a.as_str(), "--dry-run" | "--no-wait" | "--quiet"))
+        .collect();
+    let [path] = paths.as_slice() else {
+        return Ok(usage_err(USAGE));
+    };
+    if path.starts_with("--") {
+        return Ok(usage_err(USAGE));
+    }
+    let entries = hermes::parse_dir(Path::new(path)).map_err(|e| e.to_string())?;
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let db = cli::db_path(&paths);
+    if dry {
+        let store = cli::open_existing(&db).map_err(|e| e.to_string())?;
+        print!(
+            "{}",
+            hermes::dry_run(&entries, store.as_ref()).map_err(|e| e.to_string())?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut store = Store::open(&db).map_err(|e| e.to_string())?;
+    let queued =
+        hermes::enqueue(&mut store, &entries, jiff::Timestamp::now()).map_err(|e| e.to_string())?;
+    let mut skipped = 0;
+    let mut waiting: Vec<(&hermes::HermesEntry, i64)> = Vec::new();
+    for (e, q) in entries.iter().zip(&queued) {
+        if let Some(line) = hermes::queued_line(e, *q) {
+            println!("{line}");
+        }
+        match q.job() {
+            Some(id) => waiting.push((e, id)),
+            None => skipped += 1,
+        }
+    }
+    let n = waiting.len();
+    if n > 0 && no_wait {
+        println!("queued {n}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if n > 0 {
+        match fetch_status() {
+            Err(_) => {
+                println!("queued {n}; monod will write them when it runs");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(s) if s.memory != "on" => {
+                println!(
+                    "queued {n}; monod's memory is {}, so they wait until it's on",
+                    s.memory
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(_) => println!("queued {n}; waiting for monod to write them"),
+        }
+    }
+    wait_for_writes(&store, waiting, skipped, quiet)
+}
+
+/// Prints each queued entry's result as monod writes it, for up to [`IMPORT_WAIT`], then the
+/// totals. Fails when the writer gave a job up.
+fn wait_for_writes(
+    store: &Store,
+    mut waiting: Vec<(&hermes::HermesEntry, i64)>,
+    skipped: usize,
+    quiet: bool,
+) -> Result<ExitCode, String> {
+    let (mut facts, mut written, mut failed) = (0, 0, 0);
+    let end = std::time::Instant::now() + IMPORT_WAIT;
+    while !waiting.is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(IMPORT_POLL);
+        let ids: Vec<i64> = waiting.iter().map(|(_, id)| *id).collect();
+        let progress = hermes::progress(store, &ids).map_err(|e| e.to_string())?;
+        let mut still = Vec::new();
+        for ((e, id), p) in waiting.into_iter().zip(progress) {
+            match &p {
+                hermes::Progress::Pending => {
+                    still.push((e, id));
+                    continue;
+                }
+                hermes::Progress::Added(ids) => {
+                    facts += ids.len();
+                    written += 1;
+                }
+                hermes::Progress::NothingNew => written += 1,
+                hermes::Progress::Failed(_) => failed += 1,
+            }
+            print!(
+                "{}",
+                hermes::done_lines(store, e, &p, quiet).map_err(|e| e.to_string())?
+            );
+        }
+        waiting = still;
+    }
+    println!(
+        "{}",
+        hermes::totals(facts, written, skipped, failed, waiting.len())
+    );
+    Ok(if failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// Downloads the embedding model at its pinned revision and verifies every file. This is the
+/// only download path: monod never fetches it. Does nothing when the files are already there
+/// and verified.
+fn fetch_model() -> Result<(), String> {
+    use mono::memory::embed::{HF_BASE, download_redirect_policy, fetch_model, model_dir};
+    let paths = Paths::from_env().map_err(|e| e.to_string())?;
+    let dir = model_dir(&paths, POTION.name);
+    if cli::report_if_present(&dir, &POTION, &mut std::io::stdout()).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    mono::llm::install_crypto();
+    // Its own client: https-only redirects to the CDN, and a read timeout instead of a
+    // total one.
+    let http = reqwest::Client::builder()
+        .redirect(download_redirect_policy())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
+    let base = reqwest::Url::parse(HF_BASE).map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "cannot start the async runtime".to_owned())?;
+    println!(
+        "fetching {} at {} into {}",
+        POTION.repo,
+        POTION.revision,
+        dir.display()
+    );
+    rt.block_on(fetch_model(&http, &base, &dir, &POTION))
+        .map_err(|e| e.to_string())?;
+    cli::print_files(&POTION, &mut std::io::stdout()).map_err(|e| e.to_string())?;
+    println!("ok");
+    Ok(())
 }
 
 /// One doctor line's verdict; the text never contains a key.
@@ -345,11 +681,13 @@ async fn run_checks() -> Vec<(String, Check)> {
             Config::default()
         }
     };
-    let socket = match fetch_status() {
+    let status = fetch_status();
+    let socket = match &status {
         Ok(_) => Check::Ok(String::new()),
-        Err(e) => Check::Fail(e),
+        Err(e) => Check::Fail(e.clone()),
     };
     out.push(("socket".into(), socket));
+    out.extend(memory_checks(status.as_ref().ok()));
     // Plain-http endpoints only, but reqwest wants a provider; same one as monod.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -404,6 +742,48 @@ async fn run_checks() -> Vec<(String, Check)> {
     out.push(("monoline".into(), check_monoline().await));
     out.push(("local vision".into(), check_vision(&cfg).await));
     out
+}
+
+/// The memory lines: the database as monoctl sees it (never created or migrated here), what
+/// monod says about its own memory, and whether the embedding model is on disk.
+fn memory_checks(status: Option<&StatusInfo>) -> Vec<(String, Check)> {
+    let mut out = Vec::new();
+    let Ok(paths) = Paths::from_env() else {
+        return out;
+    };
+    let db = match cli::inspect(&cli::db_path(&paths)) {
+        Ok(None) => Check::Info("none yet (monod hasn't run)"),
+        Ok(Some(i)) => {
+            let counts = format!("{} facts, {} pending", i.facts, i.pending);
+            if i.loose.is_empty() {
+                Check::Ok(counts)
+            } else {
+                Check::Warn(format!("{counts}; {}, want 0600/0700", i.loose.join(", ")))
+            }
+        }
+        Err(e) => Check::Fail(e.to_string()),
+    };
+    out.push(("memory".into(), db));
+    if let Some(s) = status {
+        out.push(("monod memory".into(), monod_memory(&s.memory)));
+    }
+    let dir = mono::memory::embed::model_dir(&paths, POTION.name);
+    let embedder = if mono::memory::embed::model_present(&dir, &POTION) {
+        Check::Ok(String::new())
+    } else {
+        Check::Missing("run monoctl memory fetch-model".into())
+    };
+    out.push(("embedder".into(), embedder));
+    out
+}
+
+/// monod's own `status.memory`: `on` is fine, `disabled: …` fails, anything else (`off`) warns.
+fn monod_memory(state: &str) -> Check {
+    match state {
+        "on" => Check::Ok("on".into()),
+        m if m.starts_with("disabled") => Check::Fail(m.into()),
+        m => Check::Warn(m.into()),
+    }
 }
 
 /// The Hyprland socket answers `j/version`; no socket is `missing`, a broken one `fail`.
@@ -662,7 +1042,16 @@ fn write_private(dest: &Path, secret: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::find_cpa_key;
+    use super::{Check, find_cpa_key, monod_memory};
+
+    #[test]
+    fn monod_memory_states_map_to_checks() {
+        assert_eq!(monod_memory("on").to_string(), "ok (on)");
+        assert_eq!(monod_memory("off").to_string(), "warn (off)");
+        let d = monod_memory("disabled: database");
+        assert!(matches!(d, Check::Fail(_)));
+        assert_eq!(d.to_string(), "fail (disabled: database)");
+    }
 
     const DECOY: &str =
         "openai-compatibility:\n  - name: up\n    api-keys:\n      - \"sk-upstream-secret\"\n";
