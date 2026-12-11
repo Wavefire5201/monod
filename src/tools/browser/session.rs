@@ -139,6 +139,9 @@ impl State {
 /// The agent-profile session, held by the browser tool.
 pub struct Session {
     state: Rc<State>,
+    /// Held for a whole browser action, so grouped calls can't interleave their starts,
+    /// navigations and snapshots.
+    ops: tokio::sync::Mutex<()>,
     port_open: PortProbe,
     meminfo: PathBuf,
     connect: Connect,
@@ -169,10 +172,16 @@ impl Session {
     pub fn new(meminfo: PathBuf, port_open: PortProbe, connect: Connect) -> Self {
         Self {
             state: Rc::default(),
+            ops: tokio::sync::Mutex::new(()),
             port_open,
             meminfo,
             connect,
         }
+    }
+
+    /// Waits for the other browser actions to finish; hold the guard for the whole action.
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.ops.lock().await
     }
 
     /// Whether this process's browser session is up.

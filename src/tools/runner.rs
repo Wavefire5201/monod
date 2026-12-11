@@ -165,6 +165,8 @@ pub struct FakeRunner {
     calls: RefCell<Vec<Vec<String>>>,
     /// Run on every argv as it is called, before the reply.
     hooks: RefCell<Vec<Hook>>,
+    /// Every call yields to the runtime once, as a real process would.
+    yields: Cell<bool>,
     extra_exists: RefCell<Vec<String>>,
     /// Logging mode: argv lines appended here, unscripted programs succeed and exist.
     log: Option<PathBuf>,
@@ -234,6 +236,12 @@ impl FakeRunner {
         self
     }
 
+    /// Makes every call yield once before replying, so concurrent callers interleave.
+    pub fn yield_each_call(&self) -> &Self {
+        self.yields.set(true);
+        self
+    }
+
     /// Every argv run so far, in order (including unscripted ones).
     #[must_use]
     pub fn calls(&self) -> Vec<Vec<String>> {
@@ -289,6 +297,9 @@ impl FakeRunner {
         self.calls.borrow_mut().push(argv.to_vec());
         for h in self.hooks.borrow().iter() {
             (h.0)(argv);
+        }
+        if self.yields.get() {
+            tokio::task::yield_now().await;
         }
         if let Some(path) = &self.log {
             // Test-only and tiny; a blocking append is fine here.

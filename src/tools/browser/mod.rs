@@ -661,6 +661,11 @@ impl Tool for Browser {
             {
                 return Err(ToolError::BadArgs("`text` is over 500 characters".into()));
             }
+            // Agent-profile actions run one at a time (grouped reads would race).
+            let _ops = match a.action {
+                Action::Open | Action::Search => None,
+                _ => Some(self.session.lock().await),
+            };
             match a.action {
                 Action::Open => self.open(ctx, a.url).await,
                 Action::Search => self.search(ctx, a.query).await,
@@ -1059,6 +1064,39 @@ mod tests {
                         .iter()
                         .any(|c| c.contains(&"open".to_owned()))
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_start_one_unit() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                r.run.yield_each_call();
+                let read = |u: &'static str| b.call(json!({"action": "read", "url": u}), &r.ctx);
+                let (x, y) = tokio::join!(read("example.com"), read("a.org/x"));
+                assert!(x.is_ok() && y.is_ok(), "{x:?} {y:?}");
+                let calls = r.run.calls();
+                let starts = calls.iter().filter(|c| c[0] == "systemd-run").count();
+                assert_eq!(starts, 1, "{calls:?}");
+                assert!(!calls.contains(&r.stop_unit()), "{calls:?}");
+                // One read's agent-browser calls run before the other's begin.
+                let opens: Vec<usize> = calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        c.ends_with(&["open".to_owned(), "https://a.org/x".to_owned()])
+                            || c.ends_with(&["open".to_owned(), "https://example.com/".to_owned()])
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(opens.len(), 2, "{calls:?}");
+                let titles = calls
+                    .iter()
+                    .position(|c| c.ends_with(&["get".to_owned(), "title".to_owned()]))
+                    .unwrap();
+                assert!(titles < opens[1], "{calls:?}");
             })
             .await;
     }
