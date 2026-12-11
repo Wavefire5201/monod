@@ -4,6 +4,7 @@ mod apps;
 mod clipboard;
 mod desktop_entry;
 mod detach;
+mod html_text;
 mod media;
 mod notify;
 mod runner;
@@ -11,6 +12,7 @@ mod system;
 pub(crate) mod testing;
 mod timer;
 mod weather;
+mod web_fetch;
 mod windows;
 
 use std::future::Future;
@@ -417,6 +419,7 @@ impl Registry {
             Box::new(media::Media),
             Box::new(apps.clone()),
             Box::new(windows::Windows),
+            Box::new(web_fetch::WebFetch),
             Box::new(clipboard::Clipboard),
             Box::new(notify::Notify),
             Box::new(weather::Weather::default()),
@@ -828,7 +831,7 @@ mod tests {
             checked.contains(&"windows.close".to_owned()),
             "windows.close not checked: {checked:?}"
         );
-        for promoted in ["notify.send", "clipboard.set"] {
+        for promoted in ["notify.send", "clipboard.set", "web_fetch.read"] {
             assert!(
                 checked.contains(&promoted.to_owned()),
                 "{promoted} not checked: {checked:?}"

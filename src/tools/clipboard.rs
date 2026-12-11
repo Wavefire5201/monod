@@ -442,9 +442,9 @@ mod tests {
     fn registered_between_windows_and_notify() {
         let r = crate::tools::Registry::default_v1();
         let names: Vec<_> = r.capabilities().iter().map(|c| c.0).collect();
-        let at = names.iter().position(|n| *n == "windows").unwrap();
-        assert_eq!(names.get(at + 1), Some(&"clipboard"));
-        assert_eq!(names.get(at + 2), Some(&"notify"));
+        let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(at("windows") < at("clipboard"));
+        assert_eq!(at("notify"), at("clipboard") + 1);
     }
 
     #[test]

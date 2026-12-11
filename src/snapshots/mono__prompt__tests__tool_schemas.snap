@@ -137,6 +137,33 @@ expression: pretty
   },
   {
     "function": {
+      "description": "Read the text of a web page.",
+      "name": "web_fetch",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "read"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "The page's address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Read or set the clipboard.",
       "name": "clipboard",
       "parameters": {
