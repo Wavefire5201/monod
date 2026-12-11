@@ -83,8 +83,12 @@ const HOP_OFFSET: f64 = 5.0;
 const RECENCY: f64 = 0.003;
 
 /// Taken off a fact that has ended (seen only when the query asks about the past), so a
-/// current fact of similar strength ranks first: the whole recency boost.
-const ENDED_PENALTY: f64 = RECENCY;
+/// current fact of similar strength ranks first. When the past is asked for only by a
+/// [`WEAK_PAST`] word, which is often not about time ("before the trip"), it is the whole
+/// recency boost. Otherwise it is small: the whole boost (about ten rank places) hid the
+/// ended fact a real past question wants below unrelated keyword hits (Task 5 eval: past
+/// 5/6 → 6/6).
+const ENDED_PENALTY: f64 = 0.0005;
 
 /// The recency boost halves every this many days.
 const HALF_LIFE_DAYS: f64 = 90.0;
@@ -96,8 +100,9 @@ const MAX_WORDS: usize = 64;
 const MAX_EMBED_BYTES: usize = 2000;
 
 /// Lowest cosine (vectors are unit length, so the dot product) that enters the vector leg.
-/// Task 5 tunes it.
-const VEC_MIN: f32 = 0.35;
+/// From the Task 5 eval with potion-base-8M: 0.30 recalls 9 of 14 paraphrases (0.35: 5)
+/// and the unrelated questions recall the same 4 facts in all; 0.25 recalls 10 but 11.
+const VEC_MIN: f32 = 0.30;
 
 /// A fuzzy entity match needs a word of at least this many characters.
 const FUZZY_MIN: usize = 5;
@@ -178,11 +183,22 @@ fn fts_query(terms: &[&str]) -> Option<String> {
 /// Words that make a query about the user.
 const FIRST_PERSON: [&str; 5] = ["i", "me", "my", "mine", "myself"];
 
+/// [`PAST`] phrases that often aren't about time.
+const WEAK_PAST: [&str; 3] = ["before", "earlier", "old"];
+
+/// The [`PAST`] phrases in `query`.
+fn past_phrases(query: &str) -> Vec<&'static str> {
+    let text = format!(" {} ", words(query).join(" "));
+    PAST.iter()
+        .filter(|p| text.contains(&format!(" {p} ")))
+        .copied()
+        .collect()
+}
+
 /// Whether `query` asks about how things used to be.
 #[must_use]
 pub fn asks_past(query: &str) -> bool {
-    let text = format!(" {} ", words(query).join(" "));
-    PAST.iter().any(|p| text.contains(&format!(" {p} ")))
+    !past_phrases(query).is_empty()
 }
 
 /// Whether `a` and `b` are at most one insertion, deletion or substitution apart.
@@ -613,7 +629,13 @@ pub fn recall(
     query: &str,
     opts: &RecallOpts,
 ) -> Result<Vec<Hit>, MemoryError> {
-    let past = asks_past(query);
+    let phrases = past_phrases(query);
+    let past = !phrases.is_empty();
+    let penalty = if phrases.iter().all(|p| WEAK_PAST.contains(p)) {
+        RECENCY
+    } else {
+        ENDED_PENALTY
+    };
     let cands = candidates(store, emb, query, past)?;
     let ids: Vec<i64> = cands.keys().copied().collect();
     let mut hits: Vec<(f64, Fact, Via)> = store
@@ -625,11 +647,7 @@ pub fn recall(
             #[allow(clippy::cast_precision_loss, reason = "days, far below 2^52")]
             let age_days =
                 (opts.now.as_second() - f.valid_from.as_second()).max(0) as f64 / 86_400.0;
-            let ended = if f.valid_to.is_some() {
-                ENDED_PENALTY
-            } else {
-                0.0
-            };
+            let ended = if f.valid_to.is_some() { penalty } else { 0.0 };
             let total = fused + RECENCY * 0.5f64.powf(age_days / HALF_LIFE_DAYS) - ended;
             total.is_finite().then_some((total, f, via))
         })
@@ -1143,6 +1161,10 @@ valid_to = "2026-05-01"
         assert!(asks_past(q));
         let hits = recall(&s, None, q, &opts()).unwrap();
         assert_eq!(ids(&hits), [k["now"], k["ended"]], "{hits:#?}");
+        // "Before" alone is often a preposition; "used to" really asks about the past, so the
+        // ended fact keeps its stronger keyword match.
+        let hits = recall(&s, None, "what did I use to do before the trip", &opts()).unwrap();
+        assert_eq!(ids(&hits), [k["ended"], k["now"]], "{hits:#?}");
     }
 
     #[test]
