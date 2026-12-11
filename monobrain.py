@@ -138,7 +138,7 @@ class MonoBrain:
                 self._send({"type": "cancel", "conv": turn["conv"]})
 
     def ask(self, text, on_delta, on_done, on_error, context=""):
-        """context (the fast lane's turns) is unused: monod has its own fast path and history."""
+        """context is unused: monod keeps its own history."""
         with self._lock:
             if not self._connect():
                 err = "mono isn't running."
