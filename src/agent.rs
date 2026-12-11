@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{Config, TestOverrides};
 use crate::conversation::commit;
 use crate::fastpath::{self, FastCall};
-use crate::hypr::Hypr;
+use crate::hypr::{Hypr, HyprError};
 use crate::llm::{Event, LlmError, Router, ToolCall};
 use crate::prompt::{context_block, system_prompt, user_message};
 use crate::protocol::{ServedBy, ServerMsg, Timings};
@@ -399,6 +399,11 @@ async fn focused_window(hypr: &Hypr) -> Option<(String, String)> {
     let w = tokio::time::timeout(WINDOW_BUDGET, hypr.active_window())
         .await
         .ok()?
+        .inspect_err(|e| {
+            if matches!(e, HyprError::Bad(_) | HyprError::Io(_)) {
+                tracing::debug!(%e, "no focused window");
+            }
+        })
         .ok()??;
     (w.mapped && !w.class.is_empty()).then_some((w.class, w.title))
 }

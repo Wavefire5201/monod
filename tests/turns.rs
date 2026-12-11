@@ -272,7 +272,8 @@ async fn context_has_window() {
     c.ask("c1", "hello").await;
     c.turn().await;
     // Nothing focused: no window line, same system message.
-    let none = fake_hypr::FakeHypr::start(&TempDir::new().unwrap().keep());
+    let none_dir = TempDir::new().unwrap();
+    let none = fake_hypr::FakeHypr::start(none_dir.path());
     none.reply("j/activewindow", "{}");
     let fake2 = Fake::start(Script::text(&["ok"])).await;
     let d2 = spawn_full(&fake2, 5.0, &json!([]), Some(none.path()));

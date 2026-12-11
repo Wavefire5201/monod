@@ -846,9 +846,39 @@ mod tests {
         assert_eq!(tool_tokens("nope"), usize::MAX);
     }
 
+    /// Re-runs the inner test in a child whose environment points at a live fake Hyprland.
     #[tokio::test]
     async fn ctx_new_has_no_socket() {
-        // Whatever the developer's environment holds, `new` never reaches Hyprland (ruling #22).
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("hypr/sig");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let fake = crate::hypr_fake::FakeHypr::start(&sock_dir);
+        let out = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::tests::ctx_new_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("HYPRLAND_INSTANCE_SIGNATURE", "sig")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+    }
+
+    #[tokio::test]
+    #[ignore = "run by ctx_new_has_no_socket in a child process"]
+    async fn ctx_new_inner() {
+        assert_eq!(std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap(), "sig");
         let ctx = test_ctx(Rc::new(FakeRunner::new()));
         assert_eq!(
             ctx.hypr.request("j/activewindow").await,
