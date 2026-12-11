@@ -139,12 +139,15 @@ pub async fn get_capped(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Fetched, ToolError> {
-    fetch(ctx, url, max_bytes, timeout, Over::Fail, |_, _| Ok(())).await
+    fetch(ctx, url, max_bytes, timeout, Over::Fail, |_, _| {
+        Ok(max_bytes)
+    })
+    .await
 }
 
 /// Like [`get_capped`], but `check` sees the final URL and the `Content-Type` (or empty)
-/// before any body byte is read, and a body past `max_bytes` is cut to its first `max_bytes`
-/// bytes instead of failing.
+/// before any body byte is read and returns how many bytes to read (at most `max_bytes`); a
+/// longer body is cut to that many bytes instead of failing, and the rest is not read.
 ///
 /// # Errors
 /// As [`get_capped`] without `too large`, plus whatever `check` returns.
@@ -153,7 +156,7 @@ pub async fn get_prefix(
     url: &Url,
     max_bytes: usize,
     timeout: Duration,
-    check: impl FnOnce(&Url, &str) -> Result<(), ToolError>,
+    check: impl FnOnce(&Url, &str) -> Result<usize, ToolError>,
 ) -> Result<Fetched, ToolError> {
     fetch(ctx, url, max_bytes, timeout, Over::Cut, check).await
 }
@@ -173,7 +176,7 @@ async fn fetch(
     max_bytes: usize,
     timeout: Duration,
     over: Over,
-    check: impl FnOnce(&Url, &str) -> Result<(), ToolError>,
+    check: impl FnOnce(&Url, &str) -> Result<usize, ToolError>,
 ) -> Result<Fetched, ToolError> {
     let fetch = async {
         let (final_url, mut resp) = open(ctx, url).await?;
@@ -184,7 +187,7 @@ async fn fetch(
             .unwrap_or_default()
             .to_owned();
         let status = resp.status().as_u16();
-        check(&final_url, &content_type)?;
+        let max_bytes = check(&final_url, &content_type)?.min(max_bytes);
         let mut body = Vec::new();
         read_capped(&mut resp, max_bytes as u64, over, |c| {
             body.extend_from_slice(c);
@@ -422,6 +425,10 @@ async fn read_capped(
         }
         total += chunk.len() as u64;
         sink(&chunk)?;
+        // Full: a cut body stops here rather than wait for a byte it would drop.
+        if over == Over::Cut && total == max {
+            break;
+        }
     }
     Ok(total)
 }
@@ -929,7 +936,7 @@ mod tests {
     async fn prefix_cuts_at_the_cap() {
         let (_f, base) = serve().await;
         let c = ctx(exempt(&base));
-        let ok = |_: &Url, _: &str| Ok(());
+        let ok = |_: &Url, _: &str| Ok(usize::MAX);
         // By Content-Length and chunked: both 3 MiB, cut to 2 MiB.
         for path in ["/sized", "/stream"] {
             let got = get_prefix(&c, &at(&base, path), 2 << 20, T, ok)

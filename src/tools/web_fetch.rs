@@ -5,6 +5,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::html_text::{self, PageText};
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
@@ -14,7 +15,7 @@ use crate::text::phrase;
 
 /// Most body bytes read off the wire; the rest of a longer page is not read.
 const MAX_BODY: usize = 2 << 20;
-/// Most HTML bytes parsed (ruling #38): a 2 MiB parse peaked at +44-47 MB RSS, 1 MiB at
+/// Most HTML bytes read and parsed (ruling #38): a 2 MiB parse peaked at +44-47 MB RSS, 1 MiB at
 /// +20-22 MB (`html_text::tests::parse_rss_delta`).
 const MAX_HTML: usize = 1 << 20;
 /// Limit for the whole fetch.
@@ -163,27 +164,81 @@ fn meta_charset(head: &[u8]) -> Option<String> {
     })
 }
 
+/// One fetch and parse at a time, process-wide: grouped reads would stack a DOM each under
+/// `MemoryMax=150M`.
+static ONE: Semaphore = Semaphore::const_new(1);
+
+/// The right to fetch and parse; held until the parse ends, even past a dropped turn.
+struct Turn {
+    _permit: SemaphorePermit<'static>,
+    #[cfg(test)]
+    _inside: gauge::Inside,
+}
+
+impl Turn {
+    async fn take() -> Result<Self, ToolError> {
+        let permit = ONE
+            .acquire()
+            .await
+            .map_err(|e| ToolError::Failed(format!("fetch slot: {e}")))?;
+        Ok(Self {
+            _permit: permit,
+            #[cfg(test)]
+            _inside: gauge::Inside::enter(),
+        })
+    }
+}
+
+/// How many fetches are inside the one-at-a-time section, and the most at once.
+#[cfg(test)]
+mod gauge {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Inside;
+
+    impl Inside {
+        pub fn enter() -> Self {
+            let n = ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK.fetch_max(n, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Fetches `url` and returns `"{title}\n{final url}\n\n{text}"` (no title line without one), cut
 /// to [`MAX_CHARS`]. The header names the final URL: `Taint::note` takes the result as seen
 /// text, so it vouches for re-reading only the page that was actually fetched.
 async fn read(ctx: &ToolCtx, url: &str) -> Result<ToolOutput, ToolError> {
     let url = web_url(url)?;
+    let turn = Turn::take().await?;
     // The type is checked before any body is read, and a long page is cut, not refused.
     let got = net::get_prefix(ctx, &url, MAX_BODY, TIMEOUT, |_, ct| match kind(ct) {
         Kind::Other => Err(ToolError::Refused(NOT_TEXT.into())),
-        Kind::Html | Kind::Plain => Ok(()),
+        Kind::Html => Ok(MAX_HTML),
+        Kind::Plain => Ok(MAX_BODY),
     })
     .await?;
     let page = match kind(&got.content_type) {
         Kind::Html => {
-            let (mut body, ct) = (got.body, got.content_type);
-            body.truncate(MAX_HTML);
+            let (body, ct) = (got.body, got.content_type);
             // Off the single-threaded runtime (ruling #38): the DOM peaks near twenty times
             // the body. A dropped turn detaches the task, which still ends within the parse
-            // budget plus one chunk and frees the DOM then.
-            tokio::task::spawn_blocking(move || html_text::extract(&decode(&body, &ct, true)))
-                .await
-                .map_err(|e| ToolError::Failed(format!("parsing: {e}")))?
+            // budget plus one chunk and frees the DOM then; it keeps the turn till then.
+            tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                html_text::extract(&decode(&body, &ct, true))
+            })
+            .await
+            .map_err(|e| ToolError::Failed(format!("parsing: {e}")))?
         }
         Kind::Plain => PageText {
             title: None,
@@ -270,6 +325,7 @@ impl Tool for WebFetch {
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     use axum::Router;
@@ -326,6 +382,16 @@ mod tests {
             )
             .route("/blank.txt", get(page("text/plain", " \n ".into())))
             .route("/late", get(page(HTML, late)))
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    (
+                        [(header::CONTENT_TYPE, HTML)],
+                        "<title>Slow</title><p>done</p>",
+                    )
+                }),
+            )
             .route("/huge", get(page(HTML, huge)))
             .route("/article", get(page(HTML, ARTICLE.into())))
             .route("/injected", get(page(HTML, INJECTED.into())))
@@ -509,11 +575,51 @@ mod tests {
 
     #[tokio::test]
     async fn html_past_the_wire_cap_is_read_in_part() {
-        // 2.5 MB is over the 2 MiB wire cap: the first 2 MiB are read, the first 1 MiB parsed.
+        // 2.5 MB is over the wire cap: only the first 1 MiB is read and parsed.
         let (_, base) = serve().await;
         let url = base.join("/huge").unwrap();
         let o = fetch(&exempt(&base), url.as_str()).await.unwrap();
         assert_eq!(o.text, format!("Huge\n{url}\n\nearly"));
+    }
+
+    #[tokio::test]
+    async fn grouped_fetches_run_one_at_a_time() {
+        let (_, base) = serve().await;
+        let ctx = exempt(&base);
+        let url = base.join("/slow").unwrap();
+        let (a, b) = tokio::join!(fetch(&ctx, url.as_str()), fetch(&ctx, url.as_str()));
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(gauge::PEAK.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn html_stops_reading_at_the_parse_cap() {
+        // A raw server: headers for a 2 MiB page, exactly MAX_HTML bytes of it, then a stall.
+        // Waiting for a byte past MAX_HTML would hang until the fetch timeout.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = [0_u8; 1024];
+            let _ = s.read(&mut req).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {MAX_BODY}\r\n\r\n"
+            );
+            let mut body = b"<title>Cap</title><p>early</p><script>".to_vec();
+            body.resize(MAX_HTML, b'x');
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(&body).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let o = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fetch(&exempt(&base), base.as_str()),
+        )
+        .await
+        .expect("read past MAX_HTML")
+        .unwrap();
+        assert_eq!(o.text, format!("Cap\n{base}\n\nearly"));
     }
 
     #[tokio::test]

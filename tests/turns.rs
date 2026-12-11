@@ -1449,6 +1449,24 @@ async fn untainted_act_runs() {
 }
 
 #[tokio::test]
+async fn at_most_six_calls_run_per_round() {
+    let calls: Vec<(&str, String)> = (0..8).map(|i| echo_act(&format!("n{i}"))).collect();
+    let pairs: Vec<(&str, &str)> = calls.iter().map(|(n, a)| (*n, a.as_str())).collect();
+    let fake = Fake::start_seq(vec![Script::tools(&pairs), Script::text(&["Done."])]).await;
+    let d = spawn(&fake, 5.0);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "echo eight times").await;
+    assert_eq!(done_text(&c.turn().await), "Done.");
+    let echoed: Vec<String> = d.runner_log().into_iter().map(|a| a[1].clone()).collect();
+    assert_eq!(echoed, ["n0", "n1", "n2", "n3", "n4", "n5"]);
+    let tools = tool_msgs(&fake, 1);
+    assert_eq!(tools.len(), 8);
+    for t in &tools[6..] {
+        assert_eq!(t["content"], "error: Too many actions at once.");
+    }
+}
+
+#[tokio::test]
 async fn same_round_taint_promotes() {
     let (p, a) = (echo_page(), echo_act("pwned"));
     let fake = Fake::start_seq(vec![

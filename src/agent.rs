@@ -28,6 +28,8 @@ use crate::tools::{AppIndex, Registry, Tier, ToolCtx, ToolError, ToolOutput, str
 pub const MAX_ROUNDS: u8 = 4;
 /// `max_tokens` per model request.
 pub const MAX_TOKENS: u32 = 400;
+/// Tool calls run per round; the rest are answered with [`TOO_MANY`].
+pub const MAX_CALLS: usize = 6;
 /// Provider name of turns the fast path answered.
 const FAST: &str = "fast";
 /// How long the context block waits for the focused window.
@@ -403,6 +405,8 @@ fn bad_args(reason: &str) -> String {
 
 /// Tool message for an action that is never allowed.
 const NOT_ALLOWED: &str = "error: that action is not allowed";
+/// Tool message for a call past [`MAX_CALLS`] in one round.
+const TOO_MANY: &str = "error: Too many actions at once.";
 
 /// The tool message for a failed `prepare` or `call`.
 fn error_content(e: ToolError) -> String {
@@ -836,12 +840,21 @@ impl Run<'_> {
         .await
     }
 
-    /// Runs the calls in order, each planned just before it runs under the taint as it
-    /// stands then, so a read that taints promotes later calls of the same round. Consecutive
-    /// read calls run together when [`Self::groupable`].
+    /// Runs the first [`MAX_CALLS`] calls in order, each planned just before it runs under the
+    /// taint as it stands then, so a read that taints promotes later calls of the same round.
+    /// Consecutive read calls run together when [`Self::groupable`].
     async fn run_calls(&mut self, calls: &[ToolCall]) -> Result<Vec<CallResult>, TurnError> {
-        let mut queue: VecDeque<Result<Call, String>> =
-            calls.iter().map(|c| self.parse_call(c)).collect();
+        let mut queue: VecDeque<Result<Call, String>> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i < MAX_CALLS {
+                    self.parse_call(c)
+                } else {
+                    Err(TOO_MANY.into())
+                }
+            })
+            .collect();
         let mut results = Vec::with_capacity(calls.len());
         while let Some(next) = queue.pop_front() {
             let call = match next {
