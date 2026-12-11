@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use super::detach::{PART_OF, spawn_unit};
+use super::detach::{STOP_WITH_MONO, spawn_unit};
 use super::files::{self, Media};
 use super::web_fetch::spoken_url;
 use super::{Tier, Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, args_schema};
@@ -494,7 +494,7 @@ impl Display {
         if let Err(e) = self.stop(ctx, t.cache.as_deref()).await {
             tracing::warn!(error = ?e, "previous display not stopped");
         }
-        let props = ["-p", PART_OF];
+        let props = ["-p", STOP_WITH_MONO];
         if let Err(e) = spawn_unit(ctx, Some(&unit), "display", &props, &argv).await {
             if let Some(c) = &t.cache {
                 let _ = fs::remove_file(c);
@@ -923,7 +923,7 @@ mod tests {
                     "--description=mono display",
                     &unit,
                     "-p",
-                    "PartOf=mono.service",
+                    "StopPropagatedFrom=mono.service",
                     "--",
                     "imv",
                     "-i",

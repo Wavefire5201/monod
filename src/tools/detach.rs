@@ -7,8 +7,9 @@ use super::{ToolCtx, ToolError};
 use crate::text::single_line;
 
 /// A `-p` property for units that must not outlive monod (browser, display): stopping or
-/// restarting `mono.service` stops them too.
-pub const PART_OF: &str = "PartOf=mono.service";
+/// restarting `mono.service` stops them, and a restart doesn't start them again (as
+/// `PartOf=` would).
+pub const STOP_WITH_MONO: &str = "StopPropagatedFrom=mono.service";
 /// Wall-clock limit for `systemd-run` itself (the child runs on).
 const TIMEOUT: Duration = Duration::from_secs(5);
 

@@ -16,7 +16,7 @@ use super::proxy::{Connect, Limits, Proxy};
 use crate::config;
 use crate::net::{NOT_WEB, PRIVATE, check_url};
 use crate::text::single_line;
-use crate::tools::detach::{PART_OF, spawn_unit};
+use crate::tools::detach::{STOP_WITH_MONO, spawn_unit};
 use crate::tools::display::mem_available_kib;
 use crate::tools::{CmdOutput, CommandRunner, ToolCtx, ToolError};
 
@@ -49,7 +49,7 @@ const PROFILE: &str = "browser-profile";
 /// `RuntimeMaxSec` is a backstop for a unit every stop path missed.
 const UNIT_PROPS: [&str; 8] = [
     "-p",
-    PART_OF,
+    STOP_WITH_MONO,
     "-p",
     "MemoryMax=1500M",
     "-p",
@@ -904,7 +904,7 @@ pub(crate) mod testing {
                 "--description=mono browser",
                 "--unit=mono-browser",
                 "-p",
-                "PartOf=mono.service",
+                "StopPropagatedFrom=mono.service",
                 "-p",
                 "MemoryMax=1500M",
                 "-p",
