@@ -125,11 +125,22 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The words worth searching for: two characters or more, not in [`STOP`], each once.
+/// Whether `w` is long enough to search for: two characters or more, or one non-ASCII
+/// letter (a CJK character is a whole word).
+fn long_enough(w: &str) -> bool {
+    let mut chars = w.chars();
+    match (chars.next(), chars.next()) {
+        (Some(_), Some(_)) => true,
+        (Some(c), None) => !c.is_ascii() && c.is_alphabetic(),
+        _ => false,
+    }
+}
+
+/// The words worth searching for: [`long_enough`], not in [`STOP`], each once.
 fn search_terms(words: &[String]) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for w in words {
-        if w.chars().count() >= 2 && !STOP.contains(&w.as_str()) && !out.contains(&w.as_str()) {
+        if long_enough(w) && !STOP.contains(&w.as_str()) && !out.contains(&w.as_str()) {
             out.push(w);
         }
     }
@@ -957,6 +968,21 @@ fact = "sister"
             "a phrase, not a filter"
         );
         assert!(fts_leg(&s, &["mei"], false).unwrap().contains(&k["sister"]));
+    }
+
+    #[test]
+    fn single_cjk_characters_are_terms() {
+        let mut s = Store::open_in_memory().unwrap();
+        let fact = NewFact {
+            text: "Mei's name is written 美 in Chinese.".into(),
+            kind: FactKind::Fact,
+            valid_from: None,
+            source_conv: None,
+        };
+        let id = s.insert_fact(&fact, now()).unwrap();
+        let hits = recall(&s, None, "美?", &opts()).unwrap();
+        assert_eq!(ids(&hits), [id]);
+        assert_eq!(search_terms(&words("美 a b x 1 é ß")), ["美", "é", "ß"]);
     }
 
     #[test]
