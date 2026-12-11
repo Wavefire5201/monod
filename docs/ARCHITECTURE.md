@@ -48,7 +48,8 @@ Bulk outside text (`browser.read`, `web_fetch`, `web_search`, `files.read`, `cli
 escaped, so it can't close the wrapper) and taints the conversation. Short metadata (window
 titles, media titles, app names) is wrapped but doesn't taint. Taint is recomputed each turn from
 the history and lasts while the tainting result is in it, even truncated to 1,500 characters;
-`end` clears it.
+`end` clears it. `end` also makes the agent browser forget its page, refs and last opened
+address, so a new conversation reads a page before it can act on one.
 
 While tainted, `effective_tier` raises these `act` and `read` calls to `confirm`, each question
 naming the effect: `browser.open`, `search`, `click`, `type`, `browser.read` and `web_fetch.read`

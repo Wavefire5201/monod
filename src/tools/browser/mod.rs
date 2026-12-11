@@ -325,9 +325,9 @@ impl Browser {
         ))
     }
 
-    /// The session for a page action, or `None` when there is none to act in.
+    /// Whether there is a page to act on, with the session ensured.
     async fn page_session(&self, ctx: &ToolCtx) -> Result<bool, ToolError> {
-        if !self.session.is_open() {
+        if !self.session.has_page() {
             return Ok(false);
         }
         self.session.ensure(ctx).await?;
@@ -647,6 +647,13 @@ impl Tool for Browser {
             }
             Ok(args)
         })
+    }
+
+    // The agent profile's page belongs to the conversation that read it.
+    fn end_conversation(&self) {
+        self.session.forget_page();
+        *self.last_opened.borrow_mut() = None;
+        self.opened_unread.set(false);
     }
 
     fn call<'a>(&'a self, mut args: Value, ctx: &'a ToolCtx) -> ToolFuture<'a> {
@@ -1097,6 +1104,45 @@ mod tests {
                     .position(|c| c.ends_with(&["get".to_owned(), "title".to_owned()]))
                     .unwrap();
                 assert!(titles < opens[1], "{calls:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn end_forgets_the_page_and_its_refs() {
+        LocalSet::new()
+            .run_until(async {
+                let (b, r) = agent();
+                b.call(json!({"action": "open", "url": "a.org/one"}), &r.ctx)
+                    .await
+                    .unwrap();
+                b.call(json!({"action": "read", "url": "example.com"}), &r.ctx)
+                    .await
+                    .unwrap();
+                assert!(b.session.ref_info("e1").is_some());
+                b.end_conversation();
+                assert!(b.session.ref_info("e1").is_none() && !b.session.has_page());
+                // The next conversation can't read or act on the old page.
+                let n = r.run.calls().len();
+                assert_eq!(
+                    b.call(json!({"action": "read"}), &r.ctx).await,
+                    Err(ToolError::BadArgs("which page?".into()))
+                );
+                for act in [
+                    json!({"action": "click", "ref": "e1"}),
+                    json!({"action": "scroll"}),
+                    json!({"action": "back"}),
+                ] {
+                    let o = b.call(act.clone(), &r.ctx).await.unwrap();
+                    assert_eq!(o.text, NOT_OPEN, "{act}");
+                }
+                assert!(
+                    !r.run.calls()[n..].iter().any(|c| c[0] == "env"),
+                    "{:?}",
+                    &r.run.calls()[n..]
+                );
+                // The session itself stays up for the next read.
+                assert!(b.session.is_open());
             })
             .await;
     }

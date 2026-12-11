@@ -268,6 +268,9 @@ impl Tool for ShutdownProbe {
     fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> ToolFuture<'a> {
         Box::pin(async { Ok(ToolOutput::default()) })
     }
+    fn end_conversation(&self) {
+        self.log.borrow_mut().push("end");
+    }
     fn shutdown<'a>(&'a self, _: &'a ToolCtx) -> ToolFuture<'a> {
         self.log.borrow_mut().push(self.name);
         let (fail, hang) = (self.fail, self.hang);

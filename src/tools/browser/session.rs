@@ -184,6 +184,11 @@ impl Session {
         self.ops.lock().await
     }
 
+    /// Forgets the page and its refs; the session stays up. Actions then need a new `read`.
+    pub fn forget_page(&self) {
+        self.state.leave_page();
+    }
+
     /// Whether this process's browser session is up.
     #[must_use]
     pub fn is_open(&self) -> bool {

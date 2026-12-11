@@ -399,6 +399,9 @@ pub trait Tool {
     }
     /// Runs the call.
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> ToolFuture<'a>;
+    /// Forgets per-conversation state (the agent browser's page and refs) when a
+    /// conversation ends, so nothing it read carries over untainted into the next.
+    fn end_conversation(&self) {}
     /// Releases what the tool started (a browser session, a display unit) at daemon shutdown.
     fn shutdown<'a>(&'a self, _ctx: &'a ToolCtx) -> ToolFuture<'a> {
         Box::pin(async { Ok(ToolOutput::default()) })
@@ -501,6 +504,13 @@ impl Registry {
             .iter()
             .map(|t| (t.name(), t.capability()))
             .collect()
+    }
+
+    /// Runs every tool's [`Tool::end_conversation`].
+    pub fn end_conversation(&self) {
+        for t in &self.tools {
+            t.end_conversation();
+        }
     }
 
     /// Runs every tool's [`Tool::shutdown`] in order, each for at most [`SHUTDOWN_TIMEOUT`];

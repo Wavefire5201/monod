@@ -286,6 +286,7 @@ impl Handler for ConversationManager {
                 if let Some(mut c) = self.inner.borrow_mut().convs.remove(&conv) {
                     c.cancel_turn();
                 }
+                self.agent.tools.end_conversation();
             }
             other => self.basic.on_msg(client, other, out),
         }
@@ -343,6 +344,31 @@ mod tests {
         let _stuck = Inflight::enter(&agent.inflight);
         mgr.shutdown(Duration::from_millis(10)).await;
         assert_eq!(*log.borrow(), ["drained", "browser", "browser"]);
+    }
+
+    #[tokio::test]
+    async fn end_tells_the_tools() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let config = Config::default();
+        let tools = Registry::new(vec![Box::new(ShutdownProbe {
+            log: log.clone(),
+            name: "browser",
+            fail: false,
+            hang: false,
+        })]);
+        let router = Router::new(Client::new().unwrap(), config.llm.clone());
+        let ctx = test_ctx(Rc::new(FakeRunner::new()));
+        let agent = Rc::new(AgentCtx::new(router, tools, ctx, &config));
+        let paths = Paths {
+            config: "/c".into(),
+            state: "/s".into(),
+            cache: "/k".into(),
+            runtime: "/r".into(),
+        };
+        let mgr = ConversationManager::new(Rc::new(State::new(config, paths)), agent);
+        let (tx, _rx) = mpsc::channel(4);
+        mgr.on_msg(ClientId(1), ClientMsg::End { conv: "c1".into() }, tx);
+        assert_eq!(*log.borrow(), ["end"]);
     }
 
     fn msg() -> ServerMsg {
