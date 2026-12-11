@@ -8,10 +8,9 @@ import Quickshell.Hyprland
 // Run: qs -p ~/development/hermes-wake
 // IPC: qs -p ~/development/hermes-wake ipc call hermes trigger|cancel|dismiss|demo
 //      qs -p ~/development/hermes-wake ipc call hermes ask "what's a good name for a cat"
-// Env: HERMES_BRAIN (auto: Hermes on davinci when ~/.config/hermes-wake/hermes.env exists, else opencode; mono: monod),
-//      HERMES_FAST_LANE=0 (send desktop requests to Hermes too), HERMES_CHAT_MODEL (OpenCode Go model), HERMES_MIRROR (event URL for the TV; "" to disable),
+// Replies come from monod (mono.service); MONO_SOCKET overrides its socket.
+// Env: HERMES_MIRROR (event URL for the TV; "" to disable),
 //      HERMES_MIRROR_WHEN (screen-off: only while the desk monitors are asleep, the default; or always),
-//      HERMES_LLM (local: the Qwen4 server, Go while busy, default; go: OpenCode Go; cpa: CLIProxyAPI) for the fast lane and opencode brain,
 //      HERMES_WAKE (mono: "Hey Mono", default; hermes: "Hey Hermes"),
 //      HERMES_SPEAKER (me: only the voice enrolled with tests/enroll.py wakes it, default; any: everyone),
 //      HERMES_VOICE (Phonon voice that speaks replies, default Hadley; off for text only)
@@ -168,18 +167,7 @@ ShellRoot {
         stdinEnabled: true
         command: {
             const c = [Quickshell.shellDir + "/.venv/bin/python", "-u", Quickshell.shellDir + "/engine.py"];
-            const brain = Quickshell.env("HERMES_BRAIN");      // auto (default) | hermes | opencode | mono
-            if (brain)
-                c.push("--brain", brain);
-            if (Quickshell.env("HERMES_FAST_LANE") === "0")
-                c.push("--no-fast-lane");
-            const model = Quickshell.env("HERMES_CHAT_MODEL");
             const mirror = Quickshell.env("HERMES_MIRROR") ?? "http://127.0.0.1:8790/api/hermes";
-            if (model)
-                c.push("--chat-model", model);
-            const llm = Quickshell.env("HERMES_LLM");         // local (default) | go | cpa
-            if (llm)
-                c.push("--llm", llm);
             const wake = Quickshell.env("HERMES_WAKE");       // mono (default) | hermes
             if (wake)
                 c.push("--wake", wake);
