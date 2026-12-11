@@ -116,6 +116,14 @@ pub struct NewFact {
 
 /// Attempts a write job gets before it is given up.
 pub const JOB_ATTEMPTS: u32 = 5;
+/// Calls begun and never finished (a crash or kill mid-call) that count as one attempt.
+pub const UNFINISHED_STARTS: u32 = 3;
+/// Backoff after the first transport failure; it doubles up to [`TRANSPORT_BACKOFF_MAX`].
+pub const TRANSPORT_BACKOFF: i64 = 60;
+/// Longest backoff between transport failures, in seconds.
+pub const TRANSPORT_BACKOFF_MAX: i64 = 3600;
+/// A job failing transport this long (seconds) is given up.
+pub const TRANSPORT_GIVE_UP: i64 = 24 * 3600;
 
 /// A queued write's state. Its transcript is never included.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,8 +136,19 @@ pub struct JobStatus {
     pub source_key: String,
     /// When it was queued.
     pub queued: Timestamp,
-    /// Failed attempts so far.
+    /// Counted attempts so far: output that didn't parse, validate or apply, and every
+    /// [`UNFINISHED_STARTS`] calls that never finished.
     pub attempts: u32,
+    /// Calls begun since the last one that finished.
+    pub starts: u32,
+    /// Transport failures in a row (refused, 429, 5xx, timeout); never attempts.
+    pub transport_fails: u32,
+    /// When the current run of transport failures began.
+    pub failing_since: Option<Timestamp>,
+    /// When it may be tried again.
+    pub next_try: Option<Timestamp>,
+    /// Whether it was given up: too many attempts, or a day of transport failures.
+    pub dead: bool,
     /// The last failure's short reason.
     pub last_error: Option<String>,
     /// When it was applied.
@@ -793,12 +812,13 @@ impl Store {
         relate_in(&self.conn, subj, pred, obj, fact, now)
     }
 
-    /// Queues `job` for the writer under `source_key`, or under a key made from the
-    /// conversation id and start time when `None`. Returns the new job's id, or `None` when
+    /// Queues `job` for the writer under `source_key`, or for a conversation with `None`,
+    /// under a key made from its id and start time. Returns the new job's id, or `None` when
     /// a job with that key already exists.
     ///
     /// # Errors
-    /// SQLite fails.
+    /// A Hermes job without a key (its content hash keeps the import idempotent), or SQLite
+    /// fails.
     pub fn enqueue(
         &mut self,
         job: &Job,
@@ -822,7 +842,8 @@ impl Store {
             JobSource::HermesUser | JobSource::HermesNotes => (
                 "hermes",
                 source_key
-                    .map_or_else(|| format!("hermes:{}", now.as_microsecond()), str::to_owned),
+                    .ok_or_else(|| MemoryError::Invalid("a Hermes job needs a source key".into()))?
+                    .to_owned(),
             ),
         };
         let payload =
@@ -851,6 +872,7 @@ impl Store {
                 .query_row(
                     "SELECT id, payload, queued FROM pending_writes
                      WHERE done IS NULL AND attempts < ?1 AND (next_try IS NULL OR next_try <= ?2)
+                         AND payload IS NOT NULL AND payload <> '{}'
                      ORDER BY queued, id LIMIT 1",
                     params![JOB_ATTEMPTS, now.as_second()],
                     |r| {
@@ -888,10 +910,101 @@ impl Store {
         // The right-hand sides all see the old `attempts`.
         self.conn.execute(
             "UPDATE pending_writes SET attempts = attempts + 1, last_error = ?2,
-                 next_try = ?3 + 60 * (attempts + 1),
+                 next_try = ?3 + 60 * (attempts + 1), starts = 0, transport_fails = 0,
+                 failing_since = NULL,
                  payload = CASE WHEN attempts + 1 >= ?4 THEN '{}' ELSE payload END
              WHERE id = ?1 AND done IS NULL",
             params![id, err, now.as_second(), JOB_ATTEMPTS],
+        )?;
+        Ok(())
+    }
+
+    /// Records that a call for job `id` is about to start; never refunded. When
+    /// [`UNFINISHED_STARTS`] earlier calls never finished, one attempt is counted first.
+    /// Returns false when that gave the job up (its transcript is then cleared).
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn begin_call(&mut self, id: i64, now: Timestamp) -> Result<bool, MemoryError> {
+        let row: Option<(u32, u32)> = self
+            .conn
+            .query_row(
+                "SELECT attempts, starts FROM pending_writes
+                 WHERE id = ?1 AND done IS NULL AND payload IS NOT NULL AND payload <> '{}'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((attempts, starts)) = row else {
+            return Ok(false);
+        };
+        if attempts >= JOB_ATTEMPTS {
+            return Ok(false);
+        }
+        if starts < UNFINISHED_STARTS {
+            self.conn.execute(
+                "UPDATE pending_writes SET starts = starts + 1 WHERE id = ?1",
+                [id],
+            )?;
+            return Ok(true);
+        }
+        let attempts = attempts + 1;
+        self.conn.execute(
+            "UPDATE pending_writes SET attempts = ?2, starts = 1, next_try = ?3,
+                 last_error = 'calls never finished',
+                 payload = CASE WHEN ?2 >= ?4 THEN '{}' ELSE payload END
+             WHERE id = ?1",
+            params![id, attempts, now.as_second(), JOB_ATTEMPTS],
+        )?;
+        Ok(attempts < JOB_ATTEMPTS)
+    }
+
+    /// Records that a call for job `id` finished without a counted outcome (the first
+    /// provider failed and the next one gets it).
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn end_call(&mut self, id: i64) -> Result<(), MemoryError> {
+        self.conn
+            .execute("UPDATE pending_writes SET starts = 0 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Records a transport failure of job `id` (refused, 429, 5xx, timeout): not an attempt.
+    /// The next try waits 60 s, doubling per failure in a row up to 1 h. After
+    /// [`TRANSPORT_GIVE_UP`] of failures in a row the job is given up: its transcript is
+    /// cleared and `err` kept.
+    ///
+    /// # Errors
+    /// SQLite fails.
+    pub fn transport_fail(
+        &mut self,
+        id: i64,
+        err: &str,
+        now: Timestamp,
+    ) -> Result<(), MemoryError> {
+        let row: Option<(u32, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT transport_fails, failing_since FROM pending_writes
+                 WHERE id = ?1 AND done IS NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((fails, since)) = row else {
+            return Ok(());
+        };
+        let fails = fails.saturating_add(1);
+        let since = since.unwrap_or(now.as_second());
+        let wait = (TRANSPORT_BACKOFF << (fails - 1).min(16)).min(TRANSPORT_BACKOFF_MAX);
+        let dead = now.as_second() - since >= TRANSPORT_GIVE_UP;
+        self.conn.execute(
+            "UPDATE pending_writes SET transport_fails = ?2, failing_since = ?3, next_try = ?4,
+                 starts = 0, last_error = ?5,
+                 payload = CASE WHEN ?6 THEN '{}' ELSE payload END
+             WHERE id = ?1",
+            params![id, fails, since, now.as_second() + wait, err, dead],
         )?;
         Ok(())
     }
@@ -904,7 +1017,8 @@ impl Store {
         let ts = |s: Option<i64>| s.and_then(|s| Timestamp::from_second(s).ok());
         let mut st = self.conn.prepare_cached(
             "SELECT id, kind, source_key, queued, attempts, last_error, done, outcome,
-                 payload IS NOT NULL AND payload <> '{}'
+                 payload IS NOT NULL AND payload <> '{}', starts, transport_fails,
+                 failing_since, next_try
              FROM pending_writes WHERE id = ?1",
         )?;
         let mut out = Vec::with_capacity(ids.len());
@@ -921,10 +1035,19 @@ impl Store {
                         done: ts(r.get(6)?),
                         outcome: r.get(7)?,
                         has_payload: r.get(8)?,
+                        starts: r.get(9)?,
+                        transport_fails: r.get(10)?,
+                        failing_since: ts(r.get(11)?),
+                        next_try: ts(r.get(12)?),
+                        dead: false,
                     })
                 })
                 .optional()?;
-            out.extend(row);
+            out.extend(row.map(|mut j| {
+                // Given up: out of attempts, or its transcript cleared before it was done.
+                j.dead = j.done.is_none() && (j.attempts >= JOB_ATTEMPTS || !j.has_payload);
+                j
+            }));
         }
         out.sort_by_key(|j| j.id);
         Ok(out)
@@ -1978,6 +2101,114 @@ mod tests {
                 "SELECT count(*) FROM pending_writes WHERE payload LIKE '%Mei%'"
             ),
             0
+        );
+    }
+
+    #[test]
+    fn hermes_jobs_need_a_source_key() {
+        let mut s = Store::open_in_memory().unwrap();
+        let hermes = Job {
+            source: JobSource::HermesNotes,
+            conv: None,
+            ..conv_job("c1", "Prefers tea")
+        };
+        assert!(matches!(
+            s.enqueue(&hermes, None, t(0)),
+            Err(MemoryError::Invalid(_))
+        ));
+        assert!(s.job_ids().unwrap().is_empty());
+        assert!(
+            s.enqueue(&hermes, Some("hermes:h1"), t(0))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// Fix round 1: transport failures never count as attempts; they back off 60 s doubling
+    /// to 1 h, and give the job up only after 24 h in a row.
+    #[test]
+    fn transport_failures_back_off_and_give_up_after_a_day() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .enqueue(&conv_job("c1", "my sister Mei is a nurse"), None, t(0))
+            .unwrap()
+            .unwrap();
+        let st = |s: &Store| s.jobs(&[id]).unwrap()[0].clone();
+        let mut now = 0;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            s.begin_call(id, t(now)).unwrap();
+            s.transport_fail(id, "status 503", t(now)).unwrap();
+            let next = st(&s).next_try.unwrap().as_second() - t(0).as_second();
+            waits.push(next - now);
+            assert_eq!(s.next_job(t(next - 1)).unwrap(), None);
+            assert_eq!(s.next_job(t(next)).unwrap().unwrap().0, id);
+            now = next;
+        }
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+        let j = st(&s);
+        assert_eq!((j.attempts, j.starts, j.transport_fails), (0, 0, 8));
+        assert_eq!(j.failing_since, Some(t(0)));
+        assert!(j.has_payload && !j.dead);
+        // A counted attempt means the transport worked: the run of failures starts over.
+        s.fail_job(id, "rejected", t(now)).unwrap();
+        let j = st(&s);
+        assert_eq!(
+            (j.attempts, j.transport_fails, j.failing_since),
+            (1, 0, None)
+        );
+        // 24 h of failures in a row: given up, transcript cleared, reason kept.
+        let start = now + 100;
+        s.transport_fail(id, "http error", t(start)).unwrap();
+        s.transport_fail(id, "timeout", t(start + 24 * 3600 - 1))
+            .unwrap();
+        assert!(!st(&s).dead && st(&s).has_payload);
+        s.transport_fail(id, "status 429", t(start + 24 * 3600))
+            .unwrap();
+        let j = st(&s);
+        assert!(j.dead && !j.has_payload, "{j:?}");
+        assert_eq!(
+            (j.attempts, j.last_error.as_deref()),
+            (1, Some("status 429"))
+        );
+        assert_eq!(s.next_job(t(start + 999_999)).unwrap(), None);
+    }
+
+    /// Fix round 1: a call that never finishes (crash or kill mid-call) isn't refunded;
+    /// three of them count one attempt.
+    #[test]
+    fn unfinished_starts_count_one_attempt() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .enqueue(&conv_job("c1", "my sister Mei is a nurse"), None, t(0))
+            .unwrap()
+            .unwrap();
+        let st = |s: &Store| s.jobs(&[id]).unwrap()[0].clone();
+        for n in 1..=3 {
+            assert!(s.begin_call(id, t(n)).unwrap());
+            assert_eq!((st(&s).starts, st(&s).attempts), (n.try_into().unwrap(), 0));
+        }
+        assert!(s.begin_call(id, t(4)).unwrap());
+        let j = st(&s);
+        assert_eq!((j.starts, j.attempts), (1, 1));
+        assert!(j.last_error.is_some());
+        // A finished call (no counted outcome) clears the count.
+        s.end_call(id).unwrap();
+        assert_eq!(st(&s).starts, 0);
+        s.begin_call(id, t(5)).unwrap();
+        s.fail_job(id, "rejected", t(5)).unwrap();
+        assert_eq!((st(&s).starts, st(&s).attempts), (0, 2));
+        // Unfinished starts can give a job up like any attempt.
+        let mut now = 1000;
+        while !st(&s).dead {
+            s.begin_call(id, t(now)).unwrap();
+            now += 1;
+        }
+        let j = st(&s);
+        assert_eq!((j.attempts, j.has_payload), (JOB_ATTEMPTS, false));
+        assert!(
+            !s.begin_call(id, t(now)).unwrap(),
+            "a dead job isn't started"
         );
     }
 

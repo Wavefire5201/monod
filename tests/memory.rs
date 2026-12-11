@@ -782,3 +782,86 @@ async fn failing_local_call_is_not_an_attempt() {
     let j = jobs(&d);
     assert_eq!((j[0].attempts, j[0].last_error.clone()), (0, None));
 }
+
+/// Fix round 1: refused, 429, 5xx and timeouts aren't attempts; they back off from 60 s.
+#[tokio::test]
+async fn transport_errors_are_not_attempts() {
+    let cloud = Fake::start_seq(vec![Script::text(&["A nurse, nice."]), Script::status(503)]).await;
+    let llm = format!(
+        "[llm]\norder = [\"cloud\"]\n\n[llm.cloud]\nurl = \"{}\"\nmodel = \"luna\"\nslots = false\n",
+        cloud.base_url()
+    );
+    let d = spawn_two(&llm, &cloud);
+    tell_and_end(&d).await;
+    assert!(
+        until(Duration::from_secs(3), || jobs(&d)
+            .first()
+            .is_some_and(|j| j.transport_fails == 1))
+        .await
+    );
+    let j = &jobs(&d)[0];
+    assert_eq!((j.attempts, j.starts, j.done), (0, 0, None), "{j:?}");
+    assert_eq!(j.last_error.as_deref(), Some("status 503"));
+    assert!(j.has_payload && !j.dead);
+    let wait = j.next_try.unwrap().as_second() - jiff::Timestamp::now().as_second();
+    assert!((58..=60).contains(&wait), "{wait}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cloud.requests().len(), 2, "backing off");
+}
+
+/// Fix round 1: a write that kills monod every time is counted after 3 unfinished calls.
+#[tokio::test]
+async fn crash_loop_counts_an_attempt() {
+    let first = Fake::start_seq(vec![
+        Script::text(&["A nurse, nice."]),
+        Script::hang(Hang::AfterHeaders),
+    ])
+    .await;
+    let d = spawn_writer(TempDir::new().unwrap(), &first, WRITER);
+    let mut c = Client::connect(&d.sock()).await;
+    c.ask("c1", "my sister Mei is a nurse").await;
+    c.turn().await;
+    end(&mut c, "c1").await;
+    assert!(until(Duration::from_secs(3), || first.requests().len() == 2).await);
+    drop(c);
+    let mut dir = stop(d, "-KILL");
+    for _ in 0..2 {
+        let f = Fake::start(Script::hang(Hang::AfterHeaders)).await;
+        let d = spawn_writer(dir, &f, WRITER);
+        assert!(until(Duration::from_secs(3), || f.requests().len() == 1).await);
+        dir = stop(d, "-KILL");
+    }
+    let last = Fake::start(save_memory()).await;
+    let d = spawn_writer(dir, &last, WRITER);
+    assert!(until(Duration::from_secs(3), || facts(&d) == [NURSE]).await);
+    let j = &jobs(&d)[0];
+    assert!(j.done.is_some(), "{j:?}");
+    assert_eq!(j.attempts, 1, "three unfinished calls count one attempt");
+}
+
+/// Fix round 1: a job another process (monoctl) queued is found by the idle poll.
+#[tokio::test]
+async fn idle_poll_picks_up_jobs_from_another_process() {
+    let fake = Fake::start(save_memory()).await;
+    let d = spawn_writer(TempDir::new().unwrap(), &fake, WRITER);
+    // Let the writer find the queue empty and go idle.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut s = Store::open(&d.state_dir().join("memory.db")).unwrap();
+    let now = jiff::Timestamp::now();
+    let job = mono::memory::writer::Job {
+        source: mono::memory::writer::JobSource::Conversation,
+        conv: Some("elsewhere".into()),
+        started: now,
+        ended: now,
+        lines: vec![mono::memory::writer::Line {
+            role: mono::memory::writer::Role::User,
+            text: "my sister Mei is a nurse".into(),
+        }],
+    };
+    s.enqueue(&job, Some("conv:elsewhere:1"), now)
+        .unwrap()
+        .unwrap();
+    drop(s);
+    assert!(until(Duration::from_secs(3), || facts(&d) == [NURSE]).await);
+    assert_eq!(fake.requests().len(), 1);
+}

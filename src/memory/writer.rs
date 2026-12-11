@@ -1408,6 +1408,8 @@ enum Cut {
     Yielded,
     /// The call failed; with whether any event had arrived.
     Failed(LlmError, bool),
+    /// Not sent: the unfinished-call count gave the job up, or the store failed.
+    Unstarted,
 }
 
 /// One `save_memory` call on `provider`, bounded by [`CALL_TIMEOUT`]; returns the tool
@@ -1416,6 +1418,7 @@ enum Cut {
 async fn call(
     w: &WriterCtx,
     shutdown: &CancellationToken,
+    id: i64,
     provider: &str,
     slots: bool,
     body: Value,
@@ -1425,6 +1428,21 @@ async fn call(
     tokio::pin!(turn);
     if slots && w.state.turns_running.get() > 0 {
         return Err(Cut::Yielded);
+    }
+    // Counted before the request and never refunded, so a call that takes monod down
+    // with it is noticed after a restart (the crash-loop guard).
+    let now = Timestamp::now();
+    match w
+        .memory
+        .with_writer(move |s, _| s.begin_call(id, now))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return Err(Cut::Unstarted),
+        Err(e) => {
+            tracing::warn!(job = id, error = %e, "memory: starting a write failed");
+            return Err(Cut::Unstarted);
+        }
     }
     let (tx, mut rx) = mpsc::channel(32);
     let cancel = CancellationToken::new();
@@ -1472,6 +1490,21 @@ async fn call(
     }
 }
 
+/// Records a transport failure of job `id` (refused, 429, 5xx, timeout): backed off, never
+/// counted as an attempt.
+async fn transport(w: &WriterCtx, id: i64, provider: &str, err: String) -> Step {
+    tracing::info!(job = id, provider, error = %err, "memory write couldn't reach the model");
+    let now = Timestamp::now();
+    if let Err(e) = w
+        .memory
+        .with_writer(move |s, _| s.transport_fail(id, &err, now))
+        .await
+    {
+        tracing::warn!(job = id, error = %e, "memory: recording a transport failure failed");
+    }
+    Step::Failed
+}
+
 /// One writer call for job `id` on `provider`, then validate and apply. `fallback`: the
 /// provider is the first, `slots`, one and another follows it.
 async fn write(
@@ -1505,18 +1538,22 @@ async fn write(
         "tool_choice": "required",
         "max_tokens": WRITER_MAX_TOKENS,
     });
-    let (args, text) = match call(w, shutdown, provider, slots, body).await {
+    let (args, text) = match call(w, shutdown, id, provider, slots, body).await {
         Ok(reply) => reply,
         Err(Cut::Stop) => return Step::Stop,
         Err(Cut::Yielded) => {
             tracing::debug!(job = id, provider, "memory: write yields to a turn");
             return Step::Yielded;
         }
+        Err(Cut::Unstarted) => return Step::Failed,
         Err(Cut::Failed(e, false)) if fallback => {
             tracing::info!(job = id, provider, error = %reason(&e), "memory: local write failed; trying the next provider");
+            if let Err(e) = w.memory.with_writer(move |s, _| s.end_call(id)).await {
+                tracing::warn!(job = id, error = %e, "memory: recording a finished call failed");
+            }
             return Step::FirstDown;
         }
-        Err(Cut::Failed(e, _)) => return fail(w, id, provider, reason(&e)).await,
+        Err(Cut::Failed(e, _)) => return transport(w, id, provider, reason(&e)).await,
     };
     let valid = match parse_reply(args.as_deref(), &text).and_then(|o| validate(o, &input)) {
         Ok(v) => v,

@@ -713,3 +713,16 @@ async fn stream_on_uses_only_the_named_provider() {
         .await;
     assert_eq!(res, Err(LlmError::NoProvider));
 }
+
+/// Fix round 1: the writer's router shares the turn router's client and `/slots` flag.
+#[tokio::test]
+async fn shared_router_probes_into_the_same_flag() {
+    let l = Fake::start(Script::default().slots(busy())).await;
+    let r = router(local(&l), cpa(&l), 0);
+    let w = r.share();
+    assert_eq!(w.order(), r.order());
+    assert_eq!(r.slot_flag().get(), None);
+    assert_eq!(w.slot_state("local").await, mono::llm::SlotState::Busy);
+    assert_eq!(r.slot_flag().get(), Some(false));
+    assert!(std::rc::Rc::ptr_eq(&r.slot_flag(), &w.slot_flag()));
+}

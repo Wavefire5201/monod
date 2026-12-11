@@ -99,10 +99,8 @@ async fn run() -> ExitCode {
             .with_memory_count(memory.facts_count())
             .with_memory_state(memory.state()),
     );
-    let writer = match Client::new() {
-        Ok(c) => Rc::new(Router::new(c, state.config.llm.clone())),
-        Err(e) => return fail(&e),
-    };
+    // Same client (one connection pool) and `/slots` flag as the turns.
+    let writer = Rc::new(agent.router.share());
     let manager = Rc::new(ConversationManager::new(state.clone(), agent));
     let local = tokio::task::LocalSet::new();
     let stop_writer = tokio_util::sync::CancellationToken::new();

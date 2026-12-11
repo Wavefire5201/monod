@@ -55,6 +55,17 @@ impl Router {
         }
     }
 
+    /// A router over the same `[llm]` that shares this one's HTTP client (one connection
+    /// pool) and `/slots` flag, for the memory writer.
+    #[must_use]
+    pub fn share(&self) -> Router {
+        Router {
+            client: self.client.clone(),
+            cfg: self.cfg.clone(),
+            slot_free: Rc::clone(&self.slot_free),
+        }
+    }
+
     /// The last `/slots` probe's answer (`None` before the first), shared so `status` can
     /// report it without probing.
     #[must_use]
