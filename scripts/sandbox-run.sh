@@ -19,6 +19,7 @@ mkdir -p "$HOME/Documents/Mono" "$state/mono" "$cache/mono"
 mkdir -p -m 0700 "$rt/mono"
 
 props=()
+state_mode=""
 declare -A seen=()
 in_service=0
 while IFS= read -r line || [[ -n $line ]]; do
@@ -38,7 +39,7 @@ while IFS= read -r line || [[ -n $line ]]; do
   val="${val#"${val%%[![:space:]]*}"}"
   case $key in
     NoNewPrivileges | PrivateTmp | Protect* | Restrict* | LockPersonality | \
-      MemoryDenyWriteExecute | SystemCallArchitectures | ReadWritePaths | MemoryMax)
+      MemoryDenyWriteExecute | SystemCallArchitectures | ReadWritePaths | MemoryMax | Environment)
       val=${val//"%t"/"$rt"}
       val=${val//"%S"/"$state"}
       val=${val//"%C"/"$cache"}
@@ -46,14 +47,18 @@ while IFS= read -r line || [[ -n $line ]]; do
       props+=(-p "$key=$val")
       seen[$key]=1
       ;;
+    StateDirectoryMode) state_mode=$val ;;
     Private* | System* | ReadOnlyPaths | InaccessiblePaths | CapabilityBoundingSet)
       echo "sandbox-run: warning: unit line '$key=' is not applied; teach this script" >&2
       ;;
   esac
 done <"$unit"
 
+# Like systemd at every start: StateDirectoryMode resets the state dir's mode.
+if [[ -n $state_mode ]]; then chmod "$state_mode" "$state/mono"; fi
+
 missing=()
-for k in ProtectSystem ProtectHome MemoryDenyWriteExecute MemoryMax ReadWritePaths; do
+for k in ProtectSystem ProtectHome MemoryDenyWriteExecute MemoryMax ReadWritePaths Environment; do
   [[ -n ${seen[$k]:-} ]] || missing+=("$k")
 done
 if ((${#missing[@]})); then
