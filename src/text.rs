@@ -1,7 +1,7 @@
 //! Text helpers: markdown stripping for spoken replies and sanitising of outside text.
 
 /// Strips the markdown models slip into: `**`/`__` emphasis, leading `#`/`-`/`*`/`•`/`1.`
-/// markers and backticks. Ports hermes-wake's `plain`.
+/// markers and backticks.
 #[must_use]
 pub fn plain(s: &str) -> String {
     let unemphasised = strip_emphasis(s);

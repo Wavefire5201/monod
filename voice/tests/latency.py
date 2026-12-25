@@ -1,10 +1,10 @@
 """Where the time goes in a voice turn: a clip with the wake phrase (default "Hey Mono") and a question is played in real time,
 and every engine event is stamped relative to the moment the speech ended. Needs hex and the network.
 Run: .venv/bin/python tests/latency.py [clip ...]   (clips: lat_ask_mono lat_fast_mono; with --wake hermes: lat_ask lat_fast)"""
+
 import io
 import json
 import sys
-import threading
 import time
 import wave
 from pathlib import Path
@@ -53,7 +53,7 @@ def run(argv, name):
     t0 = time.monotonic()
     try:
         for i in range(0, len(audio), engine.BLOCK):
-            eng.feed(audio[i:i + engine.BLOCK])
+            eng.feed(audio[i : i + engine.BLOCK])
             time.sleep(max(0, t0 + (i + engine.BLOCK) / engine.SR - time.monotonic()))
             ended = [t for t, e in out.events if e["type"] in ("reply_end", "reply_error")]
             spoke = not eng.speaker or any(e["type"] == "speaking" for _, e in out.events)
@@ -65,7 +65,10 @@ def run(argv, name):
         sys.stdout = real
     end = t0 + speech_end
     seen = set()
-    print(f"{name}  (brain {eng.brain_label})" + (f"  voice error: {eng.speaker.error}" if eng.speaker and eng.speaker.error else ""))
+    print(
+        f"{name}  (brain {eng.brain_label})"
+        + (f"  voice error: {eng.speaker.error}" if eng.speaker and eng.speaker.error else "")
+    )
     for t, e in out.events:
         k = e["type"] if e["type"] != "state" else "state:" + e["state"]
         if k in seen or k in ("level", "partial"):
@@ -77,11 +80,14 @@ def run(argv, name):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    sfx = "" if "--wake" in args and args[args.index("--wake") + 1] == "hermes" else "_mono"  # "Hey Hermes" clips: --wake hermes
+    sfx = (
+        "" if "--wake" in args and args[args.index("--wake") + 1] == "hermes" else "_mono"
+    )  # "Hey Hermes" clips: --wake hermes
     clips = [a for a in args if a.startswith("lat_")] or [f"lat_ask{sfx}", f"lat_fast{sfx}"]
     flags = [a for a in args if not a.startswith("lat_")]
     if "--voice-device" not in flags:  # time the voice without playing it
         import tempfile
-        flags += ["--voice-device", f"file:{tempfile.mkdtemp(prefix='hermes-voice-')}/reply"]
+
+        flags += ["--voice-device", f"file:{tempfile.mkdtemp(prefix='mono-voice-')}/reply"]
     for c in clips:
         run(flags, c)

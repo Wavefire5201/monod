@@ -34,16 +34,25 @@ def stream(text, first=True):
     return got + speech.segments(text[used:], True, first and not got)[0]
 
 
-check("first segment ends at a comma", stream("Mount Everest is the tallest mountain, at about 8.8 km. Yes.")
-      == ["Mount Everest is the tallest mountain,", "at about 8.8 km.", "Yes."])
-check("abbreviations and decimals stay whole", stream("Dr. Smith measured 3.5 metres. Done.", first=False)
-      == ["Dr. Smith measured 3.5 metres.", "Done."])
+check(
+    "first segment ends at a comma",
+    stream("Mount Everest is the tallest mountain, at about 8.8 km. Yes.")
+    == ["Mount Everest is the tallest mountain,", "at about 8.8 km.", "Yes."],
+)
+check(
+    "abbreviations and decimals stay whole",
+    stream("Dr. Smith measured 3.5 metres. Done.", first=False) == ["Dr. Smith measured 3.5 metres.", "Done."],
+)
 check("short opener isn't cut", stream("Sure, done.") == ["Sure, done."])
-check("speakable", speech.speakable("**Timer** set for Dec 12, 50% & on.") == "Timer set for December 12, 50 percent and on.")
+check(
+    "speakable",
+    speech.speakable("**Timer** set for Dec 12, 50% & on.") == "Timer set for December 12, 50 percent and on.",
+)
 
 
 class Sink:
     """Plays at real-time pace into a list."""
+
     writes = []
 
     def __init__(self, rate, device):
@@ -98,6 +107,7 @@ class FakeChat:
                 on_delta(self.reply[:i])
                 time.sleep(0.03)
             on_done(self.reply)
+
         threading.Thread(target=run, daemon=True).start()
 
 
@@ -127,7 +137,7 @@ def run(reply, audio=None, seconds=20.0, until=None):
         if audio is not None and pos is None and any(k == "speaking" for _, k, _ in events):
             pos = 0
         if pos is not None and pos < len(audio):
-            block, pos = audio[pos:pos + engine.BLOCK], pos + engine.BLOCK
+            block, pos = audio[pos : pos + engine.BLOCK], pos + engine.BLOCK
         eng.feed(block)
         time.sleep(engine.BLOCK / engine.SR)
         if until and until(eng, events):
@@ -137,34 +147,53 @@ def run(reply, audio=None, seconds=20.0, until=None):
 
 
 Sink.writes.clear()
-eng, ev = run("Mount Everest is the tallest mountain above sea level. It is on the border of Nepal and China.",
-              until=lambda e, ev: e.mode == "followup")
+eng, ev = run(
+    "Mount Everest is the tallest mountain above sea level. It is on the border of Nepal and China.",
+    until=lambda e, ev: e.mode == "followup",
+)
 last_audio = Sink.writes[-1][0] if Sink.writes else 0
 opened = next((t for t, k, d in ev if k == "state" and d.get("state") == "followup"), None)
-check("follow-up opens after the last word", opened is not None and opened >= last_audio - 0.05,
-      f"opened {opened and opened - last_audio:+.2f} s vs last audio")
+check(
+    "follow-up opens after the last word",
+    opened is not None and opened >= last_audio - 0.05,
+    f"opened {opened and opened - last_audio:+.2f} s vs last audio",
+)
 
 states = [(k, d.get("state")) for _, k, d in ev if k in ("reply_end", "state")]
 names = [x[1] or x[0] for x in states]
-check("ring is held while speaking, then counts down",
-      "reply_end" in names and "followup_pending" in names and names.count("followup") == 1
-      and names.index("reply_end") < names.index("followup_pending") < names.index("followup"), names)
+check(
+    "ring is held while speaking, then counts down",
+    "reply_end" in names
+    and "followup_pending" in names
+    and names.count("followup") == 1
+    and names.index("reply_end") < names.index("followup_pending") < names.index("followup"),
+    names,
+)
 pend = next((t for t, k, d in ev if k == "state" and d.get("state") == "followup_pending"), None)
-check("held ring appears before the voice ends", pend is not None and opened is not None and pend < opened - 0.5,
-      f"pending {pend and opened and opened - pend:.2f} s before followup")
+check(
+    "held ring appears before the voice ends",
+    pend is not None and opened is not None and pend < opened - 0.5,
+    f"pending {pend and opened and opened - pend:.2f} s before followup",
+)
 
 # Its own words through the mic (no echo cancellation) must not count as "Hey Mono".
 mount = load("neg_chat")
 eng, ev = run("Sure. " + "That's a fun question to think about. " * 4, audio=mount, seconds=10)
-check("other speech while it talks doesn't interrupt", not eng.chat.stopped,
-      f"mode {eng.mode}")
+check("other speech while it talks doesn't interrupt", not eng.chat.stopped, f"mode {eng.mode}")
 
-eng, ev = run("Here is a long answer. " * 12, audio=load("pos_mono"), seconds=14,
-              until=lambda e, ev: any(k == "final" for _, k, _ in ev))
+eng, ev = run(
+    "Here is a long answer. " * 12,
+    audio=load("pos_mono"),
+    seconds=14,
+    until=lambda e, ev: any(k == "final" for _, k, _ in ev),
+)
 kinds = [k for _, k, _ in ev]
 final = next((d.get("text") for _, k, d in ev if k == "final"), None)
-check("\"Hey Mono\" over the reply interrupts", eng.chat.stopped and "listen" in kinds and final
-      and "call mom" in final.lower(), f"kinds {kinds[-8:]}, final {final!r}")
+check(
+    '"Hey Mono" over the reply interrupts',
+    eng.chat.stopped and "listen" in kinds and final and "call mom" in final.lower(),
+    f"kinds {kinds[-8:]}, final {final!r}",
+)
 
 print("PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

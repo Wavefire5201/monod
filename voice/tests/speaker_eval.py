@@ -17,12 +17,12 @@ at either floor, voiced only 0% (titanet 35%/0%, campplus 15%/5%).
 Per model: the threshold where the pooled user rejects are <= 2%, user rejects there (odd / upos), impostor accepts
 (pooled and per set), median ms per embedding. Nothing per clip is printed or stored.
 Run: .venv/bin/python tests/speaker_eval.py [model ...]"""
+
 import os
 import sys
 import tempfile
 import threading
 import time
-import wave
 from pathlib import Path
 
 import numpy as np
@@ -30,12 +30,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import speaker  # noqa: E402
 from wake_eval import load  # noqa: E402
 
-DATA = Path(os.environ.get("HERMES_EVAL", Path.home() / ".cache/hermes-wake-eval"))
+import speaker  # noqa: E402
+
+DATA = Path(os.environ.get("MONO_EVAL", Path.home() / ".cache/mono-voice-eval"))
 HEX = Path.home() / ".local/share/hex/history-audio"
-PHONON = Path.home() / ".cache/hermes-wake-tts-samples/phonon"
+PHONON = Path.home() / ".cache/mono-tts-samples/phonon"
 SR = 16000
 
 
@@ -43,16 +44,17 @@ def trim(x, sec):
     """Drop leading silence (20 ms frames under 10% of the loudest), keep `sec` seconds."""
     n = len(x) // 320
     if n == 0:
-        return x[:int(sec * SR)]
-    rms = np.sqrt((x[:n * 320].reshape(n, 320) ** 2).mean(1))
+        return x[: int(sec * SR)]
+    rms = np.sqrt((x[: n * 320].reshape(n, 320) ** 2).mean(1))
     i = int(np.argmax(rms > 0.1 * rms.max()))
-    return x[max(0, i - 5) * 320:][:int(sec * SR)]
+    return x[max(0, i - 5) * 320 :][: int(sec * SR)]
 
 
 def render_mono():
     """'Hey Mono' in Phonon's voices through speech.Speaker(sink=FileSink); [] if ptts isn't usable."""
     try:
         import speech
+
         out = []
         with tempfile.TemporaryDirectory() as d:
             for voice in ("Hadley", "Delia", "Maeve", "Miles"):
@@ -76,7 +78,7 @@ def render_mono():
 def collect():
     num = lambda p: int(p.stem)  # noqa: E731
     hexc = sorted(HEX.glob("*.wav"), key=num)
-    enroll = [load(p)[:10 * SR] for p in hexc if num(p) % 2 == 0]
+    enroll = [load(p)[: 10 * SR] for p in hexc if num(p) % 2 == 0]
     odd = [trim(load(p), 2) for p in hexc if num(p) % 2]
     upos = [trim(load(p), 1.5) for p in sorted((DATA / "user/pos").glob("*.wav"))]
     mono = [trim(load(p), 1.5) for p in sorted((DATA / "data/mono/pos").glob("*.wav"))[:300]]
@@ -84,8 +86,12 @@ def collect():
     ph = [(p.stem.split("-")[0].lower(), trim(load(p), 1.5)) for p in sorted(PHONON.glob("*.wav"))]
     ph += [(n, trim(x, 1.5)) for n, x in render_mono()]
     replies = {"hadley": [x for n, x in ph if n == "hadley"], "phonon": [x for _, x in ph]}
-    return enroll, {"odd": odd, "upos": upos}, {
-        "synth": mono, "libri": libri, "phonon": [x for _, x in ph], "hadley": [x for n, x in ph if n == "hadley"]}, replies
+    return (
+        enroll,
+        {"odd": odd, "upos": upos},
+        {"synth": mono, "libri": libri, "phonon": [x for _, x in ph], "hadley": [x for n, x in ph if n == "hadley"]},
+        replies,
+    )
 
 
 def overlap(user, replies, db, rng):
@@ -96,7 +102,7 @@ def overlap(user, replies, db, rng):
     rms = lambda x: float(np.sqrt(np.mean(speaker.voiced(x) ** 2))) + 1e-9  # noqa: E731
     out = []
     for u in user:
-        r = ref[int(rng.integers(0, len(ref) - 8 * SR)):][:len(u)]
+        r = ref[int(rng.integers(0, len(ref) - 8 * SR)) :][: len(u)]
         out.append(u + r * (rms(u) * 10 ** (db / 20) / rms(r)))
     return out
 
@@ -112,8 +118,10 @@ def padded(user, db, rng):
 
 def main(models):
     enroll, user, other, replies = collect()
-    print(f"enrol {len(enroll)} dictations; user odd {len(user['odd'])} upos {len(user['upos'])}; other "
-          + " ".join(f"{k} {len(v)}" for k, v in other.items()))
+    print(
+        f"enrol {len(enroll)} dictations; user odd {len(user['odd'])} upos {len(user['upos'])}; other "
+        + " ".join(f"{k} {len(v)}" for k, v in other.items())
+    )
     for m in models:
         with tempfile.TemporaryDirectory() as d:
             sc = speaker.SpeakerCheck(model=m, path=Path(d) / "vp.npz")
@@ -132,6 +140,7 @@ def main(models):
                     if s is not None:
                         out.append(s)
                 return np.array(out)
+
             u = {k: sco(v) for k, v in user.items()}
             o = {k: sco(v) for k, v in other.items() if v}
             h = int(speaker.HEAD_S * SR)
@@ -140,28 +149,41 @@ def main(models):
                 for db in (-20, -12, -6, 0):
                     xs = overlap(user["upos"], rs, db, np.random.default_rng(7))
                     mixed[f"barge-in, reply {src} {db:+d} dB under the clip"] = (
-                        [sc._cosine(x) for x in xs], [sc.score(x) for x in xs])
+                        [sc._cosine(x) for x in xs],
+                        [sc.score(x) for x in xs],
+                    )
             for db in (-50, -35):
                 xs = padded(user["upos"], db, np.random.default_rng(7))
                 mixed[f"follow-up padding, noise floor {db} dB"] = (
-                    [sc._cosine(x[:h]) for x in xs], [sc.check(x, tail=False)[1] for x in xs])
+                    [sc._cosine(x[:h]) for x in xs],
+                    [sc.check(x, tail=False)[1] for x in xs],
+                )
         pool = np.sort(np.concatenate(list(u.values())))
         t = pool[int(0.02 * len(pool))]  # at most 2% of pooled user scores fall below
         t = np.floor(t * 100) / 100  # round down: favour the user
         rej = {k: float((v < t).mean()) for k, v in u.items()}
         allo = np.concatenate([o[k] for k in ("synth", "libri", "phonon")])
         acc = {k: float((v >= t).mean()) for k, v in o.items()}
-        print(f"{m:10s} thr {t:.2f}  user rejects odd {rej['odd']:.1%} upos {rej['upos']:.1%}  "
-              f"impostor accepts {(allo >= t).mean():.1%} ("
-              + " ".join(f"{k} {a:.1%}" for k, a in acc.items()) + f")  median {np.median(ms):.1f} ms (first call {cold:.0f})")
-        tm = speaker.DEFAULT_THRESHOLD if m == speaker.DEFAULT_MODEL else t  # the shipped threshold for the shipped model
+        print(
+            f"{m:10s} thr {t:.2f}  user rejects odd {rej['odd']:.1%} upos {rej['upos']:.1%}  "
+            f"impostor accepts {(allo >= t).mean():.1%} ("
+            + " ".join(f"{k} {a:.1%}" for k, a in acc.items())
+            + f")  median {np.median(ms):.1f} ms (first call {cold:.0f})"
+        )
+        tm = (
+            speaker.DEFAULT_THRESHOLD if m == speaker.DEFAULT_MODEL else t
+        )  # the shipped threshold for the shipped model
         if tm != t:
-            print(f"{'':10s} at the shipped threshold {tm:.2f}: user rejects odd {float((u['odd'] < tm).mean()):.1%} "
-                  f"upos {float((u['upos'] < tm).mean()):.1%}  impostor accepts {(allo >= tm).mean():.1%}")
+            print(
+                f"{'':10s} at the shipped threshold {tm:.2f}: user rejects odd {float((u['odd'] < tm).mean()):.1%} "
+                f"upos {float((u['upos'] < tm).mean()):.1%}  impostor accepts {(allo >= tm).mean():.1%}"
+            )
         for cond, (raw, vo) in mixed.items():
             r = lambda v: v is not None and v < tm  # noqa: E731
-            print(f"{'':10s} {cond}: user rejected  untrimmed {sum(map(r, raw)) / len(raw):.0%}  "
-                  f"voiced only {sum(map(r, vo)) / len(vo):.0%}")
+            print(
+                f"{'':10s} {cond}: user rejected  untrimmed {sum(map(r, raw)) / len(raw):.0%}  "
+                f"voiced only {sum(map(r, vo)) / len(vo):.0%}"
+            )
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """What hex transcribes the user's "Hey/Okay Mono" clips as: frequency of the first three words, and the clips
-find_wake misses. Reads $HERMES_EVAL/user/{pos,req}/*.wav (whatever exists). Needs the hex service.
+find_wake misses. Reads $MONO_EVAL/user/{pos,req}/*.wav (whatever exists). Needs the hex service.
 Run: .venv/bin/python tests/wake_spellings.py"""
+
 import collections
 import os
 import re
@@ -9,10 +10,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import wake  # noqa: E402
 from wake_eval import hex_tx, load  # noqa: E402
 
-USER = Path(os.environ.get("HERMES_EVAL", Path.home() / ".cache/hermes-wake-eval")) / "user"
+import wake  # noqa: E402
+
+USER = Path(os.environ.get("MONO_EVAL", Path.home() / ".cache/mono-voice-eval")) / "user"
 MAX_MISSES = 1  # of 20 clips (~95%)
 
 clips = [p for d in ("pos", "req") for p in sorted((USER / d).glob("*.wav"))]

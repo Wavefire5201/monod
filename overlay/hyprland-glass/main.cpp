@@ -1,10 +1,10 @@
-// hermes-glass: draws hermes-wake's liquid glass inside Hyprland, where the clean screen under the overlay
-// is available every frame. The overlay (namespace "hermes-wake-glass") sends the shape parameters over a
+// mono-glass: draws mono-overlay's liquid glass inside Hyprland, where the clean screen under the overlay
+// is available every frame. The overlay (namespace "mono-overlay-glass") sends the shape parameters over a
 // unix socket; just before Hyprland draws that layer, this copies the screen region under the cards,
 // blurs it, and draws the glass shader there. The overlay's own text then lands on top.
 //
 // Protocol, one line per frame: "G <54 floats>\n" (see PARAM below) or "OFF\n".
-// Socket: $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hermes-glass.sock
+// Socket: $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/mono-glass.sock
 #define WLR_USE_UNSTABLE
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
@@ -33,7 +33,7 @@ using namespace Render::GL;
 
 static HANDLE         PHANDLE = nullptr;
 static CFunctionHook* g_hook  = nullptr;
-static const char*    NAMESPACE = "hermes-wake-glass";
+static const char*    NAMESPACE = "mono-overlay-glass";
 
 // Parameter layout, all layer-local logical pixels unless noted.
 enum PARAM : int {
@@ -89,7 +89,7 @@ static struct {
 
 static void freeTargets() {
     if (G.t[0].fbo)
-        LOG(Log::INFO, "[hermes-glass] freeing textures");
+        LOG(Log::INFO, "[mono-glass] freeing textures");
     for (auto& t : G.t) {
         if (t.fbo) {
             glDeleteFramebuffers(1, &t.fbo);
@@ -114,7 +114,7 @@ static bool ensureTarget(STarget& t, int w, int h) {
     // grow in 64 px steps so an animating card doesn't reallocate every frame
     t.aw = std::max(t.aw, (w + 63) / 64 * 64);
     t.ah = std::max(t.ah, (h + 63) / 64 * 64);
-    LOG(Log::INFO, "[hermes-glass] texture {}x{}", t.aw, t.ah);
+    LOG(Log::INFO, "[mono-glass] texture {}x{}", t.aw, t.ah);
     glGenTextures(1, &t.tex);
     glBindTexture(GL_TEXTURE_2D, t.tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.aw, t.ah, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -142,7 +142,7 @@ static bool initGL() {
     G.glass = makeShared<CShader>();
     G.blur  = makeShared<CShader>();
     if (!G.glass->createProgram(QUAD_VERT, GLASS_FRAG, true) || !G.blur->createProgram(QUAD_VERT, BLUR_FRAG, true)) {
-        HyprlandAPI::addNotification(PHANDLE, "[hermes-glass] shader compile failed, see the Hyprland log", CHyprColor{1.0, 0.3, 0.3, 1.0}, 8000);
+        HyprlandAPI::addNotification(PHANDLE, "[mono-glass] shader compile failed, see the Hyprland log", CHyprColor{1.0, 0.3, 0.3, 1.0}, 8000);
         return false;
     }
 
@@ -336,7 +336,7 @@ class CGlassElement : public IPassElement {
         return CBox{m_origin.x + S.p[P_BOX], m_origin.y + S.p[P_BOX + 1], S.p[P_BOX + 2], S.p[P_BOX + 3]};
     }
     const char* passName() override {
-        return "CHermesGlassElement";
+        return "CGlassElement";
     }
     ePassElementType type() override {
         return EK_CUSTOM;
@@ -474,7 +474,7 @@ static bool openSocket() {
     const char* sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
     if (!rt || !sig)
         return false;
-    S.path = std::string(rt) + "/hypr/" + sig + "/hermes-glass.sock";
+    S.path = std::string(rt) + "/hypr/" + sig + "/mono-glass.sock";
 
     sockaddr_un addr = {.sun_family = AF_UNIX};
     if (S.path.size() >= sizeof(addr.sun_path))
@@ -501,7 +501,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     // The hash covers Hyprland's commit and its libraries' minor versions. A mismatch usually means either
     // Hyprland was updated after this session started (log out and in) or the build is stale (make -C plugin).
     if (std::string(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash())
-        throw std::runtime_error(std::format("[hermes-glass] version mismatch: running {}, built for {}. If Hyprland was updated since login, log out and back "
+        throw std::runtime_error(std::format("[mono-glass] version mismatch: running {}, built for {}. If Hyprland was updated since login, log out and back "
                                              "in; otherwise rebuild with make -C plugin",
                                              __hyprland_api_get_hash(), __hyprland_api_get_client_hash()));
 
@@ -512,20 +512,20 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         break;
     }
     if (!g_hook || !g_hook->hook())
-        throw std::runtime_error("[hermes-glass] could not hook IHyprRenderer::renderLayer");
+        throw std::runtime_error("[mono-glass] could not hook IHyprRenderer::renderLayer");
 
     if (!openSocket())
-        throw std::runtime_error("[hermes-glass] could not open its socket");
+        throw std::runtime_error("[mono-glass] could not open its socket");
 
-    // `hyprctl hermes-glass`: is it drawing, and what it holds
-    HyprlandAPI::registerHyprCtlCommand(PHANDLE, IPC::Socket1::SCommand{.name = "hermes-glass", .handler = [](const IPC::Socket1::SRequest&) {
+    // `hyprctl mono-glass`: is it drawing, and what it holds
+    HyprlandAPI::registerHyprCtlCommand(PHANDLE, IPC::Socket1::SCommand{.name = "mono-glass", .handler = [](const IPC::Socket1::SRequest&) {
         size_t bytes = 0;
         for (const auto& t : G.t)
             bytes += sc<size_t>(t.aw) * t.ah * 4;
         return IPC::Socket1::SResponse{std::format("on: {}\nclient: {}\ntextures: {:.1f} MiB\n", S.on, S.clientFd >= 0, bytes / 1048576.0)};
     }});
 
-    return {"hermes-glass", "Live liquid glass for the hermes-wake overlay", "hermes-wake", "0.1"};
+    return {"mono-glass", "Live liquid glass for the mono-overlay overlay", "mono-overlay", "0.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

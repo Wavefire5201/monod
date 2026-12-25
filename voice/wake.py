@@ -32,7 +32,9 @@ BREAK = r"(?:^|[.!?,;:]\s*|\s-\s*)"  # the start, or a sentence/clause break the
 END = r"(?=$|[\s.,!?;:'-])"
 EXACT = r"herm[eè]s"  # the word itself counts as a sentence's first or second word ("Yo" often comes out "You")
 # Near-misses the recognizer makes of a quick "Hermes"; only count after "hey"/"okay"/...
-FUZZY = r"herm(?:ie|y|ee|i|u)?[sz]|herm(?:y|ie|e)'s|her\s?mees|her\s?me'?s|harmes|herpes|hurries|herbie'?s|herbies|hermease"
+FUZZY = (
+    r"herm(?:ie|y|ee|i|u)?[sz]|herm(?:y|ie|e)'s|her\s?mees|her\s?me'?s|harmes|herpes|hurries|herbie'?s|herbies|hermease"
+)
 # hex's spellings of "mono" (tests/wake_spellings.py); "mano"/"manu" were seen once each (short of the two-sightings
 # rule), kept because the speaker gate covers other voices saying them. No "-" boundary ("mono-phonic"),
 # and "mono audio", "Manu's", "mano a mano", "mono tasking" (hex drops the hyphen) are ordinary phrases.
@@ -45,7 +47,7 @@ MONO_END = r"(?=$|[\s.,!?;:'])(?!\s+audio\b|'s\b|\s+a\s+mano\b|\s+task(?:ing)?\b
 class Phrase:
     name: str
     strict: tuple  # fire on their own (used only when no transcriber answers)
-    loose: tuple   # candidates for confirmation
+    loose: tuple  # candidates for confirmation
     regex: re.Pattern  # the phrase in a transcript; group "lead"/"lead2" is the lead word
     prefix: re.Pattern  # leading phrase to drop from a follow-up turn's transcript
     ready: tuple  # phrases announced in the "ready" event
@@ -58,18 +60,30 @@ PHRASES = {
         ("hey hermes#0.01", "ok hermes#0.01", "hermes#0.01", "hermies#0.01", "hermez#0.01", "her mees#0.01"),
         re.compile(
             rf"{BREAK}(?:(?:(?P<lead>[\w']+)[\s,]+)?(?P<word>{EXACT})|(?P<lead2>{LEAD})[\s,]+(?P<fuzzy>{FUZZY}))"
-            rf"{END}", re.I),
+            rf"{END}",
+            re.I,
+        ),
         re.compile(r"^\s*((hey|ok|okay|hi)[\s,]+)?hermes\b[\s,.!?]*", re.I),
-        ("hey hermes", "ok hermes", "hermes")),
+        ("hey hermes", "ok hermes", "hermes"),
+    ),
     "mono": Phrase(
         "mono",
         ("hey mono", "ok mono"),
-        ("hey mono#0.01", "ok mono#0.01", "hey moe no#0.01", "hey mo no#0.01", "hey mano#0.01", "ok mano#0.01",
-         "hey manu#0.01", "ok manu#0.01"),
+        (
+            "hey mono#0.01",
+            "ok mono#0.01",
+            "hey moe no#0.01",
+            "hey mo no#0.01",
+            "hey mano#0.01",
+            "ok mano#0.01",
+            "hey manu#0.01",
+            "ok manu#0.01",
+        ),
         # always behind a lead word: bare "mono" is an ordinary word
         re.compile(rf"{BREAK}(?P<lead>{MONO_LEAD})[\s,.!?]+(?P<word>{MONO}){MONO_END}", re.I),
         re.compile(rf"^\s*(?:{MONO_LEAD})[\s,.!?]+(?:{MONO})\b[\s,.!?]*", re.I),
-        ("hey mono", "ok mono")),
+        ("hey mono", "ok mono"),
+    ),
 }
 
 
@@ -83,7 +97,7 @@ def strip_wake(text, phrase=PHRASES["hermes"]):
     m = find_wake(text, phrase)
     if not m:
         return text.strip()
-    return re.sub(r"^[\s.,!?;:-]+", "", text[m.end():]).strip()
+    return re.sub(r"^[\s.,!?;:-]+", "", text[m.end() :]).strip()
 
 
 def label(m, phrase=PHRASES["hermes"]):
@@ -105,15 +119,20 @@ def keywords_text(phrases, boost, threshold):
 
 
 def make_kws(phrases, boost=2.0, threshold=0.2, paths=16):
-    kw_file = Path(tempfile.gettempdir()) / f"hermes-wake-{os.getpid()}-{paths}.keywords"
+    kw_file = Path(tempfile.gettempdir()) / f"mono-voice-{os.getpid()}-{paths}.keywords"
     kw_file.write_text(keywords_text(phrases, boost, threshold) + "\n")
     return sherpa_onnx.KeywordSpotter(
         tokens=str(KWS_DIR / "tokens.txt"),
         encoder=str(KWS_DIR / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
         decoder=str(KWS_DIR / "decoder-epoch-12-avg-2-chunk-16-left-64.onnx"),
         joiner=str(KWS_DIR / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-        keywords_file=str(kw_file), num_threads=1, max_active_paths=paths,
-        keywords_score=boost, keywords_threshold=threshold, num_trailing_blanks=1)
+        keywords_file=str(kw_file),
+        num_threads=1,
+        max_active_paths=paths,
+        keywords_score=boost,
+        keywords_threshold=threshold,
+        num_trailing_blanks=1,
+    )
 
 
 def make_vad(min_silence=0.1):
@@ -129,19 +148,19 @@ def make_vad(min_silence=0.1):
 
 @dataclass
 class Wake:
-    keyword: str       # hey_hermes, ok_hermes, hermes, ...
+    keyword: str  # hey_hermes, ok_hermes, hermes, ...
     audio: np.ndarray  # the speech so far, from the start of the stretch that held the wake phrase
-    text: str          # its transcript ("" when the spotter decided alone)
-    how: str           # "kws", "speech" (a VAD checkpoint), or "strict" (no transcriber)
+    text: str  # its transcript ("" when the spotter decided alone)
+    how: str  # "kws", "speech" (a VAD checkpoint), or "strict" (no transcriber)
 
 
 class WakeDetector:
     """feed(block) → Wake or None. transcribe(samples) → text, or None when it can't answer right now."""
 
     CHECKS = (0.6, 1.1, 1.7, 2.4, 3.2)  # s of speech in a stretch at which to look for the wake phrase
-    PREROLL = 0.5   # s before the VAD noticed speech that belong to it
-    KEEP = 8.0      # s of audio kept
-    WINDOW = 5.0    # s at most sent to the recognizer
+    PREROLL = 0.5  # s before the VAD noticed speech that belong to it
+    KEEP = 8.0  # s of audio kept
+    WINDOW = 5.0  # s at most sent to the recognizer
 
     def __init__(self, transcribe, vad=None, phrase=PHRASES["hermes"]):
         """vad: a make_vad() to share (the engine's; the detector only runs while the engine is idle)."""
@@ -158,10 +177,10 @@ class WakeDetector:
         self.ss = self.kws.create_stream()
         self.vad.reset()
         self.buf = collections.deque()
-        self.n = 0          # samples fed so far
-        self.kept = 0       # samples in buf
-        self.onset = None   # sample index where the current stretch of speech began
-        self.speech = 0.0   # s of speech in it
+        self.n = 0  # samples fed so far
+        self.kept = 0  # samples in buf
+        self.onset = None  # sample index where the current stretch of speech began
+        self.speech = 0.0  # s of speech in it
         self.quiet = 0.0
         self.next_check = 0
         self.checked_at = -1  # self.n at the last transcription
@@ -169,7 +188,7 @@ class WakeDetector:
 
     def audio_since(self, start):
         x = np.concatenate(self.buf) if self.buf else np.zeros(0, np.float32)
-        return x[max(0, len(x) - (self.n - start)):]
+        return x[max(0, len(x) - (self.n - start)) :]
 
     def _spot(self, kws, s, block):
         s.accept_waveform(SR, block)

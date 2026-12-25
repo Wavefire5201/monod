@@ -216,7 +216,7 @@ struct Pending {
     next: i64,
 }
 
-/// "10 minutes", "1 hour and 30 minutes" (as hermes-wake's `spoken_time`).
+/// "10 minutes", "1 hour and 30 minutes".
 fn spoken_duration(secs: u32) -> String {
     let parts = [
         (secs / 3600, "hour"),

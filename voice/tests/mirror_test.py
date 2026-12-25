@@ -1,5 +1,6 @@
 """TV mirror gating: with --mirror-when screen-off, a conversation reaches the TV only while every desktop
 monitor is asleep. Run: .venv/bin/python tests/mirror_test.py"""
+
 import contextlib
 import io
 import json
@@ -39,19 +40,38 @@ def check(name, got, want):
     print(("ok   " if ok else "FAIL ") + name + ("" if ok else f"\n     got  {got}\n     want {want}"))
 
 
-convo = [("ready", {}), ("wake", {"keyword": "hey_hermes"}), ("level", {"rms": 0.02}), ("level", {"rms": 0.03}),
-         ("partial", {"text": "hi"}), ("final", {"text": "hi", "cancelled": False}), ("reply_end", {"text": "Hello."}),
-         ("state", {"state": "followup", "window": 6}), ("end", {}), ("state", {"state": "idle"})]
+convo = [
+    ("ready", {}),
+    ("wake", {"keyword": "hey_hermes"}),
+    ("level", {"rms": 0.02}),
+    ("level", {"rms": 0.03}),
+    ("partial", {"text": "hi"}),
+    ("final", {"text": "hi", "cancelled": False}),
+    ("reply_end", {"text": "Hello."}),
+    ("state", {"state": "followup", "window": 6}),
+    ("end", {}),
+    ("state", {"state": "idle"}),
+]
 
 check("screen on: nothing but ready", run([False], convo), ["ready"])
-check("screen off: the conversation, levels throttled, nothing after end",
-      run([True], convo), ["ready", "wake", "level", "partial", "final", "reply_end", "state", "end"])
+check(
+    "screen off: the conversation, levels throttled, nothing after end",
+    run([True], convo),
+    ["ready", "wake", "level", "partial", "final", "reply_end", "state", "end"],
+)
 check("always: mirrors with the screen on", run([False], convo, when="always")[:3], ["ready", "wake", "level"])
 
-turn2 = [("wake", {"keyword": "hey_hermes"}), ("reply_end", {"text": "One."}), ("listen", {}),
-         ("partial", {"text": "two"}), ("end", {})]
+turn2 = [
+    ("wake", {"keyword": "hey_hermes"}),
+    ("reply_end", {"text": "One."}),
+    ("listen", {}),
+    ("partial", {"text": "two"}),
+    ("end", {}),
+]
 check("screen wakes mid-conversation: the TV is told it ended", run([True, False], turn2), ["wake", "reply_end", "end"])
-check("screen sleeps mid-conversation: the TV joins at that turn", run([False, True], turn2), ["listen", "partial", "end"])
+check(
+    "screen sleeps mid-conversation: the TV joins at that turn", run([False, True], turn2), ["listen", "partial", "end"]
+)
 
 
 engine.screens_off = real_screens_off

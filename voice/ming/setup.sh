@@ -2,8 +2,8 @@
 # One-time setup for the offline renderer: Ming-3.0-tts-0.5b (MIT) on the GPU through ROCm PyTorch, in its own
 # environment so the engine never pulls in torch. ~3 GB on disk (model; uv hard-links torch from its cache).
 set -euo pipefail
-HOME_DIR="${MING_HOME:-$HOME/.local/share/hermes-wake/ming}"
-REV=c88c023ea6ccc08fd1e7a1d289cb6246c21deff1  # inclusionAI/Ming-3.0-tts, tested 2026-12-09
+HOME_DIR="${MING_HOME:-$HOME/.local/share/mono/ming}"
+REV=c88c023ea6ccc08fd1e7a1d289cb6246c21deff1 # inclusionAI/Ming-3.0-tts, tested 2026-12-09
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
 if [[ ! -d repo ]]; then

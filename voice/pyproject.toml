@@ -1,5 +1,5 @@
 [project]
-name = "hermes-wake"
+name = "mono-voice"
 version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
@@ -13,3 +13,16 @@ dependencies = [
 [tool.pyright]
 venvPath = "."
 venv = ".venv"
+
+[dependency-groups]
+dev = ["ruff>=0.15"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "E741", "B905"] # the formatter wraps code; long lines left are prose
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402", "B023"]

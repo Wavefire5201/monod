@@ -25,7 +25,22 @@ def socket_path():
     return str(Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "mono" / "mono.sock")
 
 
-YES = {"yes", "yeah", "yep", "sure", "ok", "okay", "go", "do", "approve", "approved", "allow", "fine", "please", "affirmative"}
+YES = {
+    "yes",
+    "yeah",
+    "yep",
+    "sure",
+    "ok",
+    "okay",
+    "go",
+    "do",
+    "approve",
+    "approved",
+    "allow",
+    "fine",
+    "please",
+    "affirmative",
+}
 NO = {"no", "nope", "don't", "dont", "stop", "cancel", "deny", "nah", "never", "wait"}
 
 
@@ -53,7 +68,9 @@ class MonoBrain:
         self.on_announce = lambda text: None
         self._lock = threading.RLock()
         self._sock = None
-        self._turn = None  # the live turn: {"conv", "text", "on_delta", "on_done", "on_error"}; None when idle or cancelled
+        self._turn = (
+            None  # the live turn: {"conv", "text", "on_delta", "on_done", "on_error"}; None when idle or cancelled
+        )
         self._closed = threading.Event()
         self._wake = threading.Event()  # set by close() to end the reconnect thread at once
         with self._lock:
@@ -89,7 +106,7 @@ class MonoBrain:
         try:
             s.connect(socket_path())
             s.settimeout(None)
-            s.sendall(self._line({"type": "hello", "client": "hermes-wake"}))
+            s.sendall(self._line({"type": "hello", "client": "mono-voice"}))
         except OSError:
             s.close()
             return False
@@ -143,7 +160,13 @@ class MonoBrain:
             if not self._connect():
                 err = "mono isn't running."
             else:
-                self._turn = {"conv": self.conv, "text": text, "on_delta": on_delta, "on_done": on_done, "on_error": on_error}
+                self._turn = {
+                    "conv": self.conv,
+                    "text": text,
+                    "on_delta": on_delta,
+                    "on_done": on_done,
+                    "on_error": on_error,
+                }
                 if self._send({"type": "ask", "conv": self.conv, "text": text, "source": "voice"}):
                     return
                 self._turn = None
@@ -156,8 +179,9 @@ class MonoBrain:
             cid, self.pending = self.pending, None
             if cid is None:
                 return False
-            return self._send({"type": "answer", "conv": self.conv, "confirm_id": cid,
-                               "yes": choice is True or choice == "once"})
+            return self._send(
+                {"type": "answer", "conv": self.conv, "confirm_id": cid, "yes": choice is True or choice == "once"}
+            )
 
     def _read(self, s):
         buf = b""
@@ -209,8 +233,10 @@ class MonoBrain:
                 self.pending = None
                 if kind == "done":
                     self.turns += 1
-                    self.history += [{"role": "user", "content": turn["text"]},
-                                     {"role": "assistant", "content": msg.get("text", "")}]
+                    self.history += [
+                        {"role": "user", "content": turn["text"]},
+                        {"role": "assistant", "content": msg.get("text", "")},
+                    ]
             if kind == "confirm" and mine:
                 self.pending = msg.get("confirm_id")
         if kind == "announce":

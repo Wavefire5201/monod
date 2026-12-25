@@ -1,9 +1,10 @@
-"""Prompt the user through recording wake clips -> $HERMES_EVAL/user/{pos,req,hard}/NNN.wav + manifest.json.
+"""Prompt the user through recording wake clips -> $MONO_EVAL/user/{pos,req,hard}/NNN.wav + manifest.json.
 
   .venv/bin/python tests/record_clips.py [--device N] [--dry-run]
 Enter starts a take; it ends after 0.8 s of silence or 6 s. Then Enter keeps, r redoes, q quits.
 Existing files are skipped, so rerunning resumes.
 """
+
 import argparse
 import json
 import os
@@ -19,37 +20,77 @@ from wake import SR, make_vad  # noqa: E402
 
 BLOCK = 1600
 MAX_S, TAIL_S = 6.0, 0.8
-ROOT = Path(os.environ.get("HERMES_EVAL", "~/.cache/hermes-wake-eval")).expanduser() / "user"
+ROOT = Path(os.environ.get("MONO_EVAL", "~/.cache/mono-voice-eval")).expanduser() / "user"
 STYLES = ["normally", "quietly", "from across the room", "fast", "slowly", "with music playing"]
-REQS = ["what's the weather", "volume 30", "open Firefox", "set a timer for ten minutes", "pause the music",
-        "what time is it", "next song", "how much RAM am I using", "remind me at 3 pm to call mom",
-        "show me a picture of a red panda", "go to youtube.com", "mute", "play some jazz",
-        "turn the volume down", "what's on my calendar today", "take a screenshot", "lock the screen",
-        "what's the capital of France", "tell me a joke", "how long is my commute", "previous song",
-        "volume 60", "open the terminal", "set an alarm for seven am", "what's 15 percent of 80",
-        "search for a good ramen place", "stop the timer", "read my notifications",
-        "switch to workspace two", "how's the CPU doing"]
+REQS = [
+    "what's the weather",
+    "volume 30",
+    "open Firefox",
+    "set a timer for ten minutes",
+    "pause the music",
+    "what time is it",
+    "next song",
+    "how much RAM am I using",
+    "remind me at 3 pm to call mom",
+    "show me a picture of a red panda",
+    "go to youtube.com",
+    "mute",
+    "play some jazz",
+    "turn the volume down",
+    "what's on my calendar today",
+    "take a screenshot",
+    "lock the screen",
+    "what's the capital of France",
+    "tell me a joke",
+    "how long is my commute",
+    "previous song",
+    "volume 60",
+    "open the terminal",
+    "set an alarm for seven am",
+    "what's 15 percent of 80",
+    "search for a good ramen place",
+    "stop the timer",
+    "read my notifications",
+    "switch to workspace two",
+    "how's the CPU doing",
+]
 HARD = [  # 5 each: monospace, Monopoly, mono audio, Hey Mona, Hey Moto, no no no
-    "I switched my editor to a monospace font.", "Code looks better in monospace.",
-    "Is this table supposed to be monospace?", "Pick a monospace typeface for the terminal.",
+    "I switched my editor to a monospace font.",
+    "Code looks better in monospace.",
+    "Is this table supposed to be monospace?",
+    "Pick a monospace typeface for the terminal.",
     "The monospace columns line up nicely.",
-    "Let's play Monopoly tonight.", "I always lose at Monopoly.", "Who owns Boardwalk in Monopoly?",
-    "We found an old Monopoly set in the attic.", "She bought Park Place in Monopoly.",
-    "This speaker only plays mono audio.", "Convert the file to mono audio first.",
-    "The old recording is in mono audio.", "Mono audio sounds flat on headphones.",
+    "Let's play Monopoly tonight.",
+    "I always lose at Monopoly.",
+    "Who owns Boardwalk in Monopoly?",
+    "We found an old Monopoly set in the attic.",
+    "She bought Park Place in Monopoly.",
+    "This speaker only plays mono audio.",
+    "Convert the file to mono audio first.",
+    "The old recording is in mono audio.",
+    "Mono audio sounds flat on headphones.",
     "My mic records mono audio at sixteen kilohertz.",
-    "Hey Mona, are you coming to dinner?", "Hey Mona, did you see that?", "I told her, hey Mona, wait up.",
-    "Hey Mona, nice to see you again.", "Hey Mona, can you pass the salt?",
-    "Hey Moto, how's the new phone?", "Hey Moto, that bike looks fast.", "I yelled hey Moto across the garage.",
-    "Hey Moto, wait for me.", "Hey Moto, what's your name again?",
-    "No no no, that's not what I meant.", "No no no, put it down.", "She kept saying no no no.",
-    "No no no, wrong button.", "No no no, we agreed on Tuesday."]
+    "Hey Mona, are you coming to dinner?",
+    "Hey Mona, did you see that?",
+    "I told her, hey Mona, wait up.",
+    "Hey Mona, nice to see you again.",
+    "Hey Mona, can you pass the salt?",
+    "Hey Moto, how's the new phone?",
+    "Hey Moto, that bike looks fast.",
+    "I yelled hey Moto across the garage.",
+    "Hey Moto, wait for me.",
+    "Hey Moto, what's your name again?",
+    "No no no, that's not what I meant.",
+    "No no no, put it down.",
+    "She kept saying no no no.",
+    "No no no, wrong button.",
+    "No no no, we agreed on Tuesday.",
+]
 
 
 def lines():
     pos = [("pos", ("Hey Mono." if i % 2 == 0 else "Okay Mono."), s) for s in STYLES for i in range(10)]
-    return (pos + [("req", f"Hey Mono, {r}", "normally") for r in REQS]
-            + [("hard", t, "normally") for t in HARD])
+    return pos + [("req", f"Hey Mono, {r}", "normally") for r in REQS] + [("hard", t, "normally") for t in HARD]
 
 
 def save(path, audio):
@@ -66,7 +107,7 @@ def wav_blocks(path):
         if w.getframerate() != SR:  # test hook only: crude resample
             n = int(len(a) * SR / w.getframerate())
             a = np.interp(np.linspace(0, len(a) - 1, n), np.arange(len(a)), a).astype(np.int16)
-    return [a[i:i + BLOCK] for i in range(0, len(a), BLOCK)]
+    return [a[i : i + BLOCK] for i in range(0, len(a), BLOCK)]
 
 
 def take(blocks, vad):
@@ -108,15 +149,23 @@ def main():
     fake = wav_blocks(a.fake_mic) if a.fake_mic else None
     if not fake:
         import sounddevice as sd
+
         dev = int(a.device) if a.device and a.device.isdigit() else a.device
         q = queue.Queue()
-        stream = sd.InputStream(samplerate=SR, channels=1, dtype="int16", blocksize=BLOCK, device=dev,
-                                callback=lambda d, *_: q.put(d[:, 0].copy()))
+        stream = sd.InputStream(
+            samplerate=SR,
+            channels=1,
+            dtype="int16",
+            blocksize=BLOCK,
+            device=dev,
+            callback=lambda d, *_: q.put(d[:, 0].copy()),
+        )
         stream.start()
 
         def mic():
             while True:
                 yield q.get()
+
     n, idx, done_before = 0, {}, set(done)
     for s, text, how in ls:
         i = idx[s] = idx.get(s, -1) + 1

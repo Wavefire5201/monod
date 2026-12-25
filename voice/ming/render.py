@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-HOME = Path(os.environ.get("MING_HOME", Path.home() / ".local/share/hermes-wake/ming"))
+HOME = Path(os.environ.get("MING_HOME", Path.home() / ".local/share/mono/ming"))
 PY = HOME / ".venv/bin/python"
 
 if Path(sys.prefix).resolve() != (HOME / ".venv").resolve():
@@ -38,7 +38,7 @@ import soundfile as sf  # noqa: E402
 
 VOICES = ("US_Emma", "UK_George", "UK_Charlotte")
 NEED_VRAM = 3.5  # GiB: 2.8 for the weights, the rest for activations
-PAUSE = 0.35     # s between paragraphs
+PAUSE = 0.35  # s between paragraphs
 
 
 def log(*a):
@@ -110,20 +110,29 @@ def main():
         if not said:
             sys.exit("couldn't transcribe the --clone recording: pass --clone-text")
         log(f"cloning from {args.clone}: {said!r}")
-        kw = {"task": "TTS", "language_id": "en", "prompt_wav_path": args.clone, "prompt_text": said,
-              "use_spk_emb": True}
+        kw = {
+            "task": "TTS",
+            "language_id": "en",
+            "prompt_wav_path": args.clone,
+            "prompt_text": said,
+            "use_spk_emb": True,
+        }
     elif args.design:
         kw = {"task": "VOICE_DESIGN", "controls": {"style": args.design}, "use_zero_spk_emb": True}
     elif args.style:
         kw = {"task": "FREEFORM", "instruction": args.style}
 
     import torch
+
     free, _ = torch.cuda.mem_get_info()
     if free / 2**30 < NEED_VRAM:
-        sys.exit(f"only {free / 2**30:.1f} GiB of VRAM free; Ming needs ~{NEED_VRAM} GiB "
-                 "(the local LLM server is the usual holder)")
+        sys.exit(
+            f"only {free / 2**30:.1f} GiB of VRAM free; Ming needs ~{NEED_VRAM} GiB "
+            "(the local LLM server is the usual holder)"
+        )
     patch_torchaudio()
     from loguru import logger
+
     logger.remove()
     logger.add(sys.stderr, level="WARNING")  # it logs every prompt at INFO
     sys.path.insert(0, str(HOME / "repo"))

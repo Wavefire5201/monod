@@ -27,6 +27,7 @@ of the 20 clips at a reply -20 dB relative to them, 75-85% at -12 dB, 95-100% at
 campplus and titanet are worse). A spoken barge-in over a reply of similar loudness needs echo cancellation or ducking
 the reply; the threshold was not tuned. See speaker_eval's barge-in lines.
 """
+
 import os
 from pathlib import Path
 
@@ -46,7 +47,7 @@ MODELS = {
 }
 DEFAULT_MODEL = "wespeaker"
 DEFAULT_THRESHOLD = 0.44
-VOICEPRINT = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser() / "hermes-wake/voiceprint.npz"
+VOICEPRINT = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser() / "mono/voiceprint.npz"
 
 
 def voiced(x):
@@ -56,7 +57,7 @@ def voiced(x):
     n = len(x) // FRAME
     if n == 0:
         return x[:0]
-    f = x[:n * FRAME].reshape(n, FRAME)
+    f = x[: n * FRAME].reshape(n, FRAME)
     rms = np.sqrt(np.mean(np.square(f, dtype=np.float64), 1))
     keep = rms >= max(float(rms.max()) * 10 ** (-40 / 20), 1e-4)  # NaN compares False: dropped
     return f[keep].reshape(-1)
@@ -70,8 +71,11 @@ class SpeakerCheck:
     def __init__(self, model=DEFAULT_MODEL, threshold=DEFAULT_THRESHOLD, path=VOICEPRINT):
         self.model, self.threshold, self.path = model, threshold, Path(path)
         self.print = None
-        self.ex = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-            model=str(ROOT / "models/speaker" / MODELS[model]), num_threads=1))
+        self.ex = sherpa_onnx.SpeakerEmbeddingExtractor(
+            sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=str(ROOT / "models/speaker" / MODELS[model]), num_threads=1
+            )
+        )
         if self.path.exists():
             try:
                 with np.load(self.path, allow_pickle=False) as d:
@@ -80,9 +84,15 @@ class SpeakerCheck:
                 raise VoiceprintMismatch(f"{self.path} is unreadable: {e}") from e
             if saved != model:
                 raise VoiceprintMismatch(f"{self.path} was made with {saved}, not {model}")
-            if (emb.ndim != 1 or len(emb) != self.ex.dim or not np.isfinite(emb).all()
-                    or abs(float(np.linalg.norm(emb)) - 1) >= 1e-2):
-                raise VoiceprintMismatch(f"{self.path} holds a bad embedding (shape {emb.shape}, expected {self.ex.dim}, unit norm)")
+            if (
+                emb.ndim != 1
+                or len(emb) != self.ex.dim
+                or not np.isfinite(emb).all()
+                or abs(float(np.linalg.norm(emb)) - 1) >= 1e-2
+            ):
+                raise VoiceprintMismatch(
+                    f"{self.path} holds a bad embedding (shape {emb.shape}, expected {self.ex.dim}, unit norm)"
+                )
             self.print = emb
 
     @property

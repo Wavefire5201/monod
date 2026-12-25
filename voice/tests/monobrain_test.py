@@ -1,5 +1,6 @@
 """MonoBrain against a fake monod on a unix socket in a tempdir (no real monod, no audio).
 Run: .venv/bin/python tests/monobrain_test.py"""
+
 import json
 import os
 import socket
@@ -113,10 +114,20 @@ check("connects at construction, before any ask", until(lambda: fake.types() == 
 check("history empty before a turn", not b.history)
 b.ask("what time is it", *r.args)
 check("history still empty while the first turn runs", until(lambda: len(fake.got) >= 2) and not b.history, b.history)
-check("hello is the first message", until(lambda: len(fake.got) >= 2) and fake.got[0]["type"] == "hello"
-      and fake.got[0]["v"] == 1 and fake.got[1]["type"] == "ask", fake.got)
+check(
+    "hello is the first message",
+    until(lambda: len(fake.got) >= 2)
+    and fake.got[0]["type"] == "hello"
+    and fake.got[0]["v"] == 1
+    and fake.got[1]["type"] == "ask",
+    fake.got,
+)
 ask = fake.got[1]
-check("ask fields", ask["text"] == "what time is it" and ask["source"] == "voice" and ask["conv"] == b.conv and ask["v"] == 1, ask)
+check(
+    "ask fields",
+    ask["text"] == "what time is it" and ask["source"] == "voice" and ask["conv"] == b.conv and ask["v"] == 1,
+    ask,
+)
 conv = ask["conv"]
 fake.send({"type": "delta", "conv": conv, "text": "It's"})
 fake.send({"type": "delta", "conv": conv, "text": "It's three"})
@@ -125,13 +136,21 @@ fake.send({"type": "tool", "conv": conv, "label": "Checking", "detail": "clock"}
 fake.send({"type": "display", "conv": conv, "kind": "image", "ref": "/tmp/x.png"})
 fake.send({"type": "done", "conv": conv, "text": "It's three o'clock.", "served_by": "fast", "timings": {}})
 check("done delivered", until(lambda: r.dones), r.dones)
-check("deltas arrive cumulative, unknown type ignored", r.deltas == ["It's", "It's three"] and not r.errors, (r.deltas, r.errors))
+check(
+    "deltas arrive cumulative, unknown type ignored",
+    r.deltas == ["It's", "It's three"] and not r.errors,
+    (r.deltas, r.errors),
+)
 check("tool and display forwarded", r.tools == [("Checking", "clock")] and r.displays == [("image", "/tmp/x.png")])
 check("done text and history", r.dones == ["It's three o'clock."] and len(b.history) == 2, b.history)
 
 # reset after a turn sends end for the old conv, then uses a new one
 b.reset()
-check("reset sends end for the old conv", until(lambda: "end" in fake.types()) and fake.got[-1] == {"v": 1, "type": "end", "conv": conv}, fake.got[-1])
+check(
+    "reset sends end for the old conv",
+    until(lambda: "end" in fake.types()) and fake.got[-1] == {"v": 1, "type": "end", "conv": conv},
+    fake.got[-1],
+)
 check("reset starts a fresh conv", b.conv != conv and not b.history)
 n = len(fake.got)
 b.reset()
@@ -145,20 +164,35 @@ conv2 = b.conv
 check("answer with nothing pending is False", b.answer(True) is False)
 fake.send({"type": "confirm", "conv": conv2, "confirm_id": 7, "question": "Close it?"})
 check("confirm -> on_approval", until(lambda: r.approvals) and r.approvals == ["Close it? Say yes or no."], r.approvals)
-check("answer(True) sends yes", b.answer(True) is True and until(lambda: fake.got[-1]["type"] == "answer")
-      and fake.got[-1] == {"v": 1, "type": "answer", "conv": conv2, "confirm_id": 7, "yes": True}, fake.got[-1])
+check(
+    "answer(True) sends yes",
+    b.answer(True) is True
+    and until(lambda: fake.got[-1]["type"] == "answer")
+    and fake.got[-1] == {"v": 1, "type": "answer", "conv": conv2, "confirm_id": 7, "yes": True},
+    fake.got[-1],
+)
 check("answer clears pending", b.answer(True) is False)
 fake.send({"type": "confirm", "conv": conv2, "confirm_id": 8, "question": "Quit it? Say yes or no."})
 until(lambda: len(r.approvals) == 2)
 check("suffix not doubled", r.approvals[1] == "Quit it? Say yes or no.", r.approvals)
 n = len(fake.got)
-check("answer('deny') sends no", b.answer("deny") and until(lambda: len(fake.got) > n)
-      and fake.got[-1]["yes"] is False and fake.got[-1]["confirm_id"] == 8, fake.got[-1])
+check(
+    "answer('deny') sends no",
+    b.answer("deny")
+    and until(lambda: len(fake.got) > n)
+    and fake.got[-1]["yes"] is False
+    and fake.got[-1]["confirm_id"] == 8,
+    fake.got[-1],
+)
 
 # stop: cancel, and late events never reach the callbacks
 r.deltas.clear(), r.dones.clear()
 b.stop()
-check("stop sends cancel for the conv", until(lambda: fake.got[-1]["type"] == "cancel") and fake.got[-1]["conv"] == conv2, fake.got[-1])
+check(
+    "stop sends cancel for the conv",
+    until(lambda: fake.got[-1]["type"] == "cancel") and fake.got[-1]["conv"] == conv2,
+    fake.got[-1],
+)
 fake.send({"type": "delta", "conv": conv2, "text": "late"})
 fake.send({"type": "done", "conv": conv2, "text": "late", "served_by": "local", "timings": {}})
 time.sleep(0.15)
@@ -187,8 +221,17 @@ check("drop mid-turn -> on_error", until(lambda: r.errors == ["mono went away."]
 hellos = fake.types().count("hello")
 r.dones.clear()
 b.ask("back", *r.args)
-check("reconnects on the next ask with a new hello", until(lambda: fake.types().count("hello") == hellos + 1
-                                                          and fake.got[-1]["type"] == "ask" and fake.got[-1]["text"] == "back"), fake.got[-3:])
+check(
+    "reconnects on the next ask with a new hello",
+    until(
+        lambda: (
+            fake.types().count("hello") == hellos + 1
+            and fake.got[-1]["type"] == "ask"
+            and fake.got[-1]["text"] == "back"
+        )
+    ),
+    fake.got[-3:],
+)
 fake.send({"type": "done", "conv": b.conv, "text": "ok", "served_by": "cpa", "timings": {}})
 check("works after reconnect", until(lambda: r.dones == ["ok"]), r.dones)
 
@@ -205,7 +248,11 @@ r2 = Rec(b2)
 b2.ask("big", *r2.args)
 until(lambda: fake.got[-1]["type"] == "ask" and fake.got[-1]["text"] == "big")
 fake.send(None, raw=b"x" * (monobrain.MAX_LINE + 10) + b"\n")
-check("oversize line drops the connection", until(lambda: r2.errors == ["mono went away."]) and b2._sock is None, r2.errors)
+check(
+    "oversize line drops the connection",
+    until(lambda: r2.errors == ["mono went away."]) and b2._sock is None,
+    r2.errors,
+)
 
 # a reader thread whose socket was already replaced must not touch the current turn
 b2.close()
@@ -229,9 +276,15 @@ fake.close()
 os.unlink(path)
 time.sleep(0.2)
 fake = Fake(path)
-check("reconnects within ~3 s of monod coming back", until(lambda: fake.types() == ["hello"], t=5), (fake.got, b4._sock))
+check(
+    "reconnects within ~3 s of monod coming back", until(lambda: fake.types() == ["hello"], t=5), (fake.got, b4._sock)
+)
 fake.send({"type": "announce", "text": "Tea is done."})
-check("announce after restart -> on_announce without an ask", until(lambda: r4.announces == ["Tea is done."]), r4.announces)
+check(
+    "announce after restart -> on_announce without an ask",
+    until(lambda: r4.announces == ["Tea is done."]),
+    r4.announces,
+)
 b4.close()
 check("close drops the socket and stops reconnecting", b4._sock is None)
 
@@ -252,6 +305,7 @@ check("default socket path", monobrain.socket_path() == "/run/x/mono/mono.sock")
 # engine glue: an announce is spoken and shown when idle, and the latest waits for idle when busy
 import io  # noqa: E402
 from contextlib import redirect_stderr, redirect_stdout  # noqa: E402
+
 import engine  # noqa: E402
 
 eng = engine.Engine.__new__(engine.Engine)
@@ -276,8 +330,16 @@ events = [json.loads(line) for line in out.getvalue().splitlines()]
 check("announce event emitted", {"type": "announce", "text": "Timer is done."} in events, events)
 
 from monobrain import yes_or_no  # noqa: E402
-for text, want in [("yes", "once"), ("go ahead", "once"), ("no", "deny"), ("wait", "deny"),
-                   ("yes but not that", "deny"), ("maybe", None), ("", None)]:
+
+for text, want in [
+    ("yes", "once"),
+    ("go ahead", "once"),
+    ("no", "deny"),
+    ("wait", "deny"),
+    ("yes but not that", "deny"),
+    ("maybe", None),
+    ("", None),
+]:
     check(f"yes_or_no({text!r}) = {want}", yes_or_no(text) == want, yes_or_no(text))
 
 for old in (["--brain", "mono"], ["--llm", "cpa"], ["--no-fast-lane"], ["--chat-model", "x"], ["--fast-model", "x"]):

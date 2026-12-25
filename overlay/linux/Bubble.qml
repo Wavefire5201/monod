@@ -3,7 +3,7 @@ import QtQuick.Effects
 import QtQuick.Shapes
 
 // Liquid-glass voice conversation. A glass orb lands where the wake word was heard; your words
-// rise out of it in a card. When the transcript is final, Hermes's reply buds out of the bottom
+// rise out of it in a card. When the transcript is final, Mono's reply buds out of the bottom
 // of your card (gooey neck, then they part), glows while it thinks and streams in word by word.
 // The tail droplet then listens for a follow-up (it lights up, a ring counts down); speaking
 // lifts a new card out of it and pushes the older ones up. The end melts everything back into
@@ -22,14 +22,14 @@ Item {
     readonly property bool rippling: rippleT >= 0
     property bool hideBackdrop: false
     property bool manual: false
-    property bool compositorGlass: false // the hermes-glass Hyprland plugin draws the glass from glassLine()
+    property bool compositorGlass: false // the mono-glass Hyprland plugin draws the glass from glassLine()
     signal frame()                       // after each tick
     property real level: 0           // raw mic RMS from the engine
     property real holdDone: 5.0      // transcript-only mode: how long the final text stays
     property real holdCancel: 1.9
-    property string model: ""        // shown faintly on Hermes's cards
+    property string model: ""        // shown faintly on Mono's cards
     readonly property real dropCoreValue: dropCore.value
-    readonly property string agentName: model === "mono" ? "Mono" : "Hermes"
+    readonly property string agentName: "Mono"
 
     // hidden | talk | closing
     property string phase: "hidden"
@@ -72,7 +72,7 @@ Item {
     property int seq: 0
     property bool placePending: false
     property var live: null          // card being spoken right now
-    property var bot: null           // Hermes card being written
+    property var bot: null           // Mono card being written
 
     // Damped spring, SwiftUI-style: response = period (s), damping = fraction of critical.
     component Spring: QtObject {
@@ -115,9 +115,9 @@ Item {
         }
     }
 
-    // One glass card: your words (live, then "you") or Hermes's reply.
+    // One glass card: your words (live, then "you") or Mono's reply.
     component Card: QtObject {
-        property string role: ""          // "" free | live | you | hermes
+        property string role: ""          // "" free | live | you | agent
         property int seq: 0
         property string label: ""
         property real labelAt: 0
@@ -258,7 +258,7 @@ Item {
     function thinking() {
         closeAt = -1;
         const you = stack().find(c => c.role === "you");
-        const c = spawn("hermes");
+        const c = spawn("agent");
         setLabel(c, agentName);
         c.tag = model;
         c.thinking = true;
@@ -284,7 +284,7 @@ Item {
         bot.text = t;
         setWords(bot, t, true);
     }
-    // Hermes started a tool: the card shimmers what it's doing until words arrive.
+    // Mono started a tool: the card shimmers what it's doing until words arrive.
     function tool(label) {
         if (!bot)
             thinking();
@@ -294,7 +294,7 @@ Item {
         bot.text = "";
         setWords(bot, "", true);
     }
-    // Hermes wants permission: its question lands like a reply; the droplet then listens for the answer.
+    // Mono wants permission: its question lands like a reply; the droplet then listens for the answer.
     function approval(question) {
         replyEnd(question);
     }
@@ -405,7 +405,7 @@ Item {
         return cards.filter(c => c.active && !c.retiring).sort((a, b) => b.seq - a.seq);
     }
     function hasHistory() {
-        return stack().some(c => c.role === "you" || c.role === "hermes");
+        return stack().some(c => c.role === "you" || c.role === "agent");
     }
     // Orb → card. The orb's body becomes the tail droplet; the card lifts off it.
     function rise(c) {
@@ -758,16 +758,16 @@ Item {
             id: view
             required property var modelData
             readonly property var card: modelData
-            readonly property bool hermes: card.role === "hermes"
+            readonly property bool agent: card.role === "agent"
             readonly property string body: card.text || card.placeholder
             readonly property real flowW: Math.max(0, card.tw - root.padX * 2)
             readonly property real pitch: root.lineH + root.wordGap
             // your words keep their last few lines (a long ramble or music caught by the mic)
-            readonly property real maxBodyH: (hermes ? root.maxLines : 4) * pitch - root.wordGap
+            readonly property real maxBodyH: (agent ? root.maxLines : 4) * pitch - root.wordGap
             readonly property real bodyH: Math.min(maxBodyH, Math.max(root.lineH, flow.implicitHeight))
             // A streaming reply opens to full width at once so words never reflow mid-sentence.
-            readonly property real wantW: view.hermes && card.streaming && !card.thinking ? root.maxW
-                : Math.max(view.hermes && card.thinking ? 260 : root.minW,
+            readonly property real wantW: view.agent && card.streaming && !card.thinking ? root.maxW
+                : Math.max(view.agent && card.thinking ? 260 : root.minW,
                            Math.min(root.maxW, metrics.advanceWidth + root.padX * 2 + 6))
             readonly property real wantH: root.padTop + root.headerH + root.gap + bodyH + root.padBottom
 
@@ -796,7 +796,7 @@ Item {
                     layer.enabled: view.card.content.value < 0.995
                     layer.effect: MultiEffect { blurEnabled: true; blurMax: 24; blur: Math.max(0, 1 - view.card.content.value) }
 
-                    // header glyph: live waveform, or Hermes's marble
+                    // header glyph: live waveform, or Mono's marble
                     Row {
                         id: wave
                         x: root.padX
@@ -829,7 +829,7 @@ Item {
                         width: 12
                         height: 12
                         radius: 6
-                        visible: view.hermes
+                        visible: view.agent
                         rotation: root.clock * (view.card.thinking ? 220 : 40)
                         gradient: Gradient {
                             orientation: Gradient.Horizontal
@@ -850,7 +850,7 @@ Item {
                     Item {
                         id: labelBox
                         x: view.card.role === "live" ? wave.x + wave.width + 9
-                         : view.hermes ? marble.x + marble.width + 8 : root.padX
+                         : view.agent ? marble.x + marble.width + 8 : root.padX
                         y: root.padTop
                         height: root.headerH
                         width: label.implicitWidth
@@ -865,7 +865,7 @@ Item {
                             font.pixelSize: 13
                             font.weight: Font.DemiBold
                             font.letterSpacing: -0.08
-                            base: Qt.rgba(1, 1, 1, view.hermes ? 0.62 : 0.5)
+                            base: Qt.rgba(1, 1, 1, view.agent ? 0.62 : 0.5)
                             on: view.card.label === "Transcribing"
                         }
                     }
@@ -890,7 +890,7 @@ Item {
                         width: view.flowW
                         height: view.bodyH
                         clip: flow.implicitHeight > view.maxBodyH
-                        // you: your words settle back once Hermes takes over
+                        // you: your words settle back once Mono takes over
                         opacity: view.card.role === "you" ? 1 - 0.3 * root.ease((root.clock - view.card.roleAt) / 0.5) : 1
 
                         Flow {

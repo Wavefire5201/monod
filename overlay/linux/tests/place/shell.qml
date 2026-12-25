@@ -16,7 +16,7 @@ ShellRoot {
             interval: 200; running: l.item !== null
             onTriggered: {
                 const b = l.item;
-                b.wake("hey_hermes");
+                b.wake("hey_mono");
                 for (let i = 0; i < 3; i++) b.tick(1 / 60);
                 host.width = 2560; host.height = 1440;
                 for (let i = 0; i < 120; i++) b.tick(1 / 60);

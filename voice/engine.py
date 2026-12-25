@@ -41,7 +41,7 @@ _out = threading.Lock()
 _mirror = None  # queue of events for --mirror
 _mirror_level_at = 0.0
 _mirror_when = "always"  # or "screen-off": only while every desktop monitor is asleep
-_mirror_live = False     # whether the current conversation is being mirrored
+_mirror_live = False  # whether the current conversation is being mirrored
 
 
 def screens_off():
@@ -89,7 +89,7 @@ def emit(kind, **data):
 
 
 def start_mirror(url, when="always"):
-    """POST conversation events to url (e.g. tv-desk's /api/hermes) so another screen can follow along."""
+    """POST conversation events to url so another screen can follow along."""
     global _mirror, _mirror_when
     _mirror = queue.Queue()
     _mirror_when = when
@@ -110,9 +110,11 @@ def start_mirror(url, when="always"):
     threading.Thread(target=pump, daemon=True).start()
 
 
-TRAILING = set("""a an the and or but so to of for with in on at from by about like um uh my your our their
+TRAILING = set(
+    """a an the and or but so to of for with in on at from by about like um uh my your our their
 this that these those if because then than is are was were be am i we you he she they it's what's when where which
-who how and,""".split())
+who how and,""".split()
+)
 
 
 def sounds_finished(text):
@@ -148,7 +150,7 @@ class Transcriber:
 
     def __init__(self, model, phrase=PHRASES["hermes"]):
         self.model = model
-        self.dir = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())) / "hermes-wake"
+        self.dir = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())) / "mono-voice"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.busy = threading.Lock()
         self.n = 0
@@ -211,6 +213,7 @@ class Transcriber:
 
     def check_async(self, samples, cb):
         """Like partial_async, but waits its turn instead of skipping when hex is busy."""
+
         def job():
             with self.busy:
                 cb(self.run(samples, retries=5))
@@ -241,8 +244,9 @@ class Engine:
         self.vad = make_vad(min_silence=0.1)  # turn-end timing counts from here, so report silence quickly
         self.tx = Transcriber(args.model, PHRASES[args.wake])
         # Without confirmation the keyword spotter decides alone, as before (and misses ~half of varied voices).
-        self.wake_det = WakeDetector(self.tx.wake_check if args.confirm else (lambda _s: None), self.vad,
-                                   self.tx.phrase)
+        self.wake_det = WakeDetector(
+            self.tx.wake_check if args.confirm else (lambda _s: None), self.vad, self.tx.phrase
+        )
         self.voice_id = self.load_voice_id(args)
         self.chat, self.brain_label = self.make_brain(args)
         self.queued_announce = None  # latest announcement that arrived mid-conversation, spoken once idle
@@ -269,6 +273,7 @@ class Engine:
             return None
         try:
             from speaker import SpeakerCheck
+
             sc = SpeakerCheck()
             if sc.loaded:
                 return sc
@@ -342,7 +347,7 @@ class Engine:
             # still being spoken when the wake is confirmed isn't cut off at the first word gap. Not after a
             # bare wake phrase: its tail would read as the request starting.
             if self.heard_speech:
-                self.vad.accept_waveform(heard.audio[-int(VAD_PRIME * SR):])
+                self.vad.accept_waveform(heard.audio[-int(VAD_PRIME * SR) :])
                 while not self.vad.empty():
                     self.vad.pop()
         self.set_mode("listening")
@@ -369,8 +374,12 @@ class Engine:
 
     def finish(self, cancelled=False, text=None):
         audio = np.concatenate(self.utt) if self.utt else np.zeros(0, np.float32)
-        if (not cancelled and self.heard_speech and not self.tx.through_wake
-                and not self.voice_ok(audio, "followup", tail=False)):
+        if (
+            not cancelled
+            and self.heard_speech
+            and not self.tx.through_wake
+            and not self.voice_ok(audio, "followup", tail=False)
+        ):
             # Someone else: retire their live card (a cancelled, empty final) and clear their words from the mirror,
             # and spend the time they took from the window, so chatter can't keep the mic open for ever.
             emit("final", text="", cancelled=True)
@@ -570,8 +579,11 @@ class Engine:
 
         if self.mode in ("thinking", "replying") and self.speaker:
             heard = self.wake_det.feed(block)
-            if (heard and not self.echoes(strip_wake(heard.text, self.tx.phrase) or heard.text)
-                    and self.voice_ok(heard.audio, "barge_in")):
+            if (
+                heard
+                and not self.echoes(strip_wake(heard.text, self.tx.phrase) or heard.text)
+                and self.voice_ok(heard.audio, "barge_in")
+            ):
                 self.barge_in(heard)
             return
 
@@ -632,8 +644,9 @@ class Engine:
         def cb(indata, _frames, _time, _status):
             q.put(indata[:, 0].copy())
 
-        with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=BLOCK,
-                            device=self.args.device, callback=cb):
+        with sd.InputStream(
+            samplerate=SR, channels=1, dtype="float32", blocksize=BLOCK, device=self.args.device, callback=cb
+        ):
             emit("ready", phrases=self.tx.phrase.ready, model=self.brain_label)
             self.set_mode("idle")
             while True:
@@ -650,7 +663,7 @@ class Engine:
         emit("ready", phrases=self.tx.phrase.ready, model=self.brain_label)
         self.set_mode("idle")
         for i in range(0, len(x), BLOCK):
-            self.feed(x[i:i + BLOCK])
+            self.feed(x[i : i + BLOCK])
             if realtime:
                 time.sleep(BLOCK / SR)
         time.sleep(0.5)
@@ -658,28 +671,49 @@ class Engine:
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--no-confirm", dest="confirm", action="store_false",
-                    help="wake on the keyword spotter alone (old behaviour) instead of confirming candidates with hex")
-    ap.add_argument("--wake", choices=sorted(PHRASES), default="mono", help="wake phrase: hey mono (default) or hey hermes")
-    ap.add_argument("--speaker", choices=["me", "any"], default="me",
-                    help="me: only the enrolled voice (tests/enroll.py) wakes, barges in or continues; any: everyone")
+    ap.add_argument(
+        "--no-confirm",
+        dest="confirm",
+        action="store_false",
+        help="wake on the keyword spotter alone (old behaviour) instead of confirming candidates with hex",
+    )
+    ap.add_argument(
+        "--wake", choices=sorted(PHRASES), default="mono", help="wake phrase: hey mono (default) or hey hermes"
+    )
+    ap.add_argument(
+        "--speaker",
+        choices=["me", "any"],
+        default="me",
+        help="me: only the enrolled voice (tests/enroll.py) wakes, barges in or continues; any: everyone",
+    )
     ap.add_argument("--device", default=None, help="input device name or index")
     ap.add_argument("--model", default=None, help="hex model id (default: hex's selected model)")
     ap.add_argument("--end-silence", type=float, default=1.3)
-    ap.add_argument("--early-silence", type=float, default=0.2,
-                    help="end the turn after this much silence when the transcript reads as a finished sentence; 0 disables")
+    ap.add_argument(
+        "--early-silence",
+        type=float,
+        default=0.2,
+        help="end the turn after this much silence when the transcript reads as a finished sentence; 0 disables",
+    )
     ap.add_argument("--no-speech-timeout", type=float, default=5.0)
     ap.add_argument("--max-seconds", type=float, default=30.0)
     ap.add_argument("--partial-every", type=float, default=0.45)
     ap.add_argument("--keep-alive", action="store_true", help="keep listening after stdin closes")
     ap.add_argument("--no-chat", dest="chat", action="store_false", help="transcribe only")
-    ap.add_argument("--voice", default=DEFAULT_VOICE,
-                    help="Phonon voice that reads replies aloud (Hadley, Miles, Maeve, Harper, ...; "
-                         "`uvx ptts -l en --list-voices`), or off for text only")
+    ap.add_argument(
+        "--voice",
+        default=DEFAULT_VOICE,
+        help="Phonon voice that reads replies aloud (Hadley, Miles, Maeve, Harper, ...; "
+        "`uvx ptts -l en --list-voices`), or off for text only",
+    )
     ap.add_argument("--voice-device", default=None, help="output device name or index for the voice")
-    ap.add_argument("--mirror", help="also POST every event to this URL (e.g. http://127.0.0.1:8790/api/hermes)")
-    ap.add_argument("--mirror-when", choices=["always", "screen-off"], default="screen-off",
-                    help="mirror a conversation only while every desktop monitor is asleep (default), or always")
+    ap.add_argument("--mirror", help="also POST every event to this URL (for example a TV dashboard)")
+    ap.add_argument(
+        "--mirror-when",
+        choices=["always", "screen-off"],
+        default="screen-off",
+        help="mirror a conversation only while every desktop monitor is asleep (default), or always",
+    )
     ap.add_argument("--file", help="feed a WAV instead of the mic (testing)")
     ap.add_argument("--realtime", action="store_true", help="with --file, pace at real time")
     args = ap.parse_args(argv)

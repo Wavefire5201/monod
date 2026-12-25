@@ -17,16 +17,20 @@ import time
 import numpy as np
 
 DEFAULT_VOICE = "Hadley"
-FIRST_WORDS = 5    # the first segment of a reply may end at a comma once it has this many words
-MAX_CHARS = 220    # a run-on segment is cut at a space past this
-RATE = 24000       # Phonon speaks at 24 kHz
+FIRST_WORDS = 5  # the first segment of a reply may end at a comma once it has this many words
+MAX_CHARS = 220  # a run-on segment is cut at a space past this
+RATE = 24000  # Phonon speaks at 24 kHz
 
 
 # A sentence ends at . ! ? … (plus closing quotes/brackets) followed by whitespace. "3.5" and "e.g.x" don't.
 END = re.compile(r"[.!?…]+[\"')\]]*\s+")
 CLAUSE = re.compile(r"[,;:]\s+|\s[-–—]\s+")
-MONTHS = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(),
-                  "January February March April May June July August September October November December".split()))
+MONTHS = dict(
+    zip(
+        "jan feb mar apr may jun jul aug sep oct nov dec".split(),
+        "January February March April May June July August September October November December".split(),
+    )
+)
 MONTH = re.compile(r"\b(Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\.? (?=\d)")  # "Dec 12" said "deck 12"
 ALNUM = re.compile(r"[^0-9a-z]")
 ABBREV = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|St|vs|etc|e\.g|i\.e|approx|No)\.\s+$", re.I)
@@ -39,14 +43,14 @@ def segments(text, final, first):
         rest = text[pos:]
         cut = None
         for m in END.finditer(rest):
-            if not ABBREV.search(rest[:m.end()]):
+            if not ABBREV.search(rest[: m.end()]):
                 cut = m.end()
                 break
         if first and not out:
             for m in CLAUSE.finditer(rest):
                 if cut is not None and m.end() >= cut:
                     break
-                if len(rest[:m.start()].split()) >= FIRST_WORDS:
+                if len(rest[: m.start()].split()) >= FIRST_WORDS:
                     cut = m.end()
                     break
         if cut is None and len(rest) > MAX_CHARS:
@@ -94,8 +98,8 @@ class SoundSink:
 
     def __init__(self, rate, device=None):
         import sounddevice as sd
-        self.stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32", device=device,
-                                      latency="low")
+
+        self.stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32", device=device, latency="low")
         self.stream.start()
         self.latency = self.stream.latency
 
@@ -118,6 +122,7 @@ class FileSink:
 
     def __init__(self, rate, path):
         import wave
+
         FileSink.count += 1
         base = path[:-4] if path.endswith(".wav") else path
         self.f = wave.open(f"{base}-{FileSink.count}.wav", "wb")
@@ -156,10 +161,10 @@ class Speaker:
         self.chunks = queue.Queue()
         self.gen = 0
         self.lock = threading.Lock()
-        self.text = ""        # the reply so far, as last fed
-        self.done = ""        # letters of it already handed to synthesis (markdown cleanup shifts characters)
-        self.first = True     # the next segment is the reply's first
-        self.pending = 0      # segments of this generation not yet fully played
+        self.text = ""  # the reply so far, as last fed
+        self.done = ""  # letters of it already handed to synthesis (markdown cleanup shifts characters)
+        self.first = True  # the next segment is the reply's first
+        self.pending = 0  # segments of this generation not yet fully played
         self.closing = False  # final text received for this generation
         self.on_done = lambda: None
         self.on_start = lambda: None  # the first audio of a reply is going out
@@ -180,6 +185,7 @@ class Speaker:
         with self.load_lock:
             if self.tts is None:
                 import ptts
+
                 ptts.set_num_threads(self.threads)
                 tts = ptts.TTS(lang="en", quant="q8_0", voice=self.voice)
                 for _ in tts.stream("Okay."):  # the first synthesis after loading is ~6x slower
@@ -198,7 +204,7 @@ class Speaker:
             self.text = text or " "
             start = after(text, len(self.done))
             segs, used = segments(text[start:], final, self.first)
-            self.done += letters(text[start:start + used])
+            self.done += letters(text[start : start + used])
             for s in segs:
                 s = speakable(s)
                 if not s:
@@ -277,7 +283,7 @@ class Speaker:
                 for i in range(0, len(ch), self.SLICE):
                     if gen != self.gen:
                         break
-                    out.write(ch[i:i + self.SLICE])
+                    out.write(ch[i : i + self.SLICE])
             except Exception as e:
                 self.error = str(e)
                 out = None

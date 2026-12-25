@@ -2,7 +2,7 @@
 
 Sets: pos/hard from tests/wake_clips.py (--wake mono: data/mono/); upos/uhard = the user's own pos+req / hard
 clips (record_clips.py); "user" = your own hex dictation recordings (real voice, real mic; the
-ones that say "Hermes" or "mono" are left out); "libri" = LibriSpeech test-clean as .wav under $HERMES_EVAL/LibriSpeech
+ones that say "Hermes" or "mono" are left out); "libri" = LibriSpeech test-clean as .wav under $MONO_EVAL/LibriSpeech
 (optional: fetch https://www.openslr.org/resources/12/test-clean.tar.gz and convert the .flac to 16 kHz .wav).
 --speaker me applies speaker.SpeakerCheck.check (head or tail) to each confirmed wake's audio, as the
 engine does (default any: the ungated numbers). Needs the hex service. --no-confirm measures the keyword spotter alone (the old behaviour).
@@ -23,6 +23,7 @@ rejected the 4 ungated wakes); upos 19/20 = 95.0% (0 rejected; the same near-sil
 0.63 h, libri 0 in 1.54 h (0 rejected: nothing to reject); synthetic pos 3/600 (gate rejected 433 of the 436
 wakes: other voices, as intended, reference only).
 """
+
 import json
 import os
 import subprocess
@@ -37,7 +38,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-DATA = Path(os.environ.get("HERMES_EVAL", Path.home() / ".cache/hermes-wake-eval"))
+DATA = Path(os.environ.get("MONO_EVAL", Path.home() / ".cache/mono-voice-eval"))
 HEX = Path.home() / ".local/share/hex/history-audio"
 SR = 16000
 _det = None
@@ -58,19 +59,28 @@ def load(path):
 
 def said(word):
     """Recordings whose hex transcript holds the word."""
-    return {e["recording"] for e in json.loads(subprocess.run(
-        ["hex", "history", "--json", "--limit", "10000", "--grep", word], capture_output=True, text=True).stdout
-        or "{}").get("entries", [])}
+    return {
+        e["recording"]
+        for e in json.loads(
+            subprocess.run(
+                ["hex", "history", "--json", "--limit", "10000", "--grep", word], capture_output=True, text=True
+            ).stdout
+            or "{}"
+        ).get("entries", [])
+    }
 
 
 def sets(wake):
     skip = said("hermes") | said("mono")
     d = DATA / "data" / ("mono" if wake == "mono" else "")
-    return {"pos": sorted((d / "pos").glob("*.wav")), "hard": sorted((d / "hard").glob("*.wav")),
-            "upos": sorted((DATA / "user/pos").glob("*.wav")) + sorted((DATA / "user/req").glob("*.wav")),
-            "uhard": sorted((DATA / "user/hard").glob("*.wav")),
-            "user": [p for p in sorted(HEX.glob("*.wav")) if str(p) not in skip],
-            "libri": sorted((DATA / "LibriSpeech").rglob("*.wav"))[::4]}
+    return {
+        "pos": sorted((d / "pos").glob("*.wav")),
+        "hard": sorted((d / "hard").glob("*.wav")),
+        "upos": sorted((DATA / "user/pos").glob("*.wav")) + sorted((DATA / "user/req").glob("*.wav")),
+        "uhard": sorted((DATA / "user/hard").glob("*.wav")),
+        "user": [p for p in sorted(HEX.glob("*.wav")) if str(p) not in skip],
+        "libri": sorted((DATA / "LibriSpeech").rglob("*.wav"))[::4],
+    }
 
 
 def hex_tx(samples):
@@ -106,8 +116,10 @@ def hex_tx(samples):
 def init(confirm, name, gate=False):
     global _det, _sc
     import wake
+
     if gate:
         import speaker
+
         _sc = speaker.SpeakerCheck()
         assert _sc.loaded, "no voiceprint: run tests/enroll.py"
     _det = wake.WakeDetector(hex_tx if confirm else (lambda _s: None), phrase=wake.PHRASES[name])
@@ -120,7 +132,7 @@ def run_file(path):
     x = np.concatenate([load(path), np.zeros(SR, np.float32)])
     hits, rejected = [], 0
     for i in range(0, len(x), 1600):
-        w = _det.feed(x[i:i + 1600])
+        w = _det.feed(x[i : i + 1600])
         if w and _sc is not None and not _sc.check(w.audio)[0]:
             rejected += 1
         elif w:
@@ -148,12 +160,20 @@ def main():
             if k in ("pos", "upos"):
                 summ = f"recall {n_hit}/{len(res)} = {n_hit / len(res):.1%}"
             elif k in ("hard", "uhard"):
-                summ = f"confusables woke {n_hit}/{len(res)}: " + "; ".join(r[2][0][3] or r[2][0][2] for r in res if r[2])[:200]
+                summ = (
+                    f"confusables woke {n_hit}/{len(res)}: "
+                    + "; ".join(r[2][0][3] or r[2][0][2] for r in res if r[2])[:200]
+                )
             else:
                 summ = f"{n_trig} false wakes in {hours:.2f} h" + "".join(
-                    f"\n         {Path(r[0]).name} @{h[0]}s {h[2]}: {h[3]!r}" for r in res for h in r[2])
-            print(f"{k:6} {summ}   (hex checks {sum(r[3] for r in res) / hours:.0f}/h of audio"
-                  + (f"; speaker gate rejected {sum(r[4] for r in res)} wakes" if gate else "") + ")", flush=True)
+                    f"\n         {Path(r[0]).name} @{h[0]}s {h[2]}: {h[3]!r}" for r in res for h in r[2]
+                )
+            print(
+                f"{k:6} {summ}   (hex checks {sum(r[3] for r in res) / hours:.0f}/h of audio"
+                + (f"; speaker gate rejected {sum(r[4] for r in res)} wakes" if gate else "")
+                + ")",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

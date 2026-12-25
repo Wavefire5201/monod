@@ -94,9 +94,9 @@ ShellRoot {
                         x: 22; y: 20; spacing: 6
                         Repeater {
                             model: [
-                                ["#7ee787", "❯ uv run engine.py --phrase 'hey hermes'"],
-                                ["#c9d1d9", "{\"type\": \"ready\", \"phrases\": [\"hey hermes\", \"ok hermes\"]}"],
-                                ["#c9d1d9", "{\"type\": \"wake\", \"keyword\": \"hey_hermes\"}"],
+                                ["#7ee787", "❯ uv run engine.py --phrase 'hey mono'"],
+                                ["#c9d1d9", "{\"type\": \"ready\", \"phrases\": [\"hey mono\", \"ok mono\"]}"],
+                                ["#c9d1d9", "{\"type\": \"wake\", \"keyword\": \"hey_mono\"}"],
                                 ["#79c0ff", "{\"type\": \"partial\", \"text\": \"remind me to call\"}"],
                                 ["#79c0ff", "{\"type\": \"partial\", \"text\": \"remind me to call mom\"}"],
                                 ["#d2a8ff", "{\"type\": \"state\", \"state\": \"finishing\"}"],
@@ -135,7 +135,7 @@ ShellRoot {
         // [start, end) seconds over which a reply streams in
         function stream(text, t, t0, t1) { return text.slice(0, Math.round(text.length * Math.min(1, (t - t0) / (t1 - t0)))); }
         readonly property var script: [
-            [0.25, () => b.wake("hey_hermes")],
+            [0.25, () => b.wake("hey_mono")],
             [1.5, () => b.partial("What's")],
             [1.9, () => b.partial("What's a good")],
             [2.3, () => b.partial("What's a good name for")],

@@ -23,13 +23,14 @@ import engine  # noqa: E402
 argv = sys.argv[1:]
 if "--voice-device" not in argv:  # the spoken reply goes to WAVs, not the speakers
     import tempfile
-    VOICE_DIR = tempfile.mkdtemp(prefix="hermes-voice-")
+
+    VOICE_DIR = tempfile.mkdtemp(prefix="mono-voice-")
     argv += ["--voice-device", f"file:{VOICE_DIR}/reply"]
 clip_name = None
 if "--clip" in argv:
     i = argv.index("--clip")
     clip_name = argv[i + 1]
-    del argv[i:i + 2]
+    del argv[i : i + 2]
 buf = io.StringIO()
 eng = engine.Engine(engine.parse_args(["--speaker", "any", *argv]))
 clip_name = clip_name or ("pos_mono" if eng.tx.phrase.name == "mono" else "pos")
@@ -51,7 +52,7 @@ with redirect_stdout(buf):
             played = True
             pos = 0
         if played and pos < len(clip):
-            block = clip[pos:pos + engine.BLOCK]
+            block = clip[pos : pos + engine.BLOCK]
             pos += engine.BLOCK
         eng.feed(block)
         time.sleep(engine.BLOCK / engine.SR)
@@ -61,17 +62,26 @@ with redirect_stdout(buf):
 if eng.chat:
     eng.chat.stop(wait=True)  # never leave a mono run going after the test
 if clip_name.startswith("pos"):  # the clip may have set a timer: stop it so it never announces
-    listed = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "mono-timer-*"],
-                            capture_output=True, text=True, timeout=10, check=False).stdout
+    listed = subprocess.run(
+        ["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "mono-timer-*"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    ).stdout
     for unit in [line.split()[0] for line in listed.splitlines() if line.strip()]:
         subprocess.run(["systemctl", "--user", "stop", unit], timeout=10, check=False)
         print(f"  stopped {unit}")
 events = [json.loads(l) for l in buf.getvalue().splitlines()]
-kinds = [e["type"] if e["type"] != "state" else "state:" + e["state"] for e in events if e["type"] not in ("level", "reply", "partial")]
+kinds = [
+    e["type"] if e["type"] != "state" else "state:" + e["state"]
+    for e in events
+    if e["type"] not in ("level", "reply", "partial")
+]
 print(" → ".join(kinds))
 for e in events:
     if e["type"] in ("final", "reply_end", "reply_error", "tool", "approval"):
-        print(f'  {e["type"]}: {e.get("text") or e.get("message") or e.get("label")!r}')
+        print(f"  {e['type']}: {e.get('text') or e.get('message') or e.get('label')!r}")
 replies = [e for e in events if e["type"] == "reply"]
 print(f"  streamed updates: {len(replies)}")
 if "VOICE_DIR" in globals():

@@ -1,6 +1,7 @@
 """Early end of turn: a finished sentence ends ~0.5 s after the speech instead of the full 1.2 s, and a
 pause mid-sentence still waits for the rest, and a
 request already under way when "Hey Mono" is confirmed isn't cut at its first gap. Needs the hex service. Run: .venv/bin/python tests/endpoint_test.py"""
+
 import io
 import json
 import sys
@@ -17,8 +18,9 @@ import engine  # noqa: E402
 
 
 def turn(name, early, wake="hermes", trigger=True):
-    eng = engine.Engine(engine.parse_args(["--no-chat", "--speaker", "any", "--wake", wake,
-                                           "--early-silence", str(early)]))
+    eng = engine.Engine(
+        engine.parse_args(["--no-chat", "--speaker", "any", "--wake", wake, "--early-silence", str(early)])
+    )
     with wave.open(str(ROOT / f"tests/wavs/{name}.wav")) as w:
         rate = w.getframerate()
         clip = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
@@ -31,7 +33,7 @@ def turn(name, early, wake="hermes", trigger=True):
     t0 = time.time()
     with redirect_stdout(buf):
         for i in range(0, len(audio), engine.BLOCK):
-            eng.feed(audio[i:i + engine.BLOCK])
+            eng.feed(audio[i : i + engine.BLOCK])
             time.sleep(engine.BLOCK / engine.SR)
             if '"final"' in buf.getvalue():
                 break
@@ -50,7 +52,9 @@ def check(name, ok, detail):
 
 slow, _ = turn("pos_ok", 0)
 fast, text = turn("pos_ok", 0.2)
-check("finished question ends early", fast < slow - 0.4 and "calendar" in text, f"{fast:+.2f}s vs {slow:+.2f}s, {text!r}")
+check(
+    "finished question ends early", fast < slow - 0.4 and "calendar" in text, f"{fast:+.2f}s vs {slow:+.2f}s, {text!r}"
+)
 _, text = turn("pause_mid", 0.2)
 check("mid-sentence pause waits for the rest", "minutes" in text.lower(), repr(text))
 _, text = turn("lat_fast_mono", 0.2, wake="mono", trigger=False)  # the wake is confirmed mid-request
