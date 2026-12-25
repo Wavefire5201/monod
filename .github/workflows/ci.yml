@@ -58,5 +58,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
-          tool: just,typos-cli,gitleaks
+          tool: just,typos-cli
+      - run: scripts/install-gitleaks.sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: just check-repo

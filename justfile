@@ -63,13 +63,7 @@ setup:
         cargo install --locked --target-dir "$target" "$tool"
     done
     rm -rf "$target"
-    version=8.30.1
-    mkdir -p "$HOME/.local/bin"
-    dir="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/gitleaks.XXXXXX")"
-    curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz" \
-        | tar -xz -C "$dir" gitleaks
-    install -m 755 "$dir/gitleaks" "$HOME/.local/bin/gitleaks"
-    rm -rf "$dir"
+    scripts/install-gitleaks.sh
 
 # Install the pre-commit hook.
 hooks:
