@@ -4,9 +4,9 @@ version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
     "numpy>=2.5.5",
-    "ptts>=0.8.2",
+    "ptts>=0.10.0",
     "sentencepiece>=0.2.3",
-    "sherpa-onnx>=2.0.3",
+    "sherpa-onnx>=2.0.4",
     "sounddevice>=0.5.6",
 ]
 
