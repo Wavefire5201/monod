@@ -3,6 +3,10 @@
 `monod` is a single-threaded tokio daemon (current-thread runtime plus a `LocalSet`). `monoctl`
 and other clients speak JSON lines to it over a unix socket.
 
+This page covers the daemon. The voice engine is one of its clients: the overlay starts `voice/engine.py`, which
+sends what it heard to `monod` and prints events (state, transcript, reply, confirmation) as JSON lines for the
+overlay to draw. If voice crashes, the agent keeps running, and the other way round. See [VOICE.md](VOICE.md).
+
 ## Modules
 
 - `protocol`: wire messages and the `"v": 1` envelope.
@@ -36,7 +40,7 @@ Registration order is prompt order: `media`, `apps`, `windows`, `browser`, `web_
 
 Base tiers: `read` and `act` run at once, `confirm` asks. `windows.close`, `browser.type` and
 `files.write` are always confirm; `browser.click` is confirm for a submit-like element or a ref
-the last snapshot doesn't know. See the README for the table.
+the last snapshot doesn't know. The [README](../README.md#tools) has the table.
 
 `desktop` is always registered, even without monoline (it then says monoline isn't running), so
 the schemas stay byte-stable. This deviates from spec 16, which leaves it "out of the enum"
