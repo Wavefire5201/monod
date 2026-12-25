@@ -1,8 +1,11 @@
 [files]
-extend-exclude = ["Cargo.lock", ".superpowers/"]
+extend-exclude = ["Cargo.lock", "uv.lock", ".superpowers/", "docs/superpowers/"]
 
 [default.extend-words]
 # O_WRONLY, the open(2) flag.
 WRONLY = "WRONLY"
 # Inês without the accent, a placeholder name in evals/recall.toml.
 Ines = "Ines"
+# Threshold and "all others" in the speaker check.
+thr = "thr"
+allo = "allo"

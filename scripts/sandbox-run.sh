@@ -7,7 +7,9 @@ shopt -u patsub_replacement 2>/dev/null || true # bash >= 5.2: keep '&' in repla
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 unit="$root/contrib/mono.service"
-(($#)) || { echo "usage: $0 <argv...>" >&2; exit 2; }
+(($#)) || {
+  echo "usage: $0 <argv...>" >&2; exit 2
+}
 
 rt="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR unset}"
 state="${XDG_STATE_HOME:-$HOME/.local/state}"
@@ -16,7 +18,7 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}"
 # Same as the unit's ExecStartPre and RuntimeDirectoryMode: a missing `-` ReadWritePaths entry
 # stays read-only, and the runtime dir is 0700.
 mkdir -p "$HOME/Documents/Mono" "$state/mono" "$cache/mono"
-mkdir -p -m 0700 "$rt/mono"
+install -d -m 0700 "$rt/mono"
 
 props=()
 state_mode=""
@@ -28,8 +30,12 @@ while IFS= read -r line || [[ -n $line ]]; do
   line="${line%"${line##*[![:space:]]}"}"
   case $line in
     '' | '#'* | ';'*) continue ;;
-    '[Service]') in_service=1; continue ;;
-    '['*) in_service=0; continue ;;
+    '[Service]')
+      in_service=1; continue
+      ;;
+    '['*)
+      in_service=0; continue
+      ;;
   esac
   ((in_service)) || continue
   [[ $line == *=* ]] || continue

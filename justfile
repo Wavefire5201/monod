@@ -3,8 +3,11 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Full gate: everything CI runs.
-check:
+# Everything CI runs.
+check: check-rust check-voice check-overlay check-repo
+
+# monod and monoctl.
+check-rust:
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo nextest run
@@ -12,9 +15,27 @@ check:
     cargo deny check
     cargo audit
     cargo machete
-    typos
     taplo fmt --check
+
+# The voice engine: lint, and the tests that need no mic, hex or model server.
+check-voice:
+    cd voice && uv sync --quiet --locked && ./fetch-models.sh
+    cd voice && uv run ruff check . && uv run ruff format --check .
+    cd voice && for t in monobrain mirror wake; do echo "-- $t"; uv run python "tests/${t}_test.py"; done
+
+# The Linux overlay and its Hyprland plugin (Arch: qt6-declarative quickshell hyprland mesa).
+check-overlay:
+    scripts/check-overlay.sh
+
+# Spelling, shell scripts and secrets.
+check-repo:
+    typos
+    git ls-files '*.sh' scripts/hooks | xargs uvx --quiet --from shellcheck-py shellcheck -x
     gitleaks dir . --no-banner
+
+# Install or update mono for this user; `just install --voice` adds the voice and overlay.
+install *args:
+    scripts/install.sh {{args}}
 
 # Recall eval with the real embedder (needs `monoctl memory fetch-model`).
 eval-recall:
@@ -27,6 +48,7 @@ bench-recall:
 # Apply auto-fixes.
 fix:
     cargo fmt
+    cd voice && uv run ruff check --fix . && uv run ruff format .
     taplo fmt
     typos --write-changes
 

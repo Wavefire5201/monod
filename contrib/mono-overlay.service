@@ -1,0 +1,14 @@
+[Unit]
+Description=mono voice overlay
+After=graphical-session.target mono.service
+PartOf=graphical-session.target
+Wants=mono.service
+
+[Service]
+ExecStart=/usr/bin/qs -p %h/.local/share/mono/overlay/linux
+EnvironmentFile=-%h/.config/mono/voice.env
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

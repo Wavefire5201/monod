@@ -7,5 +7,5 @@ docs/superpowers/
 __pycache__/
 /voice/models/
 /voice/tests/wavs/
-/overlay/hyprland-glass/hermes-glass.so
+/overlay/hyprland-glass/mono-glass.so
 /overlay/hyprland-glass/shaders.inc
