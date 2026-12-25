@@ -1,0 +1,62 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest,cargo-deny,cargo-machete,cargo-audit,taplo-cli
+      - run: just check-rust
+
+  voice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: actions/cache@v5
+        with:
+          path: voice/models
+          key: voice-models-${{ hashFiles('voice/fetch-models.sh') }}
+      - run: just check-voice
+
+  overlay:
+    runs-on: ubuntu-latest
+    # Arch, like the desktop this runs on: current Hyprland, Quickshell and Qt.
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git just mesa hyprland quickshell qt6-declarative ttf-dejavu
+      - uses: actions/checkout@v7
+      - run: just check-overlay
+
+  repo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,typos-cli,gitleaks
+      - run: just check-repo

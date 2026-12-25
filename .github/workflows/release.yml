@@ -1,0 +1,28 @@
+# Push a tag like v0.2.0 to publish a release with the Linux binaries.
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94
+      - name: The tag matches Cargo.toml
+        run: test "v$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "mono").version')" = "$GITHUB_REF_NAME"
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          name="mono-$GITHUB_REF_NAME-linux-x86_64"
+          mkdir "$name"
+          cp -r target/release/monod target/release/monoctl contrib examples README.md LICENSE "$name"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes mono-*.tar.gz mono-*.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
