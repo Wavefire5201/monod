@@ -31,3 +31,15 @@ Read `docs/ARCHITECTURE.md` before changing `src/`, `docs/VOICE.md` before `voic
   test at the live `monod` socket, the user's memory database, clipboard or microphone.
 - **Voice data is private.** Voiceprints, recordings, transcripts, model files and `docs/superpowers/` are never committed.
 - Conventional Commits: `type(scope): description`. Scopes are the part touched: `memory`, `voice`, `overlay`, `glass`.
+
+## On a Mac
+
+The Rust and voice code builds and tests there; tests that need Linux are skipped, and CI runs them. The tools that
+control the desktop, the overlay and the glass plugin are Linux only, so test those on Linux.
+
+```sh
+brew install rustup just uv jq gitleaks typos-cli taplo cargo-nextest
+export PATH="$(brew --prefix rustup)/bin:$PATH"    # also in ~/.zshrc; the pinned toolchain installs itself
+just hooks
+just check-rust && just check-voice                # check-rust also needs cargo-deny, cargo-audit, cargo-machete
+```

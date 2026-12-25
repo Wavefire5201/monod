@@ -963,6 +963,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn read_starts_session() {
         LocalSet::new()
             .run_until(async {
@@ -994,6 +995,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn read_reuses_active_unit() {
         LocalSet::new()
             .run_until(async {
@@ -1233,6 +1235,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn read_lands_on_private_page_refused() {
         LocalSet::new()
             .run_until(async {
@@ -1435,6 +1438,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn tabs_lists_titles_and_addresses() {
         LocalSet::new()
             .run_until(async {
@@ -1793,6 +1797,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn click_runs_then_resnapshots() {
         LocalSet::new()
             .run_until(async {
@@ -1906,6 +1911,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn click_lands_on_private_page_refused() {
         LocalSet::new()
             .run_until(async {
@@ -1937,6 +1943,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn back_lands_on_private_page_refused() {
         LocalSet::new()
             .run_until(async {
@@ -1960,6 +1967,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn type_fills_then_presses_enter_on_submit() {
         LocalSet::new()
             .run_until(async {
@@ -2001,6 +2009,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn a_fill_that_navigates_is_not_submitted() {
         LocalSet::new()
             .run_until(async {
@@ -2043,6 +2052,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn scroll_and_back() {
         LocalSet::new()
             .run_until(async {

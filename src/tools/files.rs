@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -259,6 +259,12 @@ fn name_of(p: &Path) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// How a directory is held open to resolve names in it. macOS has no `O_PATH`.
+#[cfg(target_os = "linux")]
+const DIR_HANDLE: OFlags = OFlags::PATH;
+#[cfg(not(target_os = "linux"))]
+const DIR_HANDLE: OFlags = OFlags::RDONLY;
+
 /// Every open: no symlink at the end, no controlling terminal, no waiting on a fifo.
 fn base_flags() -> OFlags {
     OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::NONBLOCK
@@ -277,7 +283,7 @@ fn relative<'a>(root: &Path, canon: &'a Path) -> Result<&'a Path, ToolError> {
 fn open_dir(root: &Path) -> Result<OwnedFd, ToolError> {
     rustix::fs::open(
         root,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        DIR_HANDLE | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| ToolError::Failed(format!("opening a files root: {e}")))
@@ -285,12 +291,19 @@ fn open_dir(root: &Path) -> Result<OwnedFd, ToolError> {
 
 /// Opens `rel` beneath `dir` with `openat2`, or one component at a time where the kernel
 /// has no `openat2`.
+#[cfg(target_os = "linux")]
 fn open_rel(dir: OwnedFd, rel: &Path, flags: OFlags, mode: Mode) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::ResolveFlags;
     let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
     match rustix::fs::openat2(&dir, rel, flags, mode, resolve) {
         Err(Errno::NOSYS) => walk_open(dir, rel, flags, mode),
         r => r,
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_rel(dir: OwnedFd, rel: &Path, flags: OFlags, mode: Mode) -> rustix::io::Result<OwnedFd> {
+    walk_open(dir, rel, flags, mode)
 }
 
 /// `rel` opened beneath `dir` one component at a time, each with `O_NOFOLLOW`.
@@ -1076,7 +1089,11 @@ mod tests {
     }
 
     fn fifo(p: &Path) {
-        rustix::fs::mkfifoat(rustix::fs::CWD, p, Mode::from_raw_mode(0o644)).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(p)
+            .status()
+            .unwrap();
+        assert!(made.success());
     }
 
     fn refused(msg: &str) -> Result<ToolOutput, ToolError> {
@@ -1314,7 +1331,7 @@ mod tests {
         let dir = || {
             rustix::fs::open(
                 &r.docs,
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                DIR_HANDLE | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
             )
             .unwrap()

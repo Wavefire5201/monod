@@ -1086,6 +1086,7 @@ fn snapshot(db: &std::path::Path) -> Snapshot {
 /// Task 13: an explicit remember and a writer pass survive SIGTERM and restart, and the next
 /// turn recalls both facts. The DB profile stays out of the system prompt (N1).
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 async fn restart_keeps_everything() {
     let remember = json!({"action": "remember", "text": SISTER}).to_string();
     let first = Fake::start_seq(vec![

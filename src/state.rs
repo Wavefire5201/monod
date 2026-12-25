@@ -145,6 +145,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     fn rss_is_nonzero() {
         assert!(rss_mb() > 0);
     }

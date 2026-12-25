@@ -672,6 +672,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     fn meminfo_parse() {
         let s = "MemTotal:       32000000 kB\nMemFree:  1 kB\nMemAvailable:   2048000 kB\n";
         assert_eq!(mem_available_mb(s), Some(2000));

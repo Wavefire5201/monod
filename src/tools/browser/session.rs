@@ -1458,6 +1458,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     async fn stream_is_disabled_again_after_a_daemon_restart() {
         LocalSet::new()
             .run_until(async {

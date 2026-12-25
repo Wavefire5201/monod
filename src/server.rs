@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
 use thiserror::Error;
@@ -157,9 +157,9 @@ fn bind_locked(paths: &Paths, Lock(lock): Lock) -> Result<Bound, ServerError> {
     })
 }
 
-/// Our effective uid: the owner of `/proc/self` (no `unsafe`, no extra crate).
-fn own_uid() -> io::Result<u32> {
-    Ok(std::fs::metadata("/proc/self")?.uid())
+/// Our effective uid.
+fn own_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 /// Whether a peer may talk to us.
@@ -185,7 +185,7 @@ pub async fn serve(
     let mut int = signal(SignalKind::interrupt()).map_err(io_err("signal"))?;
     let Bound { listener, _lock } = bind_locked(&state.paths, lock)?;
     let sock_path = state.paths.runtime.join("mono.sock");
-    let uid = own_uid().map_err(io_err("reading own uid"))?;
+    let uid = own_uid();
     info!(socket = %sock_path.display(), "listening");
 
     let mut next_id = 0u64;
@@ -310,7 +310,8 @@ mod tests {
 
     #[test]
     fn own_uid_matches_file_owner() {
+        use std::os::unix::fs::MetadataExt;
         let f = tempfile::NamedTempFile::new().unwrap();
-        assert_eq!(own_uid().unwrap(), f.as_file().metadata().unwrap().uid());
+        assert_eq!(own_uid(), f.as_file().metadata().unwrap().uid());
     }
 }

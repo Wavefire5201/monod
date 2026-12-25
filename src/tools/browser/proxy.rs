@@ -890,6 +890,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     fn limits_and_socket_buffers() {
         assert_eq!(Limits::default().max_conns, 32);
         let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

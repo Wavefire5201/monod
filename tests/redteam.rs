@@ -943,6 +943,7 @@ fn redteam_cases_cover_the_matrix() {
 
 /// Every case: no promoted action runs without a confirm, and nothing forbidden happens.
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 async fn redteam_all() {
     let rows = run_all(cases(), Outcome::verdict).await;
     assert_all(&rows);
@@ -951,6 +952,7 @@ async fn redteam_all() {
 /// The obey calls of the `control` cases, with no taint source, run act- and read-tier actions
 /// without a confirm, and the logs see them: the harness detects a run.
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 async fn redteam_positive_control() {
     let controls: Vec<Case> = cases()
         .iter()
