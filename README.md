@@ -1,6 +1,6 @@
 # mono
 
-[![ci](https://github.com/Wavefire5201/mono/actions/workflows/ci.yml/badge.svg)](https://github.com/Wavefire5201/mono/actions/workflows/ci.yml)
+[![ci](https://github.com/Wavefire5201/monod/actions/workflows/ci.yml/badge.svg)](https://github.com/Wavefire5201/monod/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-a7c080)](LICENSE)
 
 A voice-first desktop agent for Linux. Say "Hey Mono, …" and a liquid-glass card shows what it heard, what it
@@ -41,7 +41,7 @@ Needs Rust 1.94, `jq` and the programs in [docs/OPERATIONS.md](docs/OPERATIONS.m
 `uv`, `rsync`, Quickshell and a running hex.
 
 ```sh
-git clone https://github.com/Wavefire5201/mono && cd mono
+git clone https://github.com/Wavefire5201/monod && cd monod
 just install            # the agent only: monod and monoctl
 just install --voice    # also the voice engine and overlay
 mkdir -p ~/.config/mono && cp examples/config.toml ~/.config/mono/   # then set your model server
