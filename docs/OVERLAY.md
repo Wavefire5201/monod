@@ -1,6 +1,8 @@
 # How the look was made
 
-This is the honest account of how hermes-wake's liquid-glass UI came together: what was researched, what was
+Paths are relative to `overlay/linux/` unless noted. The voice and wake-word sections describe `voice/`.
+
+This is the honest account of how mono-overlay's liquid-glass UI came together: what was researched, what was
 decided by eye, every number that matters, and the loop that produced it. It's written so you can reproduce the
 process, not just the result.
 
@@ -63,21 +65,21 @@ What the glass does instead (tested in a nested Hyprland over a scrolling page):
   springs moved last frame because the capture lags a frame or two. A sample that lands on any card fades
   to nothing.
 - The body is a translucent smoke over the compositor's own live blur, from the layer rule
-  `hl.layer_rule({ match = { namespace = "hermes-wake" }, blur = true, ignore_alpha = 0.26 })`. Every glass
+  `hl.layer_rule({ match = { namespace = "mono-overlay" }, blur = true, ignore_alpha = 0.26 })`. Every glass
   pixel keeps at least 0.3 alpha so the blur covers the whole shape. The drop shadows stay below 0.26 so
   they aren't blurred. How dark the smoke gets depends on the brightness sampled beside the card, where the
   stack never is.
 
 Without the rule the body shows the unblurred desktop through the smoke. It's still readable, just not frosted.
 
-### In the compositor (`plugin/`)
+### In the compositor (`overlay/hyprland-glass/`)
 
 The capture path compromises because a client can't see under itself. The compositor can, so the
-`hermes-glass` Hyprland plugin runs the original full shader (refraction through the whole card, frost from
-a blurred copy) on the live screen. `plugin/glass.frag` is the pre-live `shaders/glass.frag` with the backdrop
+`mono-glass` Hyprland plugin runs the original full shader (refraction through the whole card, frost from
+a blurred copy) on the live screen. `overlay/hyprland-glass/glass.frag` is the pre-live `shaders/glass.frag` with the backdrop
 lookups pointed at the plugin's copies.
 
-- It hooks `IHyprRenderer::renderLayer`. When the layer is `hermes-wake-glass`, it adds a custom pass element
+- It hooks `IHyprRenderer::renderLayer`. When the layer is `mono-overlay-glass`, it adds a custom pass element
   just before the layer's own surface, so the glass lands over everything beneath and under the text.
 - At draw time the framebuffer holds the finished scene below the overlay. The element blits the glass
   box (plus 16 px for the ripple) into its own texture and blurs it with dual Kawase: down to 1/8, back up
@@ -174,7 +176,7 @@ so lines never re-wrap mid-sentence.
 
 Type: SF Pro Display 24 Medium for the words, SF Pro Text 13 DemiBold for labels.
 
-Hyprland: a layer rule `no_anim` for namespace `hermes-wake` stops the compositor's own fade from fighting all
+Hyprland: a layer rule `no_anim` for namespace `mono-overlay` stops the compositor's own fade from fighting all
 of this.
 
 ## The loop that made it good
@@ -211,7 +213,7 @@ What that loop caught, in order:
 
 ## Latency
 
-> Historical: these numbers were measured with the Hermes brain and the fast lane, both removed in M4 (hermes-wake now talks only to mono).
+> Historical: these numbers were measured with the Hermes brain and the fast lane, both removed in M4 (mono-overlay now talks only to mono).
 
 Time from the end of speech to the first word on screen, measured with `tests/latency.py` (a one-breath
 "Hey Mono, …" small-talk clip (`lat_ask_mono`) played in real time; every engine event stamped from the last word):
@@ -339,7 +341,7 @@ worst). It is a reported aim, not a bar: the user's own voice is what counts.
 ### Speaker check
 
 Wakes, barge-ins and follow-ups are checked against a voiceprint of the user (`--speaker me`, the default;
-`tests/enroll.py`, stored in `~/.local/state/hermes-wake/voiceprint.npz`, mode 0600). Wake and barge-in
+`tests/enroll.py`, stored in `~/.local/state/mono/voiceprint.npz`, mode 0600). Wake and barge-in
 audio runs from the start of the speech stretch (up to 8 s), which during a reply is mostly mono's own voice, so
 `SpeakerCheck.check` keeps only the voiced frames (20 ms frames under peak - 40 dB are dropped: silence or a noise
 floor around the phrase dilutes the embedding, and a follow-up's audio carries pre-roll and trailing quiet), scores the
@@ -393,5 +395,5 @@ Similar projects, as of December 2026:
 - [end-4/dots-hyprland](https://github.com/end-4/dots-hyprland): a Quickshell AI chat sidebar.
 - [kube.io's write-up](https://kube.io/blog/liquid-glass-css-svg/): a clear explanation of the refraction technique.
 
-What hermes-wake adds is the combination: screen-refracting gooey glass cards that a streamed reply fills in,
+What mono-overlay adds is the combination: screen-refracting gooey glass cards that a streamed reply fills in,
 inside a voice overlay.
