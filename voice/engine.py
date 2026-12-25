@@ -150,12 +150,16 @@ class Transcriber:
 
     def __init__(self, model, phrase=PHRASES["hermes"]):
         self.model = model
-        self.dir = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())) / "mono-voice"
-        self.dir.mkdir(parents=True, exist_ok=True)
+        # What you said, briefly: a 0700 directory, removed on a clean exit.
+        self._tmp = tempfile.TemporaryDirectory(prefix="mono-voice-", dir=os.environ.get("XDG_RUNTIME_DIR"))
+        self.dir = Path(self._tmp.name)
         self.busy = threading.Lock()
         self.n = 0
         self.through_wake = False
         self.phrase = phrase
+
+    def close(self):
+        self._tmp.cleanup()
 
     def run(self, samples, retries=0, raw=False, name=None, timeout=20):
         """The transcript, with the wake phrase stripped unless raw. None when hex couldn't answer."""
@@ -633,6 +637,7 @@ class Engine:
         if not self.args.keep_alive:
             if self.chat:
                 self.chat.stop(wait=True)
+            self.tx.close()  # _exit skips the cleanup
             os._exit(0)
 
     def run_mic(self):

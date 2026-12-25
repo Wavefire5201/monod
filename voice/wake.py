@@ -12,7 +12,6 @@ Without a transcriber (hex not running) the spotter decides alone, at the old st
 """
 
 import collections
-import os
 import re
 import tempfile
 from dataclasses import dataclass
@@ -119,14 +118,19 @@ def keywords_text(phrases, boost, threshold):
 
 
 def make_kws(phrases, boost=2.0, threshold=0.2, paths=16):
-    kw_file = Path(tempfile.gettempdir()) / f"mono-voice-{os.getpid()}-{paths}.keywords"
-    kw_file.write_text(keywords_text(phrases, boost, threshold) + "\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".keywords") as kw_file:  # read once, while loading
+        kw_file.write(keywords_text(phrases, boost, threshold) + "\n")
+        kw_file.flush()
+        return _load_kws(kw_file.name, boost, threshold, paths)
+
+
+def _load_kws(kw_file, boost, threshold, paths):
     return sherpa_onnx.KeywordSpotter(
         tokens=str(KWS_DIR / "tokens.txt"),
         encoder=str(KWS_DIR / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
         decoder=str(KWS_DIR / "decoder-epoch-12-avg-2-chunk-16-left-64.onnx"),
         joiner=str(KWS_DIR / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-        keywords_file=str(kw_file),
+        keywords_file=kw_file,
         num_threads=1,
         max_active_paths=paths,
         keywords_score=boost,
