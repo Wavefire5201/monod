@@ -461,6 +461,7 @@ mod tests {
     /// `process-per-test`). Under `cargo test` other tests' threads allocate at the same time,
     /// so it skips.
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
     fn parse_rss_delta() {
         let alone = std::env::var("NEXTEST").as_deref() == Ok("1")
             && std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test");

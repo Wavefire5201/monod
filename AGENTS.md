@@ -38,8 +38,9 @@ The Rust and voice code builds and tests there; tests that need Linux are skippe
 control the desktop, the overlay and the glass plugin are Linux only, so test those on Linux.
 
 ```sh
-brew install rustup just uv jq gitleaks typos-cli taplo cargo-nextest
+brew install rustup just uv jq gitleaks typos-cli taplo cargo-nextest cargo-deny cargo-audit
 export PATH="$(brew --prefix rustup)/bin:$PATH"    # also in ~/.zshrc; the pinned toolchain installs itself
+cargo install --locked cargo-machete               # not in Homebrew
 just hooks
-just check-rust && just check-voice                # check-rust also needs cargo-deny, cargo-audit, cargo-machete
+just check-rust && just check-voice
 ```
