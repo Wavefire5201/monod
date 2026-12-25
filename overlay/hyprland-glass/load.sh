@@ -4,7 +4,8 @@
 set -euo pipefail
 [[ ${1:-} != --if-enabled || ${MONO_GLASS:-} == 1 ]] || exit 0
 cd "$(dirname "$0")"
-if hyprctl plugin list | grep -q '^Plugin mono-glass'; then exit 0; fi
+loaded() { [[ $(hyprctl plugin list) == *"Plugin mono-glass"* ]]; }
+if loaded; then exit 0; fi
 
 # A plugin that crashes on load takes the session down. Leave a note first, so the next login doesn't repeat it.
 note="${XDG_STATE_HOME:-$HOME/.local/state}/mono/glass-loading"
@@ -17,9 +18,8 @@ mkdir -p "$(dirname "$note")"
 touch "$note"
 sync "$note"
 out=$(hyprctl plugin load "$PWD/mono-glass.so")
-hyprctl plugin list | grep -q '^Plugin mono-glass' && loaded=1 || loaded=0
 rm -f "$note"
-if ((!loaded)); then
+if ! loaded; then
   echo "Hyprland refused the plugin: $out" >&2
   exit 1
 fi
