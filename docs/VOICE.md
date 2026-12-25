@@ -62,10 +62,13 @@ There are two ways to draw the glass, picked on each wake:
    rim refracts, and the body is smoke over Hyprland's own blur.
 
 ```sh
-make -C overlay/hyprland-glass    # again after every Hyprland update; a stale build refuses to load
-hyprctl plugin load "$PWD/overlay/hyprland-glass/mono-glass.so"
+overlay/hyprland-glass/load.sh    # builds if needed, then loads; a build for another Hyprland refuses to load
 hyprctl mono-glass                # is it drawing, and its texture memory
 ```
+
+To load it at every login, put `MONO_GLASS=1` in `~/.config/mono/voice.env`. It rebuilds itself after a Hyprland
+update. A plugin runs inside the compositor, so a fault in it can end your session; if a load never finishes, the
+next login skips it.
 
 Layer rules:
 

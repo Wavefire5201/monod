@@ -5,6 +5,7 @@ PartOf=graphical-session.target
 Wants=mono.service
 
 [Service]
+ExecStartPre=-%h/.local/share/mono/overlay/hyprland-glass/load.sh --if-enabled
 ExecStart=/usr/bin/qs -p %h/.local/share/mono/overlay/linux
 EnvironmentFile=-%h/.config/mono/voice.env
 Restart=on-failure

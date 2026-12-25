@@ -17,6 +17,8 @@ if [[ ${1:-} == --voice ]]; then
   mkdir -p "$data/voice" "$data/overlay"
   rsync -a --delete --exclude /.venv --exclude /models --exclude /tests/wavs --exclude __pycache__ voice/ "$data/voice/"
   rsync -a --delete --exclude /tests overlay/linux "$data/overlay/"
+  rsync -a --delete --exclude '*.so' --exclude shaders.inc overlay/hyprland-glass "$data/overlay/"
+  if pkg-config --exists hyprland; then make --silent -C "$data/overlay/hyprland-glass"; fi
   uv sync --quiet --locked --no-dev --project "$data/voice"
   "$data/voice/fetch-models.sh"
   install -Dm 644 -t "$units" contrib/mono-overlay.service
