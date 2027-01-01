@@ -3,10 +3,10 @@ name = "mono-voice"
 version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
-    "numpy>=2.5.5",
-    "ptts>=0.8.2",
+    "numpy>=2.6.0",
+    "ptts>=0.10.2",
     "sentencepiece>=0.2.3",
-    "sherpa-onnx>=2.0.3",
+    "sherpa-onnx>=2.0.4",
     "sounddevice>=0.5.6",
 ]
 
