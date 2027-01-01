@@ -28,7 +28,7 @@ path = "evals/run.rs"
 base64 = "0.23.1"
 futures-util = "0.3.34"
 html5ever = "0.40.1"
-jiff = "0.2"
+jiff = "1.1"
 # Model2Vec static embeddings; no hf-hub/ureq, pure-Rust regex tokenizer.
 model2vec-rs = { version = "0.6", default-features = false, features = ["fancy-regex"] }
 nucleo-matcher = "0.3.1"
